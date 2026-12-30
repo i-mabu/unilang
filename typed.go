@@ -19,6 +19,13 @@ func (g *typedGen) line(s string) {
 func (g *typedGen) semi() string { return ";" }
 
 func generateTyped(prog *Program, target string) (string, error) {
+	if target == "rust" {
+		if err := checkTryBody(prog, target); err != nil {
+			return "", err
+		}
+	}
+	classes := collectClasses(prog)
+	prog = lowerClasses(prog)
 	g := &typedGen{target: target}
 	switch target {
 	case "rust":
@@ -38,6 +45,9 @@ func generateTyped(prog *Program, target string) (string, error) {
 		if err := g.fn(f); err != nil {
 			return "", err
 		}
+	}
+	if len(classes) > 0 {
+		g.dispatch(classes)
 	}
 	switch target {
 	case "rust":
@@ -62,6 +72,70 @@ func generateTyped(prog *Program, target string) (string, error) {
 		g.line("}")
 	}
 	return g.sb.String(), nil
+}
+
+func (g *typedGen) dispatch(classes []*Class) {
+	switch g.target {
+	case "rust":
+		g.line("fn uni_call_method(obj: V, name: V, args: Vec<V>) -> V {")
+		g.indent++
+		g.line("match format!(\"{}.{}\", s(&index(obj.clone(), V::Str(\"__class\".to_string()))), s(&name)).as_str() {")
+		for _, c := range classes {
+			for _, m := range c.Methods {
+				if m.Name == "init" {
+					continue
+				}
+				callArgs := []string{"obj"}
+				for i := range m.Params {
+					callArgs = append(callArgs, fmt.Sprintf("args[%d].clone()", i))
+				}
+				g.line(fmt.Sprintf("%q => %s(%s),", c.Name+"."+m.Name, c.Name+"_"+m.Name, strings.Join(callArgs, ", ")))
+			}
+		}
+		g.line("_ => panic!(\"未定義のメソッド\"),")
+		g.line("}")
+		g.indent--
+		g.line("}")
+	case "java":
+		g.line("static Object callMethod(Object obj, Object name, Object... args) {")
+		g.indent++
+		g.line("switch (s(index(obj, \"__class\")) + \".\" + s(name)) {")
+		for _, c := range classes {
+			for _, m := range c.Methods {
+				if m.Name == "init" {
+					continue
+				}
+				callArgs := []string{"obj"}
+				for i := range m.Params {
+					callArgs = append(callArgs, fmt.Sprintf("args[%d]", i))
+				}
+				g.line(fmt.Sprintf("case %q: return %s(%s);", c.Name+"."+m.Name, c.Name+"_"+m.Name, strings.Join(callArgs, ", ")))
+			}
+		}
+		g.line("default: throw new RuntimeException(\"未定義のメソッド\");")
+		g.line("}")
+		g.indent--
+		g.line("}")
+	case "csharp":
+		g.line("static object CallMethod(object obj, object name, params object[] args) {")
+		g.indent++
+		g.line("switch (S(Index(obj, \"__class\")) + \".\" + S(name)) {")
+		for _, c := range classes {
+			for _, m := range c.Methods {
+				if m.Name == "init" {
+					continue
+				}
+				callArgs := []string{"obj"}
+				for i := range m.Params {
+					callArgs = append(callArgs, fmt.Sprintf("args[%d]", i))
+				}
+				g.line(fmt.Sprintf("case %q: return %s(%s);", c.Name+"."+m.Name, c.Name+"_"+m.Name, strings.Join(callArgs, ", ")))
+			}
+		}
+		g.line("default: throw new Exception(\"未定義のメソッド\");")
+		g.indent--
+		g.line("}")
+	}
 }
 
 func (g *typedGen) fn(f *Fn) error {
@@ -91,10 +165,12 @@ func (g *typedGen) fn(f *Fn) error {
 			return err
 		}
 	}
-	if g.target == "rust" {
-		g.line("V::Null")
-	} else {
-		g.line("return null;")
+	if !endsWithReturn(f.Body) {
+		if g.target == "rust" {
+			g.line("V::Null")
+		} else {
+			g.line("return null;")
+		}
 	}
 	g.indent--
 	g.line("}")
@@ -146,6 +222,23 @@ func (g *typedGen) stmt(s Node) error {
 		}
 		if id, ok := n.Target.(*Ident); ok {
 			g.line(id.Name + " = " + v + ";")
+		} else if idx, ok := n.Target.(*Index); ok {
+			o, err := g.expr(idx.Obj)
+			if err != nil {
+				return err
+			}
+			iv, err := g.expr(idx.Idx)
+			if err != nil {
+				return err
+			}
+			switch g.target {
+			case "rust":
+				g.line("setindex(" + o + ", " + iv + ", " + v + ");")
+			case "java":
+				g.line("setindex(" + o + ", " + iv + ", " + v + ");")
+			case "csharp":
+				g.line("SetIndex(" + o + ", " + iv + ", " + v + ");")
+			}
 		} else {
 			return fmt.Errorf("%s変換では添字代入は未対応です", g.target)
 		}
@@ -160,7 +253,11 @@ func (g *typedGen) stmt(s Node) error {
 		if err != nil {
 			return err
 		}
-		g.line("if " + g.truthyWrap(c) + " {")
+		if g.target == "rust" {
+			g.line("if " + g.truthyWrap(c) + " {")
+		} else {
+			g.line("if (" + g.truthyWrap(c) + ") {")
+		}
 		if err := g.block(n.Then); err != nil {
 			return err
 		}
@@ -176,7 +273,11 @@ func (g *typedGen) stmt(s Node) error {
 		if err != nil {
 			return err
 		}
-		g.line("while " + g.truthyWrap(c) + " {")
+		if g.target == "rust" {
+			g.line("while " + g.truthyWrap(c) + " {")
+		} else {
+			g.line("while (" + g.truthyWrap(c) + ") {")
+		}
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
@@ -212,6 +313,72 @@ func (g *typedGen) stmt(s Node) error {
 		g.line("break;")
 	case *Continue:
 		g.line("continue;")
+	case *Throw:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		switch g.target {
+		case "rust":
+			g.line("panic!(\"{}\", s(&" + v + "));")
+		case "java":
+			g.line("throw new RuntimeException(s(" + v + "));")
+		case "csharp":
+			g.line("throw new Exception(S(" + v + "));")
+		}
+	case *Try:
+		catchVar := n.CatchVar
+		if catchVar == "" {
+			catchVar = "_e"
+		}
+		switch g.target {
+		case "rust":
+			g.line("match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {")
+			if err := g.block(n.Body); err != nil {
+				return err
+			}
+			g.line("})) {")
+			g.indent++
+			g.line("Ok(_) => {}")
+			g.line("Err(_ex) => {")
+			g.indent++
+			g.line("let mut " + catchVar + ": V = V::Str(if let Some(x) = _ex.downcast_ref::<String>() { x.clone() } else if let Some(x) = _ex.downcast_ref::<&str>() { x.to_string() } else { String::new() });")
+			for _, st := range n.Catch {
+				if err := g.stmt(st); err != nil {
+					return err
+				}
+			}
+			g.indent--
+			g.line("}")
+			g.indent--
+			g.line("}")
+		case "java":
+			g.line("try {")
+			if err := g.block(n.Body); err != nil {
+				return err
+			}
+			g.line("} catch (RuntimeException _ex) {")
+			g.indent++
+			g.line("Object " + catchVar + " = _ex.getMessage();")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+			g.line("}")
+		case "csharp":
+			g.line("try {")
+			if err := g.block(n.Body); err != nil {
+				return err
+			}
+			g.line("} catch (Exception _ex) {")
+			g.indent++
+			g.line("object " + catchVar + " = _ex.Message;")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+			g.line("}")
+		}
 	default:
 		return fmt.Errorf("変換未対応の構文です: %T", s)
 	}
@@ -275,13 +442,34 @@ func (g *typedGen) expr(n Node) (string, error) {
 		}
 		switch g.target {
 		case "rust":
-			return "V::List(vec![" + strings.Join(parts, ", ") + "])", nil
+			return "V::List(std::rc::Rc::new(std::cell::RefCell::new(vec![" + strings.Join(parts, ", ") + "])))", nil
 		case "java":
 			return "listOf(" + strings.Join(parts, ", ") + ")", nil
 		case "csharp":
 			return "ListOf(" + strings.Join(parts, ", ") + ")", nil
 		}
 	case *Dict:
+		parts := []string{}
+		for i, k := range x.Keys {
+			v, err := g.expr(x.Vals[i])
+			if err != nil {
+				return "", err
+			}
+			switch g.target {
+			case "rust":
+				parts = append(parts, "("+strconv.Quote(k)+".to_string(), "+v+")")
+			case "java", "csharp":
+				parts = append(parts, strconv.Quote(k)+", "+v)
+			}
+		}
+		switch g.target {
+		case "rust":
+			return "V::Dict(std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::from([" + strings.Join(parts, ", ") + "]))))", nil
+		case "java":
+			return "dictOf(" + strings.Join(parts, ", ") + ")", nil
+		case "csharp":
+			return "DictOf(" + strings.Join(parts, ", ") + ")", nil
+		}
 		return "", fmt.Errorf("%s変換では辞書は未対応です", g.target)
 	case *Index:
 		o, err := g.expr(x.Obj)
@@ -348,6 +536,20 @@ func (g *typedGen) expr(n Node) (string, error) {
 			args = append(args, v)
 		}
 		joined := strings.Join(args, ", ")
+		if x.Name == "__callMethod" {
+			switch g.target {
+			case "rust":
+				rest := "vec![]"
+				if len(args) > 2 {
+					rest = "vec![" + strings.Join(args[2:], ", ") + "]"
+				}
+				return "uni_call_method(" + args[0] + ", " + args[1] + ", " + rest + ")", nil
+			case "java":
+				return "callMethod(" + joined + ")", nil
+			case "csharp":
+				return "CallMethod(" + joined + ")", nil
+			}
+		}
 		switch x.Name {
 		case "print":
 			switch g.target {
@@ -410,14 +612,15 @@ func (g *typedGen) expr(n Node) (string, error) {
 }
 
 const rustPrelude = `#[derive(Clone, Debug)]
-enum V { Null, Bool(bool), Num(f64), Str(String), List(Vec<V>) }
+enum V { Null, Bool(bool), Num(f64), Str(String), List(std::rc::Rc<std::cell::RefCell<Vec<V>>>), Dict(std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, V>>>) }
 fn s(v: &V) -> String {
     match v {
         V::Null => "null".to_string(),
         V::Bool(b) => b.to_string(),
         V::Num(n) => if n.fract() == 0.0 { format!("{}", *n as i64) } else { format!("{}", n) },
         V::Str(x) => x.clone(),
-        V::List(xs) => format!("[{}]", xs.iter().map(|e| s(e)).collect::<Vec<_>>().join(", ")),
+        V::List(xs) => format!("[{}]", xs.borrow().iter().map(|e| s(e)).collect::<Vec<_>>().join(", ")),
+        V::Dict(m) => format!("{{{}}}", m.borrow().iter().map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")),
     }
 }
 fn num(v: &V) -> f64 { match v { V::Num(n) => *n, V::Str(x) => x.parse().unwrap_or(0.0), _ => 0.0 } }
@@ -435,13 +638,14 @@ fn lt(a: V, b: V) -> V { V::Bool(num(&a) < num(&b)) }
 fn le(a: V, b: V) -> V { V::Bool(num(&a) <= num(&b)) }
 fn gt(a: V, b: V) -> V { V::Bool(num(&a) > num(&b)) }
 fn ge(a: V, b: V) -> V { V::Bool(num(&a) >= num(&b)) }
-fn lenv(a: V) -> V { V::Num(match &a { V::List(xs) => xs.len() as f64, V::Str(x) => x.chars().count() as f64, _ => 0.0 }) }
-fn rangev(a: V) -> V { V::List((0..num(&a) as i64).map(|i| V::Num(i as f64)).collect()) }
-fn list(a: V) -> Vec<V> { match a { V::List(xs) => xs, _ => vec![] } }
-fn index(a: V, i: V) -> V { match a { V::List(xs) => xs[num(&i) as usize].clone(), V::Str(x) => V::Str(x.chars().nth(num(&i) as usize).unwrap().to_string()), _ => V::Null } }
+fn lenv(a: V) -> V { V::Num(match &a { V::List(xs) => xs.borrow().len() as f64, V::Str(x) => x.chars().count() as f64, V::Dict(m) => m.borrow().len() as f64, _ => 0.0 }) }
+fn rangev(a: V) -> V { V::List(std::rc::Rc::new(std::cell::RefCell::new((0..num(&a) as i64).map(|i| V::Num(i as f64)).collect()))) }
+fn list(a: V) -> Vec<V> { match a { V::List(xs) => xs.borrow().clone(), _ => vec![] } }
+fn index(a: V, i: V) -> V { match a { V::List(xs) => xs.borrow()[num(&i) as usize].clone(), V::Str(x) => V::Str(x.chars().nth(num(&i) as usize).unwrap().to_string()), V::Dict(m) => m.borrow().get(&s(&i)).cloned().unwrap_or(V::Null), _ => V::Null } }
+fn setindex(a: V, i: V, v: V) { match a { V::List(xs) => { xs.borrow_mut()[num(&i) as usize] = v; } V::Dict(m) => { m.borrow_mut().insert(s(&i), v); } _ => {} } }
 fn strv(a: V) -> V { V::Str(s(&a)) }
 fn intv(a: V) -> V { V::Num(num(&a).trunc()) }
-fn pushv(a: V, b: V) -> V { let mut xs = list(a); xs.push(b); V::List(xs) }
+fn pushv(a: V, b: V) -> V { let mut xs = list(a); xs.push(b); V::List(std::rc::Rc::new(std::cell::RefCell::new(xs))) }
 
 `
 
@@ -451,6 +655,7 @@ public class Main {
         if (v == null) return "null";
         if (v instanceof Double) { double d = (Double) v; return d == Math.floor(d) ? String.valueOf((long) d) : String.valueOf(d); }
         if (v instanceof List) { List<?> xs = (List<?>) v; List<String> p = new ArrayList<>(); for (Object e : xs) p.add(s(e)); return "[" + String.join(", ", p) + "]"; }
+        if (v instanceof Map) { Map<?, ?> m = (Map<?, ?>) v; List<String> p = new ArrayList<>(); for (Map.Entry<?, ?> e : m.entrySet()) p.add(e.getKey() + ": " + s(e.getValue())); return "{" + String.join(", ", p) + "}"; }
         return String.valueOf(v);
     }
     static double num(Object v) { return v instanceof Number ? ((Number) v).doubleValue() : Double.parseDouble(String.valueOf(v)); }
@@ -468,14 +673,16 @@ public class Main {
     static Object le(Object a, Object b) { return num(a) <= num(b); }
     static Object gt(Object a, Object b) { return num(a) > num(b); }
     static Object ge(Object a, Object b) { return num(a) >= num(b); }
-    static Object lenv(Object a) { if (a instanceof List) return (double) ((List<?>) a).size(); if (a instanceof String) return (double) ((String) a).length(); return 0.0; }
+    static Object lenv(Object a) { if (a instanceof List) return (double) ((List<?>) a).size(); if (a instanceof String) return (double) ((String) a).length(); if (a instanceof Map) return (double) ((Map<?, ?>) a).size(); return 0.0; }
     static Object rangev(Object a) { List<Object> o = new ArrayList<>(); for (int i = 0; i < num(a); i++) o.add((double) i); return o; }
     static List<Object> list(Object a) { return a instanceof List ? (List<Object>) a : new ArrayList<>(); }
     static List<Object> listOf(Object... xs) { return new ArrayList<>(Arrays.asList(xs)); }
-    static Object index(Object a, Object i) { if (a instanceof List) return ((List<?>) a).get((int) num(i)); if (a instanceof String) return String.valueOf(((String) a).charAt((int) num(i))); return null; }
+    static Object index(Object a, Object i) { if (a instanceof List) return ((List<?>) a).get((int) num(i)); if (a instanceof String) return String.valueOf(((String) a).charAt((int) num(i))); if (a instanceof Map) return ((Map<?, ?>) a).get(s(i)); return null; }
     static Object strv(Object a) { return s(a); }
     static Object intv(Object a) { return Math.floor(num(a)); }
     static Object pushv(Object a, Object b) { List<Object> o = new ArrayList<>(list(a)); o.add(b); return o; }
+    static Object dictOf(Object... kv) { Map<String, Object> m = new LinkedHashMap<>(); for (int i = 0; i + 1 < kv.length; i += 2) m.put(s(kv[i]), kv[i + 1]); return m; }
+    static void setindex(Object a, Object i, Object v) { if (a instanceof List) ((List<Object>) a).set((int) num(i), v); else if (a instanceof Map) ((Map<String, Object>) a).put(s(i), v); }
 `
 
 const csharpPreludeHead = `using System;
@@ -486,6 +693,7 @@ class Program {
         if (v is double) { double d = (double)v; return d == Math.Floor(d) ? ((long)d).ToString() : d.ToString(); }
         if (v is bool) return ((bool)v) ? "true" : "false";
         if (v is List<object>) { var p = new List<string>(); foreach (var e in (List<object>)v) p.Add(S(e)); return "[" + string.Join(", ", p) + "]"; }
+        if (v is Dictionary<string, object>) { var p = new List<string>(); foreach (var kv in (Dictionary<string, object>)v) p.Add(kv.Key + ": " + S(kv.Value)); return "{" + string.Join(", ", p) + "}"; }
         return v.ToString();
     }
     static double Num(object v) { return v is double ? (double)v : double.Parse(S(v)); }
@@ -503,12 +711,14 @@ class Program {
     static object Le(object a, object b) { return Num(a) <= Num(b); }
     static object Gt(object a, object b) { return Num(a) > Num(b); }
     static object Ge(object a, object b) { return Num(a) >= Num(b); }
-    static object Len(object a) { if (a is List<object>) return (double)((List<object>)a).Count; if (a is string) return (double)((string)a).Length; return 0.0; }
+    static object Len(object a) { if (a is List<object>) return (double)((List<object>)a).Count; if (a is string) return (double)((string)a).Length; if (a is Dictionary<string, object>) return (double)((Dictionary<string, object>)a).Count; return 0.0; }
     static object Range(object a) { var o = new List<object>(); for (int i = 0; i < Num(a); i++) o.Add((double)i); return o; }
     static List<object> ListOf(params object[] xs) { return new List<object>(xs); }
     static List<object> ListOf(object a) { return a is List<object> ? (List<object>)a : new List<object>(); }
-    static object Index(object a, object i) { if (a is List<object>) return ((List<object>)a)[(int)Num(i)]; if (a is string) return ((string)a)[(int)Num(i)].ToString(); return null; }
+    static object Index(object a, object i) { if (a is List<object>) return ((List<object>)a)[(int)Num(i)]; if (a is string) return ((string)a)[(int)Num(i)].ToString(); if (a is Dictionary<string, object>) { object v; return ((Dictionary<string, object>)a).TryGetValue(S(i), out v) ? v : null; } return null; }
     static object Str(object a) { return S(a); }
     static object Int(object a) { return Math.Floor(Num(a)); }
     static object Push(object a, object b) { var o = new List<object>(ListOf(a)); o.Add(b); return o; }
+    static object DictOf(params object[] kv) { var m = new Dictionary<string, object>(); for (int i = 0; i + 1 < kv.Length; i += 2) m[S(kv[i])] = kv[i + 1]; return m; }
+    static void SetIndex(object a, object i, object v) { if (a is List<object>) ((List<object>)a)[(int)Num(i)] = v; else if (a is Dictionary<string, object>) ((Dictionary<string, object>)a)[S(i)] = v; }
 `

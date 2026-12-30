@@ -10,14 +10,16 @@ run UniLang itself.
 
 ## Features
 
-- **Language generation (9)**: Python, JavaScript, TypeScript, Go, Ruby,
-  PHP, Rust, Java, C#
+- **Language generation (13)**: Python, JavaScript, TypeScript, Go, Ruby,
+  PHP, Rust, Java, C#, Kotlin, Swift, C, C++
 - **Format conversion (7)**: JSON, YAML, TOML, XML, CSV, Markdown, HTML
-- **Reverse conversion**: JSON → UniLang, CSV → UniLang
+- **Reverse conversion**: JSON → UniLang, CSV → UniLang, YAML → UniLang,
+  TOML → UniLang
 - **Language core**: variables, arithmetic, string concatenation,
   comparison and logic, `if`/`else`, `while`, `for-in`, functions
   (recursion included), lists, dictionaries, and built-ins
-  (`print`, `len`, `range`, `str`, `int`, `push`)
+  (`print`, `len`, `range`, `str`, `int`, `push`), classes
+  (`class` / `this` / methods), and exceptions (`try` / `catch` / `throw`)
 - **Single binary**: statically linked, standard library only,
   cross-built for Linux / Windows / macOS
 
@@ -69,13 +71,13 @@ source and every conversion result.
 
 ## Limitations
 
-- Kotlin, Swift, C, and C++ generation are not yet supported.
-- YAML/TOML reverse conversion and per-language → UniLang conversion are
-  not yet supported.
-- Classes, exceptions, async, and generics stop with an explicit error
+- Per-language → UniLang conversion is not yet supported.
+- Async, generics, and class inheritance stop with an explicit error
   instead of being silently converted with changed meaning.
-- Rust, Java, and C# output includes a small generic value runtime;
-  execution of those outputs is not yet verified in CI.
+- Rust, Java, C#, Kotlin, Swift, C, and C++ output includes a small
+  generic value runtime. C, C++, and Java outputs are verified by
+  execution; Rust, C#, Kotlin, and Swift outputs are generation-checked
+  only (no compiler in the verification environment).
 
 See [design.md](design.md) for the design and the staged plan.
 

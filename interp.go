@@ -9,15 +9,16 @@ import (
 )
 
 type Env struct {
-	vars   map[string]interface{}
-	order  []string
-	parent *Env
-	fns    map[string]*Fn
-	out    *strings.Builder
+	vars    map[string]interface{}
+	order   []string
+	parent  *Env
+	fns     map[string]*Fn
+	classes map[string]*Class
+	out     *strings.Builder
 }
 
 func newEnv(out *strings.Builder) *Env {
-	return &Env{vars: map[string]interface{}{}, fns: map[string]*Fn{}, out: out}
+	return &Env{vars: map[string]interface{}{}, fns: map[string]*Fn{}, classes: map[string]*Class{}, out: out}
 }
 
 func (e *Env) set(name string, v interface{}) {
@@ -53,7 +54,13 @@ const (
 	flowBreak
 	flowContinue
 	flowReturn
+	flowThrow
 )
+
+type Instance struct {
+	Class  *Class
+	Fields *OrderedMap
+}
 
 func truthy(v interface{}) bool {
 	switch x := v.(type) {
@@ -97,6 +104,8 @@ func stringify(v interface{}) string {
 			parts = append(parts, k+": "+stringify(x.Vals[k]))
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
+	case *Instance:
+		return stringify(x.Fields)
 	}
 	return fmt.Sprintf("%v", v)
 }
@@ -155,6 +164,25 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 			default:
 				return flowNormal, nil, fmt.Errorf("添字代入できない値です")
 			}
+		case *Member:
+			obj, err := e.eval(t.Obj)
+			if err != nil {
+				return flowNormal, nil, err
+			}
+			switch o := obj.(type) {
+			case *Instance:
+				if _, ok := o.Fields.Vals[t.Name]; !ok {
+					o.Fields.Keys = append(o.Fields.Keys, t.Name)
+				}
+				o.Fields.Vals[t.Name] = v
+			case *OrderedMap:
+				if _, ok := o.Vals[t.Name]; !ok {
+					o.Keys = append(o.Keys, t.Name)
+				}
+				o.Vals[t.Name] = v
+			default:
+				return flowNormal, nil, fmt.Errorf("メンバー代入できない値です")
+			}
 		}
 	case *ExprStmt:
 		_, err := e.eval(n.Val)
@@ -178,7 +206,7 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 				break
 			}
 			f, v, err := e.exec(n.Body)
-			if err != nil || f == flowReturn {
+			if err != nil || f == flowReturn || f == flowThrow {
 				return f, v, err
 			}
 			if f == flowBreak {
@@ -197,7 +225,7 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 		for _, item := range list {
 			e.set(n.Var, item)
 			f, v, err := e.exec(n.Body)
-			if err != nil || f == flowReturn {
+			if err != nil || f == flowReturn || f == flowThrow {
 				return f, v, err
 			}
 			if f == flowBreak {
@@ -206,6 +234,30 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 		}
 	case *Fn:
 		e.fns[n.Name] = n
+	case *Class:
+		e.classes[n.Name] = n
+	case *Throw:
+		v, err := e.eval(n.Val)
+		if err != nil {
+			return flowNormal, nil, err
+		}
+		return flowThrow, v, nil
+	case *Try:
+		f, v, err := e.exec(n.Body)
+		if err != nil {
+			if te, ok := err.(*thrownError); ok {
+				f, v, err = flowThrow, te.v, nil
+			} else {
+				return f, v, err
+			}
+		}
+		if f == flowThrow {
+			if n.CatchVar != "" {
+				e.set(n.CatchVar, v)
+			}
+			return e.exec(n.Catch)
+		}
+		return f, v, nil
 	case *Return:
 		v, err := e.eval(n.Val)
 		return flowReturn, v, err
@@ -284,6 +336,36 @@ func (e *Env) eval(n Node) (interface{}, error) {
 		return e.binary(x)
 	case *Call:
 		return e.call(x)
+	case *Member:
+		obj, err := e.eval(x.Obj)
+		if err != nil {
+			return nil, err
+		}
+		switch o := obj.(type) {
+		case *Instance:
+			return o.Fields.Vals[x.Name], nil
+		case *OrderedMap:
+			return o.Vals[x.Name], nil
+		}
+		return nil, fmt.Errorf("メンバー参照できない値です: %s", x.Name)
+	case *MethodCall:
+		obj, err := e.eval(x.Obj)
+		if err != nil {
+			return nil, err
+		}
+		inst, ok := obj.(*Instance)
+		if !ok {
+			return nil, fmt.Errorf("メソッド呼び出しできない値です: %s", x.Name)
+		}
+		args := []interface{}{}
+		for _, a := range x.Args {
+			v, err := e.eval(a)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, v)
+		}
+		return e.callMethod(inst, x.Name, args)
 	}
 	return nil, fmt.Errorf("評価できないノードです")
 }
@@ -371,6 +453,8 @@ func (e *Env) call(x *Call) (interface{}, error) {
 			return float64(len([]rune(v))), nil
 		case *OrderedMap:
 			return float64(len(v.Keys)), nil
+		case *Instance:
+			return float64(len(v.Fields.Keys)), nil
 		}
 	case "range":
 		n := int(args[0].(float64))
@@ -393,6 +477,23 @@ func (e *Env) call(x *Call) (interface{}, error) {
 		list := args[0].([]interface{})
 		return append(list, args[1]), nil
 	}
+	if cls, ok := e.lookupClass(x.Name); ok {
+		inst := &Instance{Class: cls, Fields: &OrderedMap{Vals: map[string]interface{}{}}}
+		hasInit := false
+		for _, m := range cls.Methods {
+			if m.Name == "init" {
+				hasInit = true
+			}
+		}
+		if hasInit {
+			if _, err := e.callMethod(inst, "init", args); err != nil {
+				return nil, err
+			}
+		} else if len(args) > 0 {
+			return nil, fmt.Errorf("クラス %s には init がありません", x.Name)
+		}
+		return inst, nil
+	}
 	fn, ok := e.fns[x.Name]
 	if !ok && e.parent != nil {
 		// 💡 親スコープの関数を探す
@@ -408,16 +509,60 @@ func (e *Env) call(x *Call) (interface{}, error) {
 	child := newEnv(e.out)
 	child.parent = e
 	child.fns = e.fns
+	child.classes = e.classes
 	for i, p := range fn.Params {
 		child.set(p, args[i])
 	}
-	_, v, err := child.exec(fn.Body)
+	f, v, err := child.exec(fn.Body)
+	if f == flowThrow {
+		return nil, &thrownError{v}
+	}
 	return v, err
+}
+
+type thrownError struct{ v interface{} }
+
+func (t *thrownError) Error() string { return "未捕捉の例外: " + stringify(t.v) }
+
+func (e *Env) lookupClass(name string) (*Class, bool) {
+	if c, ok := e.classes[name]; ok {
+		return c, true
+	}
+	if e.parent != nil {
+		return e.parent.lookupClass(name)
+	}
+	return nil, false
+}
+
+func (e *Env) callMethod(inst *Instance, name string, args []interface{}) (interface{}, error) {
+	for _, m := range inst.Class.Methods {
+		if m.Name == name {
+			child := newEnv(e.out)
+			child.parent = e
+			child.fns = e.fns
+			child.classes = e.classes
+			child.set("this", inst)
+			for i, p := range m.Params {
+				if i < len(args) {
+					child.set(p, args[i])
+				}
+			}
+			f, v, err := child.exec(m.Body)
+			if f == flowThrow {
+				return nil, &thrownError{v}
+			}
+			return v, err
+		}
+	}
+	return nil, fmt.Errorf("未定義のメソッド: %s.%s", inst.Class.Name, name)
 }
 
 func runProgram(prog *Program) (string, *Env, error) {
 	var out strings.Builder
 	env := newEnv(&out)
-	_, _, err := env.exec(prog.Stmts)
+	f, v, err := env.exec(prog.Stmts)
+	if err == nil && f == flowThrow {
+		err = &thrownError{v}
+	}
 	return out.String(), env, err
 }

@@ -127,5 +127,13 @@ func uniIndex(a, idx any) any {
 	return nil
 }
 func uniInt(a any) any { return math.Trunc(uniNum(a)) }
+func uniSetIndex(a, idx, v any) {
+	switch x := a.(type) {
+	case []any:
+		x[int(uniNum(idx))] = v
+	case map[string]any:
+		x[uniStr(idx)] = v
+	}
+}
 
 `

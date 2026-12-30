@@ -34,6 +34,16 @@ type Fn struct {
 	Body   []Node
 }
 type Return struct{ Val Node }
+type Class struct {
+	Name    string
+	Methods []*Fn
+}
+type Throw struct{ Val Node }
+type Try struct {
+	Body     []Node
+	CatchVar string
+	Catch    []Node
+}
 type Break struct{}
 type Continue struct{}
 
@@ -59,29 +69,43 @@ type Binary struct {
 	Op   string
 	L, R Node
 }
+type Member struct {
+	Obj  Node
+	Name string
+}
+type MethodCall struct {
+	Obj  Node
+	Name string
+	Args []Node
+}
 type Unary struct {
 	Op string
 	V  Node
 }
 
-func (*Let) node()      {}
-func (*Assign) node()   {}
-func (*ExprStmt) node() {}
-func (*If) node()       {}
-func (*While) node()    {}
-func (*For) node()      {}
-func (*Fn) node()       {}
-func (*Return) node()   {}
-func (*Break) node()    {}
-func (*Continue) node() {}
-func (*Num) node()      {}
-func (*Str) node()      {}
-func (*Bool) node()     {}
-func (*Null) node()     {}
-func (*Ident) node()    {}
-func (*List) node()     {}
-func (*Dict) node()     {}
-func (*Index) node()    {}
-func (*Call) node()     {}
-func (*Binary) node()   {}
-func (*Unary) node()    {}
+func (*Let) node()        {}
+func (*Assign) node()     {}
+func (*ExprStmt) node()   {}
+func (*If) node()         {}
+func (*While) node()      {}
+func (*For) node()        {}
+func (*Fn) node()         {}
+func (*Return) node()     {}
+func (*Break) node()      {}
+func (*Continue) node()   {}
+func (*Num) node()        {}
+func (*Str) node()        {}
+func (*Bool) node()       {}
+func (*Null) node()       {}
+func (*Ident) node()      {}
+func (*List) node()       {}
+func (*Dict) node()       {}
+func (*Index) node()      {}
+func (*Call) node()       {}
+func (*Binary) node()     {}
+func (*Unary) node()      {}
+func (*Class) node()      {}
+func (*Throw) node()      {}
+func (*Try) node()        {}
+func (*Member) node()     {}
+func (*MethodCall) node() {}

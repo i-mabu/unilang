@@ -19,6 +19,8 @@ var keywords = map[string]bool{
 	"let": true, "if": true, "else": true, "while": true, "for": true,
 	"in": true, "fn": true, "return": true, "break": true,
 	"continue": true, "true": true, "false": true, "null": true,
+	"class": true, "this": true, "try": true, "catch": true, "throw": true,
+	"async": true, "await": true,
 }
 
 func lex(src string) ([]Token, error) {
@@ -106,7 +108,7 @@ func lex(src string) ([]Token, error) {
 			i += 2
 			continue
 		}
-		if strings.ContainsRune("+-*/%<>=!(){}[],:;", c) {
+		if strings.ContainsRune("+-*/%<>=!(){}[],:;.", c) {
 			toks = append(toks, Token{"sym", string(c), 0, line})
 			i++
 			continue
