@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root>
+  <title>UniLang</title>
+  <version>1</version>
+  <tags>language</tags>
+  <tags>converter</tags>
+  <owner>
+    <name>mabu</name>
+    <active>true</active>
+  </owner>
+  <rows>
+    <name>python</name>
+    <score>90</score>
+  </rows>
+  <rows>
+    <name>go</name>
+    <score>95</score>
+  </rows>
+</root>

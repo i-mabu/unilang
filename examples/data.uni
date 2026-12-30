@@ -1,0 +1,8 @@
+let title = "UniLang"
+let version = 1
+let tags = ["language", "converter"]
+let owner = {"name": "mabu", "active": true}
+let rows = [
+  {"name": "python", "score": 90},
+  {"name": "go", "score": 95}
+]

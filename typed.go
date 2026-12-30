@@ -1,0 +1,514 @@
+// 📌 静的型付けターゲット（Rust/Java/C#）生成
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type typedGen struct {
+	target string
+	sb     strings.Builder
+	indent int
+}
+
+func (g *typedGen) line(s string) {
+	g.sb.WriteString(strings.Repeat("    ", g.indent) + s + "\n")
+}
+func (g *typedGen) semi() string { return ";" }
+
+func generateTyped(prog *Program, target string) (string, error) {
+	g := &typedGen{target: target}
+	switch target {
+	case "rust":
+		g.sb.WriteString(rustPrelude)
+	case "java":
+		g.sb.WriteString(javaPreludeHead)
+	case "csharp":
+		g.sb.WriteString(csharpPreludeHead)
+	}
+	var fns []*Fn
+	for _, s := range prog.Stmts {
+		if f, ok := s.(*Fn); ok {
+			fns = append(fns, f)
+		}
+	}
+	for _, f := range fns {
+		if err := g.fn(f); err != nil {
+			return "", err
+		}
+	}
+	switch target {
+	case "rust":
+		g.line("fn main() {")
+	case "java":
+		g.line("public static void main(String[] args) {")
+	case "csharp":
+		g.line("static void Main() {")
+	}
+	g.indent++
+	for _, s := range prog.Stmts {
+		if _, ok := s.(*Fn); ok {
+			continue
+		}
+		if err := g.stmt(s); err != nil {
+			return "", err
+		}
+	}
+	g.indent--
+	g.line("}")
+	if target == "java" || target == "csharp" {
+		g.line("}")
+	}
+	return g.sb.String(), nil
+}
+
+func (g *typedGen) fn(f *Fn) error {
+	switch g.target {
+	case "rust":
+		params := make([]string, len(f.Params))
+		for i, p := range f.Params {
+			params[i] = p + ": V"
+		}
+		g.line("fn " + f.Name + "(" + strings.Join(params, ", ") + ") -> V {")
+	case "java":
+		params := make([]string, len(f.Params))
+		for i, p := range f.Params {
+			params[i] = "Object " + p
+		}
+		g.line("static Object " + f.Name + "(" + strings.Join(params, ", ") + ") {")
+	case "csharp":
+		params := make([]string, len(f.Params))
+		for i, p := range f.Params {
+			params[i] = "object " + p
+		}
+		g.line("static object " + f.Name + "(" + strings.Join(params, ", ") + ") {")
+	}
+	g.indent++
+	for _, s := range f.Body {
+		if err := g.stmt(s); err != nil {
+			return err
+		}
+	}
+	if g.target == "rust" {
+		g.line("V::Null")
+	} else {
+		g.line("return null;")
+	}
+	g.indent--
+	g.line("}")
+	return nil
+}
+
+func (g *typedGen) block(stmts []Node) error {
+	g.indent++
+	for _, s := range stmts {
+		if err := g.stmt(s); err != nil {
+			return err
+		}
+	}
+	g.indent--
+	return nil
+}
+
+func (g *typedGen) truthyWrap(c string) string {
+	switch g.target {
+	case "rust":
+		return "truthy(&" + c + ")"
+	case "java":
+		return "truthy(" + c + ")"
+	case "csharp":
+		return "Truthy(" + c + ")"
+	}
+	return c
+}
+
+func (g *typedGen) stmt(s Node) error {
+	switch n := s.(type) {
+	case *Let:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		switch g.target {
+		case "rust":
+			g.line("let mut " + n.Name + ": V = " + v + ";")
+		case "java":
+			g.line("Object " + n.Name + " = " + v + ";")
+		case "csharp":
+			g.line("object " + n.Name + " = " + v + ";")
+		}
+	case *Assign:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		if id, ok := n.Target.(*Ident); ok {
+			g.line(id.Name + " = " + v + ";")
+		} else {
+			return fmt.Errorf("%s変換では添字代入は未対応です", g.target)
+		}
+	case *ExprStmt:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		g.line(v + ";")
+	case *If:
+		c, err := g.expr(n.Cond)
+		if err != nil {
+			return err
+		}
+		g.line("if " + g.truthyWrap(c) + " {")
+		if err := g.block(n.Then); err != nil {
+			return err
+		}
+		if len(n.Else) > 0 {
+			g.line("} else {")
+			if err := g.block(n.Else); err != nil {
+				return err
+			}
+		}
+		g.line("}")
+	case *While:
+		c, err := g.expr(n.Cond)
+		if err != nil {
+			return err
+		}
+		g.line("while " + g.truthyWrap(c) + " {")
+		if err := g.block(n.Body); err != nil {
+			return err
+		}
+		g.line("}")
+	case *For:
+		iter, err := g.expr(n.Iter)
+		if err != nil {
+			return err
+		}
+		switch g.target {
+		case "rust":
+			g.line("for " + n.Var + " in list(" + iter + ") {")
+		case "java":
+			g.line("for (Object " + n.Var + " : list(" + iter + ")) {")
+		case "csharp":
+			g.line("foreach (object " + n.Var + " in ListOf(" + iter + ")) {")
+		}
+		if err := g.block(n.Body); err != nil {
+			return err
+		}
+		g.line("}")
+	case *Return:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		if g.target == "rust" {
+			g.line("return " + v + ";")
+		} else {
+			g.line("return " + v + ";")
+		}
+	case *Break:
+		g.line("break;")
+	case *Continue:
+		g.line("continue;")
+	default:
+		return fmt.Errorf("変換未対応の構文です: %T", s)
+	}
+	return nil
+}
+
+func (g *typedGen) num(v float64) string {
+	s := strconv.FormatFloat(v, 'g', -1, 64)
+	switch g.target {
+	case "rust":
+		if !strings.Contains(s, ".") {
+			s += ".0"
+		}
+		return "V::Num(" + s + ")"
+	case "java":
+		if !strings.Contains(s, ".") {
+			s += ".0"
+		}
+		return s
+	case "csharp":
+		if !strings.Contains(s, ".") {
+			s += ".0"
+		}
+		return s
+	}
+	return s
+}
+
+func (g *typedGen) expr(n Node) (string, error) {
+	switch x := n.(type) {
+	case *Num:
+		return g.num(x.V), nil
+	case *Str:
+		if g.target == "rust" {
+			return "V::Str(" + strconv.Quote(x.V) + ".to_string())", nil
+		}
+		return strconv.Quote(x.V), nil
+	case *Bool:
+		if g.target == "rust" {
+			return fmt.Sprintf("V::Bool(%v)", x.V), nil
+		}
+		return fmt.Sprintf("%v", x.V), nil
+	case *Null:
+		if g.target == "rust" {
+			return "V::Null", nil
+		}
+		return "null", nil
+	case *Ident:
+		if g.target == "rust" {
+			return x.Name + ".clone()", nil
+		}
+		return x.Name, nil
+	case *List:
+		parts := []string{}
+		for _, e := range x.Elems {
+			v, err := g.expr(e)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, v)
+		}
+		switch g.target {
+		case "rust":
+			return "V::List(vec![" + strings.Join(parts, ", ") + "])", nil
+		case "java":
+			return "listOf(" + strings.Join(parts, ", ") + ")", nil
+		case "csharp":
+			return "ListOf(" + strings.Join(parts, ", ") + ")", nil
+		}
+	case *Dict:
+		return "", fmt.Errorf("%s変換では辞書は未対応です", g.target)
+	case *Index:
+		o, err := g.expr(x.Obj)
+		if err != nil {
+			return "", err
+		}
+		idx, err := g.expr(x.Idx)
+		if err != nil {
+			return "", err
+		}
+		switch g.target {
+		case "rust":
+			return "index(" + o + ", " + idx + ")", nil
+		case "java":
+			return "index(" + o + ", " + idx + ")", nil
+		case "csharp":
+			return "Index(" + o + ", " + idx + ")", nil
+		}
+	case *Unary:
+		v, err := g.expr(x.V)
+		if err != nil {
+			return "", err
+		}
+		if x.Op == "-" {
+			switch g.target {
+			case "rust":
+				return "neg(" + v + ")", nil
+			case "java":
+				return "neg(" + v + ")", nil
+			case "csharp":
+				return "Neg(" + v + ")", nil
+			}
+		}
+		return "(!" + g.truthyWrap(v) + ")", nil
+	case *Binary:
+		l, err := g.expr(x.L)
+		if err != nil {
+			return "", err
+		}
+		r, err := g.expr(x.R)
+		if err != nil {
+			return "", err
+		}
+		if x.Op == "&&" || x.Op == "||" {
+			return "(" + g.truthyWrap(l) + " " + x.Op + " " + g.truthyWrap(r) + ")", nil
+		}
+		names := map[string][3]string{
+			"+": {"add", "add", "Add"}, "-": {"sub", "sub", "Sub"},
+			"*": {"mul", "mul", "Mul"}, "/": {"div", "div", "Div"},
+			"%": {"modv", "modv", "Mod"}, "==": {"eq", "eq", "Eq"},
+			"!=": {"ne", "ne", "Ne"}, "<": {"lt", "lt", "Lt"},
+			"<=": {"le", "le", "Le"}, ">": {"gt", "gt", "Gt"},
+			">=": {"ge", "ge", "Ge"},
+		}
+		idx := map[string]int{"rust": 0, "java": 1, "csharp": 2}[g.target]
+		return names[x.Op][idx] + "(" + l + ", " + r + ")", nil
+	case *Call:
+		args := []string{}
+		for _, a := range x.Args {
+			v, err := g.expr(a)
+			if err != nil {
+				return "", err
+			}
+			args = append(args, v)
+		}
+		joined := strings.Join(args, ", ")
+		switch x.Name {
+		case "print":
+			switch g.target {
+			case "rust":
+				return "printv(vec![" + joined + "])", nil
+			case "java":
+				return "printv(" + joined + ")", nil
+			case "csharp":
+				return "Print(" + joined + ")", nil
+			}
+		case "len":
+			switch g.target {
+			case "rust":
+				return "lenv(" + joined + ")", nil
+			case "java":
+				return "lenv(" + joined + ")", nil
+			case "csharp":
+				return "Len(" + joined + ")", nil
+			}
+		case "range":
+			switch g.target {
+			case "rust":
+				return "rangev(" + joined + ")", nil
+			case "java":
+				return "rangev(" + joined + ")", nil
+			case "csharp":
+				return "Range(" + joined + ")", nil
+			}
+		case "str":
+			switch g.target {
+			case "rust":
+				return "strv(" + joined + ")", nil
+			case "java":
+				return "strv(" + joined + ")", nil
+			case "csharp":
+				return "Str(" + joined + ")", nil
+			}
+		case "int":
+			switch g.target {
+			case "rust":
+				return "intv(" + joined + ")", nil
+			case "java":
+				return "intv(" + joined + ")", nil
+			case "csharp":
+				return "Int(" + joined + ")", nil
+			}
+		case "push":
+			switch g.target {
+			case "rust":
+				return "pushv(" + joined + ")", nil
+			case "java":
+				return "pushv(" + joined + ")", nil
+			case "csharp":
+				return "Push(" + joined + ")", nil
+			}
+		}
+		return x.Name + "(" + joined + ")", nil
+	}
+	return "", fmt.Errorf("変換未対応の式です: %T", n)
+}
+
+const rustPrelude = `#[derive(Clone, Debug)]
+enum V { Null, Bool(bool), Num(f64), Str(String), List(Vec<V>) }
+fn s(v: &V) -> String {
+    match v {
+        V::Null => "null".to_string(),
+        V::Bool(b) => b.to_string(),
+        V::Num(n) => if n.fract() == 0.0 { format!("{}", *n as i64) } else { format!("{}", n) },
+        V::Str(x) => x.clone(),
+        V::List(xs) => format!("[{}]", xs.iter().map(|e| s(e)).collect::<Vec<_>>().join(", ")),
+    }
+}
+fn num(v: &V) -> f64 { match v { V::Num(n) => *n, V::Str(x) => x.parse().unwrap_or(0.0), _ => 0.0 } }
+fn truthy(v: &V) -> bool { match v { V::Null => false, V::Bool(b) => *b, V::Num(n) => *n != 0.0, V::Str(x) => !x.is_empty(), _ => true } }
+fn printv(args: Vec<V>) -> V { println!("{}", args.iter().map(|a| s(a)).collect::<Vec<_>>().join(" ")); V::Null }
+fn add(a: V, b: V) -> V { if matches!(a, V::Str(_)) || matches!(b, V::Str(_)) { V::Str(s(&a) + &s(&b)) } else { V::Num(num(&a) + num(&b)) } }
+fn sub(a: V, b: V) -> V { V::Num(num(&a) - num(&b)) }
+fn mul(a: V, b: V) -> V { V::Num(num(&a) * num(&b)) }
+fn div(a: V, b: V) -> V { V::Num(num(&a) / num(&b)) }
+fn modv(a: V, b: V) -> V { V::Num(num(&a) % num(&b)) }
+fn neg(a: V) -> V { V::Num(-num(&a)) }
+fn eq(a: V, b: V) -> V { V::Bool(s(&a) == s(&b)) }
+fn ne(a: V, b: V) -> V { V::Bool(s(&a) != s(&b)) }
+fn lt(a: V, b: V) -> V { V::Bool(num(&a) < num(&b)) }
+fn le(a: V, b: V) -> V { V::Bool(num(&a) <= num(&b)) }
+fn gt(a: V, b: V) -> V { V::Bool(num(&a) > num(&b)) }
+fn ge(a: V, b: V) -> V { V::Bool(num(&a) >= num(&b)) }
+fn lenv(a: V) -> V { V::Num(match &a { V::List(xs) => xs.len() as f64, V::Str(x) => x.chars().count() as f64, _ => 0.0 }) }
+fn rangev(a: V) -> V { V::List((0..num(&a) as i64).map(|i| V::Num(i as f64)).collect()) }
+fn list(a: V) -> Vec<V> { match a { V::List(xs) => xs, _ => vec![] } }
+fn index(a: V, i: V) -> V { match a { V::List(xs) => xs[num(&i) as usize].clone(), V::Str(x) => V::Str(x.chars().nth(num(&i) as usize).unwrap().to_string()), _ => V::Null } }
+fn strv(a: V) -> V { V::Str(s(&a)) }
+fn intv(a: V) -> V { V::Num(num(&a).trunc()) }
+fn pushv(a: V, b: V) -> V { let mut xs = list(a); xs.push(b); V::List(xs) }
+
+`
+
+const javaPreludeHead = `import java.util.*;
+public class Main {
+    static String s(Object v) {
+        if (v == null) return "null";
+        if (v instanceof Double) { double d = (Double) v; return d == Math.floor(d) ? String.valueOf((long) d) : String.valueOf(d); }
+        if (v instanceof List) { List<?> xs = (List<?>) v; List<String> p = new ArrayList<>(); for (Object e : xs) p.add(s(e)); return "[" + String.join(", ", p) + "]"; }
+        return String.valueOf(v);
+    }
+    static double num(Object v) { return v instanceof Number ? ((Number) v).doubleValue() : Double.parseDouble(String.valueOf(v)); }
+    static boolean truthy(Object v) { if (v == null) return false; if (v instanceof Boolean) return (Boolean) v; if (v instanceof Number) return num(v) != 0; if (v instanceof String) return !((String) v).isEmpty(); return true; }
+    static Object printv(Object... args) { List<String> p = new ArrayList<>(); for (Object a : args) p.add(s(a)); System.out.println(String.join(" ", p)); return null; }
+    static Object add(Object a, Object b) { if (a instanceof String || b instanceof String) return s(a) + s(b); return num(a) + num(b); }
+    static Object sub(Object a, Object b) { return num(a) - num(b); }
+    static Object mul(Object a, Object b) { return num(a) * num(b); }
+    static Object div(Object a, Object b) { return num(a) / num(b); }
+    static Object modv(Object a, Object b) { return num(a) % num(b); }
+    static Object neg(Object a) { return -num(a); }
+    static Object eq(Object a, Object b) { return s(a).equals(s(b)); }
+    static Object ne(Object a, Object b) { return !s(a).equals(s(b)); }
+    static Object lt(Object a, Object b) { return num(a) < num(b); }
+    static Object le(Object a, Object b) { return num(a) <= num(b); }
+    static Object gt(Object a, Object b) { return num(a) > num(b); }
+    static Object ge(Object a, Object b) { return num(a) >= num(b); }
+    static Object lenv(Object a) { if (a instanceof List) return (double) ((List<?>) a).size(); if (a instanceof String) return (double) ((String) a).length(); return 0.0; }
+    static Object rangev(Object a) { List<Object> o = new ArrayList<>(); for (int i = 0; i < num(a); i++) o.add((double) i); return o; }
+    static List<Object> list(Object a) { return a instanceof List ? (List<Object>) a : new ArrayList<>(); }
+    static List<Object> listOf(Object... xs) { return new ArrayList<>(Arrays.asList(xs)); }
+    static Object index(Object a, Object i) { if (a instanceof List) return ((List<?>) a).get((int) num(i)); if (a instanceof String) return String.valueOf(((String) a).charAt((int) num(i))); return null; }
+    static Object strv(Object a) { return s(a); }
+    static Object intv(Object a) { return Math.floor(num(a)); }
+    static Object pushv(Object a, Object b) { List<Object> o = new ArrayList<>(list(a)); o.add(b); return o; }
+`
+
+const csharpPreludeHead = `using System;
+using System.Collections.Generic;
+class Program {
+    static string S(object v) {
+        if (v == null) return "null";
+        if (v is double) { double d = (double)v; return d == Math.Floor(d) ? ((long)d).ToString() : d.ToString(); }
+        if (v is bool) return ((bool)v) ? "true" : "false";
+        if (v is List<object>) { var p = new List<string>(); foreach (var e in (List<object>)v) p.Add(S(e)); return "[" + string.Join(", ", p) + "]"; }
+        return v.ToString();
+    }
+    static double Num(object v) { return v is double ? (double)v : double.Parse(S(v)); }
+    static bool Truthy(object v) { if (v == null) return false; if (v is bool) return (bool)v; if (v is double) return Num(v) != 0; if (v is string) return ((string)v).Length > 0; return true; }
+    static object Print(params object[] args) { var p = new List<string>(); foreach (var a in args) p.Add(S(a)); Console.WriteLine(string.Join(" ", p)); return null; }
+    static object Add(object a, object b) { if (a is string || b is string) return S(a) + S(b); return Num(a) + Num(b); }
+    static object Sub(object a, object b) { return Num(a) - Num(b); }
+    static object Mul(object a, object b) { return Num(a) * Num(b); }
+    static object Div(object a, object b) { return Num(a) / Num(b); }
+    static object Mod(object a, object b) { return Num(a) % Num(b); }
+    static object Neg(object a) { return -Num(a); }
+    static object Eq(object a, object b) { return S(a) == S(b); }
+    static object Ne(object a, object b) { return S(a) != S(b); }
+    static object Lt(object a, object b) { return Num(a) < Num(b); }
+    static object Le(object a, object b) { return Num(a) <= Num(b); }
+    static object Gt(object a, object b) { return Num(a) > Num(b); }
+    static object Ge(object a, object b) { return Num(a) >= Num(b); }
+    static object Len(object a) { if (a is List<object>) return (double)((List<object>)a).Count; if (a is string) return (double)((string)a).Length; return 0.0; }
+    static object Range(object a) { var o = new List<object>(); for (int i = 0; i < Num(a); i++) o.Add((double)i); return o; }
+    static List<object> ListOf(params object[] xs) { return new List<object>(xs); }
+    static List<object> ListOf(object a) { return a is List<object> ? (List<object>)a : new List<object>(); }
+    static object Index(object a, object i) { if (a is List<object>) return ((List<object>)a)[(int)Num(i)]; if (a is string) return ((string)a)[(int)Num(i)].ToString(); return null; }
+    static object Str(object a) { return S(a); }
+    static object Int(object a) { return Math.Floor(Num(a)); }
+    static object Push(object a, object b) { var o = new List<object>(ListOf(a)); o.Add(b); return o; }
+`

@@ -1,0 +1,121 @@
+// 📌 UniLang CLI
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+const version = "0.1.0"
+
+var langTargets = []string{"python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp"}
+var formatTargets = []string{"json", "yaml", "toml", "xml", "csv", "markdown", "html"}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "エラー:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		fmt.Println("使い方: unilang run <file.uni> / unilang convert --to <target> <file.uni> / unilang convert --from <format> <file> / unilang targets / unilang --version")
+		return nil
+	}
+	switch args[0] {
+	case "--version", "version":
+		fmt.Println("unilang", version)
+		return nil
+	case "targets":
+		fmt.Println("言語:", strings.Join(langTargets, ", "))
+		fmt.Println("形式:", strings.Join(formatTargets, ", "))
+		fmt.Println("逆変換: json, csv")
+		return nil
+	case "run":
+		if len(args) < 2 {
+			return fmt.Errorf("ファイルを指定してください")
+		}
+		src, err := os.ReadFile(args[1])
+		if err != nil {
+			return err
+		}
+		prog, err := parse(string(src))
+		if err != nil {
+			return err
+		}
+		out, _, err := runProgram(prog)
+		fmt.Print(out)
+		return err
+	case "convert":
+		var to, from, out, file string
+		rest := args[1:]
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case "--to":
+				i++
+				to = rest[i]
+			case "--from":
+				i++
+				from = rest[i]
+			case "-o":
+				i++
+				out = rest[i]
+			default:
+				file = rest[i]
+			}
+		}
+		if file == "" {
+			return fmt.Errorf("ファイルを指定してください")
+		}
+		src, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		var result string
+		if from != "" {
+			result, err = fromFormat(from, string(src))
+			if err != nil {
+				return err
+			}
+		} else {
+			if to == "" {
+				return fmt.Errorf("--to を指定してください")
+			}
+			prog, err := parse(string(src))
+			if err != nil {
+				return err
+			}
+			if contains(langTargets, to) {
+				result, err = generate(prog, to)
+			} else if contains(formatTargets, to) {
+				_, env, runErr := runProgram(prog)
+				if runErr != nil {
+					return runErr
+				}
+				result, err = convertFormat(env, to)
+			} else {
+				return fmt.Errorf("未対応の変換先です: %s", to)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if out != "" {
+			return os.WriteFile(out, []byte(result), 0o644)
+		}
+		fmt.Print(result)
+		return nil
+	}
+	return fmt.Errorf("不明なコマンドです: %s", args[0])
+}

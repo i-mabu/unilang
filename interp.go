@@ -1,0 +1,423 @@
+// 📌 インタプリタ
+package main
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+type Env struct {
+	vars   map[string]interface{}
+	order  []string
+	parent *Env
+	fns    map[string]*Fn
+	out    *strings.Builder
+}
+
+func newEnv(out *strings.Builder) *Env {
+	return &Env{vars: map[string]interface{}{}, fns: map[string]*Fn{}, out: out}
+}
+
+func (e *Env) set(name string, v interface{}) {
+	if _, ok := e.vars[name]; !ok {
+		e.order = append(e.order, name)
+	}
+	e.vars[name] = v
+}
+func (e *Env) get(name string) (interface{}, bool) {
+	if v, ok := e.vars[name]; ok {
+		return v, true
+	}
+	if e.parent != nil {
+		return e.parent.get(name)
+	}
+	return nil, false
+}
+func (e *Env) assign(name string, v interface{}) bool {
+	if _, ok := e.vars[name]; ok {
+		e.vars[name] = v
+		return true
+	}
+	if e.parent != nil {
+		return e.parent.assign(name, v)
+	}
+	return false
+}
+
+type flow int
+
+const (
+	flowNormal flow = iota
+	flowBreak
+	flowContinue
+	flowReturn
+)
+
+func truthy(v interface{}) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return x != ""
+	}
+	return true
+}
+
+func stringify(v interface{}) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case float64:
+		if x == math.Trunc(x) && !math.IsInf(x, 0) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case string:
+		return x
+	case []interface{}:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = stringify(e)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case *OrderedMap:
+		parts := []string{}
+		for _, k := range x.Keys {
+			parts = append(parts, k+": "+stringify(x.Vals[k]))
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+type OrderedMap struct {
+	Keys []string
+	Vals map[string]interface{}
+}
+
+func (e *Env) exec(stmts []Node) (flow, interface{}, error) {
+	for _, s := range stmts {
+		f, v, err := e.execOne(s)
+		if err != nil || f != flowNormal {
+			return f, v, err
+		}
+	}
+	return flowNormal, nil, nil
+}
+
+func (e *Env) execOne(s Node) (flow, interface{}, error) {
+	switch n := s.(type) {
+	case *Let:
+		v, err := e.eval(n.Val)
+		if err != nil {
+			return flowNormal, nil, err
+		}
+		e.set(n.Name, v)
+	case *Assign:
+		v, err := e.eval(n.Val)
+		if err != nil {
+			return flowNormal, nil, err
+		}
+		switch t := n.Target.(type) {
+		case *Ident:
+			if !e.assign(t.Name, v) {
+				e.set(t.Name, v)
+			}
+		case *Index:
+			obj, err := e.eval(t.Obj)
+			if err != nil {
+				return flowNormal, nil, err
+			}
+			idx, err := e.eval(t.Idx)
+			if err != nil {
+				return flowNormal, nil, err
+			}
+			switch o := obj.(type) {
+			case []interface{}:
+				o[int(idx.(float64))] = v
+			case *OrderedMap:
+				k := stringify(idx)
+				if _, ok := o.Vals[k]; !ok {
+					o.Keys = append(o.Keys, k)
+				}
+				o.Vals[k] = v
+			default:
+				return flowNormal, nil, fmt.Errorf("添字代入できない値です")
+			}
+		}
+	case *ExprStmt:
+		_, err := e.eval(n.Val)
+		return flowNormal, nil, err
+	case *If:
+		c, err := e.eval(n.Cond)
+		if err != nil {
+			return flowNormal, nil, err
+		}
+		if truthy(c) {
+			return e.exec(n.Then)
+		}
+		return e.exec(n.Else)
+	case *While:
+		for {
+			c, err := e.eval(n.Cond)
+			if err != nil {
+				return flowNormal, nil, err
+			}
+			if !truthy(c) {
+				break
+			}
+			f, v, err := e.exec(n.Body)
+			if err != nil || f == flowReturn {
+				return f, v, err
+			}
+			if f == flowBreak {
+				break
+			}
+		}
+	case *For:
+		iter, err := e.eval(n.Iter)
+		if err != nil {
+			return flowNormal, nil, err
+		}
+		list, ok := iter.([]interface{})
+		if !ok {
+			return flowNormal, nil, fmt.Errorf("forで回せるのはリストです")
+		}
+		for _, item := range list {
+			e.set(n.Var, item)
+			f, v, err := e.exec(n.Body)
+			if err != nil || f == flowReturn {
+				return f, v, err
+			}
+			if f == flowBreak {
+				break
+			}
+		}
+	case *Fn:
+		e.fns[n.Name] = n
+	case *Return:
+		v, err := e.eval(n.Val)
+		return flowReturn, v, err
+	case *Break:
+		return flowBreak, nil, nil
+	case *Continue:
+		return flowContinue, nil, nil
+	}
+	return flowNormal, nil, nil
+}
+
+func (e *Env) eval(n Node) (interface{}, error) {
+	switch x := n.(type) {
+	case *Num:
+		return x.V, nil
+	case *Str:
+		return x.V, nil
+	case *Bool:
+		return x.V, nil
+	case *Null:
+		return nil, nil
+	case *Ident:
+		if v, ok := e.get(x.Name); ok {
+			return v, nil
+		}
+		return nil, fmt.Errorf("未定義の変数: %s", x.Name)
+	case *List:
+		out := []interface{}{}
+		for _, el := range x.Elems {
+			v, err := e.eval(el)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	case *Dict:
+		m := &OrderedMap{Vals: map[string]interface{}{}}
+		for i, k := range x.Keys {
+			v, err := e.eval(x.Vals[i])
+			if err != nil {
+				return nil, err
+			}
+			m.Keys = append(m.Keys, k)
+			m.Vals[k] = v
+		}
+		return m, nil
+	case *Index:
+		obj, err := e.eval(x.Obj)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := e.eval(x.Idx)
+		if err != nil {
+			return nil, err
+		}
+		switch o := obj.(type) {
+		case []interface{}:
+			return o[int(idx.(float64))], nil
+		case string:
+			return string([]rune(o)[int(idx.(float64))]), nil
+		case *OrderedMap:
+			return o.Vals[stringify(idx)], nil
+		}
+		return nil, fmt.Errorf("添字参照できない値です")
+	case *Unary:
+		v, err := e.eval(x.V)
+		if err != nil {
+			return nil, err
+		}
+		if x.Op == "-" {
+			return -v.(float64), nil
+		}
+		return !truthy(v), nil
+	case *Binary:
+		return e.binary(x)
+	case *Call:
+		return e.call(x)
+	}
+	return nil, fmt.Errorf("評価できないノードです")
+}
+
+func (e *Env) binary(x *Binary) (interface{}, error) {
+	if x.Op == "&&" {
+		l, err := e.eval(x.L)
+		if err != nil || !truthy(l) {
+			return false, err
+		}
+		r, err := e.eval(x.R)
+		return truthy(r), err
+	}
+	if x.Op == "||" {
+		l, err := e.eval(x.L)
+		if err != nil || truthy(l) {
+			return true, err
+		}
+		r, err := e.eval(x.R)
+		return truthy(r), err
+	}
+	l, err := e.eval(x.L)
+	if err != nil {
+		return nil, err
+	}
+	r, err := e.eval(x.R)
+	if err != nil {
+		return nil, err
+	}
+	switch x.Op {
+	case "+":
+		if ls, ok := l.(string); ok {
+			return ls + stringify(r), nil
+		}
+		if rs, ok := r.(string); ok {
+			return stringify(l) + rs, nil
+		}
+		return l.(float64) + r.(float64), nil
+	case "-":
+		return l.(float64) - r.(float64), nil
+	case "*":
+		return l.(float64) * r.(float64), nil
+	case "/":
+		return l.(float64) / r.(float64), nil
+	case "%":
+		return math.Mod(l.(float64), r.(float64)), nil
+	case "==":
+		return stringify(l) == stringify(r), nil
+	case "!=":
+		return stringify(l) != stringify(r), nil
+	case "<":
+		return l.(float64) < r.(float64), nil
+	case "<=":
+		return l.(float64) <= r.(float64), nil
+	case ">":
+		return l.(float64) > r.(float64), nil
+	case ">=":
+		return l.(float64) >= r.(float64), nil
+	}
+	return nil, fmt.Errorf("不明な演算子: %s", x.Op)
+}
+
+func (e *Env) call(x *Call) (interface{}, error) {
+	args := []interface{}{}
+	for _, a := range x.Args {
+		v, err := e.eval(a)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, v)
+	}
+	switch x.Name {
+	case "print":
+		parts := make([]string, len(args))
+		for i, a := range args {
+			parts[i] = stringify(a)
+		}
+		e.out.WriteString(strings.Join(parts, " ") + "\n")
+		return nil, nil
+	case "len":
+		switch v := args[0].(type) {
+		case []interface{}:
+			return float64(len(v)), nil
+		case string:
+			return float64(len([]rune(v))), nil
+		case *OrderedMap:
+			return float64(len(v.Keys)), nil
+		}
+	case "range":
+		n := int(args[0].(float64))
+		out := []interface{}{}
+		for i := 0; i < n; i++ {
+			out = append(out, float64(i))
+		}
+		return out, nil
+	case "str":
+		return stringify(args[0]), nil
+	case "int":
+		switch v := args[0].(type) {
+		case float64:
+			return math.Trunc(v), nil
+		case string:
+			f, err := strconv.ParseFloat(v, 64)
+			return f, err
+		}
+	case "push":
+		list := args[0].([]interface{})
+		return append(list, args[1]), nil
+	}
+	fn, ok := e.fns[x.Name]
+	if !ok && e.parent != nil {
+		// 💡 親スコープの関数を探す
+		root := e
+		for root.parent != nil {
+			root = root.parent
+		}
+		fn, ok = root.fns[x.Name]
+	}
+	if !ok {
+		return nil, fmt.Errorf("未定義の関数: %s", x.Name)
+	}
+	child := newEnv(e.out)
+	child.parent = e
+	child.fns = e.fns
+	for i, p := range fn.Params {
+		child.set(p, args[i])
+	}
+	_, v, err := child.exec(fn.Body)
+	return v, err
+}
+
+func runProgram(prog *Program) (string, *Env, error) {
+	var out strings.Builder
+	env := newEnv(&out)
+	_, _, err := env.exec(prog.Stmts)
+	return out.String(), env, err
+}
