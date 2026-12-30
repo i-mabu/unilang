@@ -155,8 +155,93 @@ func TestReverseYAMLAndTOML(t *testing.T) {
 	}
 }
 
-func TestAsyncExplicitError(t *testing.T) {
-	if _, err := parse("async fn f() { return 1 }\n"); err == nil {
-		t.Fatal("asyncは明示エラーになるはず")
+func TestAsyncGenericsInheritance(t *testing.T) {
+	src := `
+async fn fetch(x) { return x * 2 }
+class Animal {
+  fn init(name) { this.name = name }
+  fn speak() { return this.name + " speaks" }
+}
+class Dog extends Animal {
+  fn init(name) { super.init(name) }
+  fn speak() { return super.speak() + " (wan)" }
+}
+fn identity<T>(x) { return x }
+class Box<T> {
+  fn init(v) { this.v = v }
+  fn get() { return this.v }
+}
+print(await fetch(21))
+print(Dog("Pochi").speak())
+print(identity<int>(42))
+print(Box<string>("hi").get())
+`
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runProgram(prog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "42\nPochi speaks (wan)\n42\nhi\n" {
+		t.Fatalf("出力不一致: %q", out)
+	}
+	// 💡 非同期対応ターゲットと明示エラーターゲット
+	for _, target := range []string{"python", "javascript", "typescript", "go"} {
+		if _, err := generate(prog, target); err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+	}
+	for _, target := range []string{"rust", "java", "csharp", "kotlin", "swift", "c", "cpp", "ruby", "php"} {
+		if _, err := generate(prog, target); err == nil {
+			t.Fatalf("%s: 非同期は明示エラーになるはず", target)
+		}
+	}
+	// 💡 継承・ジェネリクス単体は全ターゲット生成可
+	prog2, err := parse("class A { fn init(x) { this.x = x } fn get() { return this.x } }\nclass B extends A { fn init(x) { super.init(x) } }\nfn id<T>(x) { return x }\nprint(B(1).get() + id<int>(2))\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = runProgram(prog2)
+	if err != nil || out != "3\n" {
+		t.Fatalf("継承実行不一致: %q %v", out, err)
+	}
+	for _, target := range langTargets {
+		if _, err := generate(prog2, target); err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+	}
+}
+
+func TestReverseLanguages(t *testing.T) {
+	cases := map[string]struct{ src, want string }{
+		"python":     {"scores = [80, 90, 100]\ndef total(xs):\n    s = 0\n    for x in xs:\n        s += x\n    return s\nprint(total(scores))\n", "270\n"},
+		"javascript": {"let scores = [80, 90, 100];\nfunction total(xs) {\n  let s = 0;\n  for (let x of xs) { s = s + x; }\n  return s;\n}\nconsole.log(total(scores));\n", "270\n"},
+		"go":         {"package main\nimport \"fmt\"\nfunc total(xs any) any {\n\ts := 0\n\tfor _, x := range xs { s = s + x }\n\treturn s\n}\nfunc main() {\n\tscores := []any{80, 90, 100}\n\tfmt.Println(total(scores))\n}\n", "270\n"},
+	}
+	for lang, c := range cases {
+		uni, err := fromFormat(lang, c.src)
+		if err != nil {
+			t.Fatalf("%s: %v", lang, err)
+		}
+		prog, err := parse(uni)
+		if err != nil {
+			t.Fatalf("%s: %v (%s)", lang, err, uni)
+		}
+		out, _, err := runProgram(prog)
+		if err != nil || out != c.want {
+			t.Fatalf("%s: 出力不一致 %q %v (%s)", lang, out, err, uni)
+		}
+	}
+	// 💡 範囲外は明示エラー
+	if _, err := fromFormat("python", "import os\n"); err == nil {
+		t.Fatal("python importは明示エラーになるはず")
+	}
+	if _, err := fromFormat("javascript", "const f = () => 1;\n"); err == nil {
+		t.Fatal("javascriptアロー関数は明示エラーになるはず")
+	}
+	if _, err := fromFormat("go", "package main\nfunc main() { go f() }\n"); err == nil {
+		t.Fatal("go goroutineは明示エラーになるはず")
 	}
 }

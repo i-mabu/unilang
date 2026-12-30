@@ -326,6 +326,8 @@ func fromFormat(format, src string) (string, error) {
 		return parseYAML(src)
 	case "toml":
 		return parseTOML(src)
+	case "python", "py", "javascript", "js", "go", "golang":
+		return fromLanguage(format, src)
 	}
-	return "", fmt.Errorf("逆変換未対応の形式です: %s（対応: json, csv, yaml, toml）", format)
+	return "", fmt.Errorf("逆変換未対応の形式です: %s（対応: json, csv, yaml, toml, python, javascript, go）", format)
 }

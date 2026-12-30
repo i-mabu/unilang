@@ -18,11 +18,60 @@ func (g *gen) line(s string) {
 }
 
 func generate(prog *Program, target string) (string, error) {
+	// 💡 非同期は意味を統一できるターゲットのみ対応し、他は明示エラー
+	if hasAsync(prog) {
+		switch target {
+		case "python", "javascript", "typescript", "go":
+		default:
+			return "", fmt.Errorf("%s変換では非同期（async/await）は未対応です", target)
+		}
+	}
 	g := &gen{target: target}
 	switch target {
 	case "python", "javascript", "typescript", "ruby", "php":
 		if target == "php" {
 			g.line("<?php")
+		}
+		if hasAsync(prog) && (target == "python" || target == "javascript" || target == "typescript") {
+			// 💡 トップレベル await のため本体を async 関数で包む
+			if target == "python" {
+				g.line("import asyncio")
+			}
+			for _, s := range prog.Stmts {
+				switch s.(type) {
+				case *Fn, *Class:
+					if err := g.stmt(s); err != nil {
+						return "", err
+					}
+				}
+			}
+			if target == "python" {
+				g.line("async def __uni_main():")
+			} else {
+				g.line("(async () => {")
+			}
+			g.indent++
+			hasBody := false
+			for _, s := range prog.Stmts {
+				switch s.(type) {
+				case *Fn, *Class:
+					continue
+				}
+				hasBody = true
+				if err := g.stmt(s); err != nil {
+					return "", err
+				}
+			}
+			if !hasBody && target == "python" {
+				g.line("pass")
+			}
+			g.indent--
+			if target == "python" {
+				g.line("asyncio.run(__uni_main())")
+			} else {
+				g.line("})();")
+			}
+			break
 		}
 		for _, s := range prog.Stmts {
 			if err := g.stmt(s); err != nil {
@@ -33,7 +82,7 @@ func generate(prog *Program, target string) (string, error) {
 		if err := checkTryBody(prog, target); err != nil {
 			return "", err
 		}
-		classes := collectClasses(prog)
+		classes := effectiveClasses(prog)
 		prog = lowerClasses(prog)
 		g.sb.WriteString(goPrelude)
 		if len(classes) > 0 {
@@ -297,7 +346,17 @@ func (g *gen) stmt(s Node) error {
 	case *Fn:
 		switch g.target {
 		case "python":
-			g.line("def " + n.Name + "(" + strings.Join(n.Params, ", ") + "):")
+			prefix := "def "
+			if n.Async {
+				prefix = "async def "
+			}
+			g.line(prefix + n.Name + "(" + strings.Join(n.Params, ", ") + "):")
+			if len(n.Body) == 0 {
+				g.indent++
+				g.line("pass")
+				g.indent--
+				return nil
+			}
 			return g.block(n.Body)
 		case "ruby":
 			g.line("def " + n.Name + "(" + strings.Join(n.Params, ", ") + ")")
@@ -320,6 +379,26 @@ func (g *gen) stmt(s Node) error {
 			for i, p := range n.Params {
 				params[i] = p + " any"
 			}
+			if n.Async {
+				// 💡 async は chan any を返す goroutine へ lowering する
+				g.line("func " + n.Name + "(" + strings.Join(params, ", ") + ") chan any {")
+				g.indent++
+				g.line("_ch := make(chan any, 1)")
+				g.line("go func() { _ch <- func() any {")
+				g.indent++
+				if err := g.block(n.Body); err != nil {
+					return err
+				}
+				if !endsWithReturn(n.Body) {
+					g.line("return nil")
+				}
+				g.indent--
+				g.line("}() }()")
+				g.line("return _ch")
+				g.indent--
+				g.line("}")
+				return nil
+			}
 			g.line("func " + n.Name + "(" + strings.Join(params, ", ") + ") any {")
 			if err := g.block(n.Body); err != nil {
 				return err
@@ -333,13 +412,25 @@ func (g *gen) stmt(s Node) error {
 			for i, p := range n.Params {
 				params[i] = p + ": any"
 			}
-			g.line("function " + n.Name + "(" + strings.Join(params, ", ") + "): any {")
+			tp := ""
+			if len(n.TypeParams) > 0 {
+				tp = "<" + strings.Join(n.TypeParams, ", ") + ">"
+			}
+			prefix := "function "
+			if n.Async {
+				prefix = "async function "
+			}
+			g.line(prefix + n.Name + tp + "(" + strings.Join(params, ", ") + "): any {")
 			if err := g.block(n.Body); err != nil {
 				return err
 			}
 			g.line("}")
 		default:
-			g.line("function " + n.Name + "(" + strings.Join(n.Params, ", ") + ") {")
+			prefix := "function "
+			if n.Async {
+				prefix = "async function "
+			}
+			g.line(prefix + n.Name + "(" + strings.Join(n.Params, ", ") + ") {")
 			if err := g.block(n.Body); err != nil {
 				return err
 			}
@@ -402,7 +493,11 @@ func (g *gen) classStmt(n *Class) error {
 	fields := classFields(n)
 	switch g.target {
 	case "python":
-		g.line("class " + n.Name + ":")
+		parent := ""
+		if n.Parent != "" {
+			parent = "(" + n.Parent + ")"
+		}
+		g.line("class " + n.Name + parent + ":")
 		g.indent++
 		if len(n.Methods) == 0 {
 			g.line("pass")
@@ -413,7 +508,11 @@ func (g *gen) classStmt(n *Class) error {
 				name = "__init__"
 			}
 			params := append([]string{"self"}, m.Params...)
-			g.line("def " + name + "(" + strings.Join(params, ", ") + "):")
+			prefix := "def "
+			if m.Async {
+				prefix = "async def "
+			}
+			g.line(prefix + name + "(" + strings.Join(params, ", ") + "):")
 			if len(m.Body) == 0 {
 				g.indent++
 				g.line("pass")
@@ -424,7 +523,15 @@ func (g *gen) classStmt(n *Class) error {
 		}
 		g.indent--
 	case "javascript", "typescript":
-		g.line("class " + n.Name + " {")
+		ext := ""
+		if n.Parent != "" {
+			ext = " extends " + n.Parent
+		}
+		tp := ""
+		if g.target == "typescript" && len(n.TypeParams) > 0 {
+			tp = "<" + strings.Join(n.TypeParams, ", ") + ">"
+		}
+		g.line("class " + n.Name + tp + ext + " {")
 		g.indent++
 		for _, m := range n.Methods {
 			name := m.Name
@@ -438,7 +545,11 @@ func (g *gen) classStmt(n *Class) error {
 					params[i] = p + ": any"
 				}
 			}
-			g.line(name + "(" + strings.Join(params, ", ") + ") {")
+			prefix := ""
+			if m.Async && name != "constructor" {
+				prefix = "async "
+			}
+			g.line(prefix + name + "(" + strings.Join(params, ", ") + ") {")
 			if err := g.block(m.Body); err != nil {
 				return err
 			}
@@ -447,7 +558,11 @@ func (g *gen) classStmt(n *Class) error {
 		g.indent--
 		g.line("}")
 	case "ruby":
-		g.line("class " + n.Name)
+		parent := ""
+		if n.Parent != "" {
+			parent = " < " + n.Parent
+		}
+		g.line("class " + n.Name + parent)
 		g.indent++
 		if len(fields) > 0 {
 			attrs := make([]string, len(fields))
@@ -470,7 +585,11 @@ func (g *gen) classStmt(n *Class) error {
 		g.indent--
 		g.line("end")
 	case "php":
-		g.line("class " + n.Name + " {")
+		ext := ""
+		if n.Parent != "" {
+			ext = " extends " + n.Parent
+		}
+		g.line("class " + n.Name + ext + " {")
 		g.indent++
 		for _, f := range fields {
 			g.line("public $" + f + ";")
@@ -576,6 +695,18 @@ func (g *gen) tryStmt(n *Try) error {
 
 func (g *gen) expr(n Node) (string, error) {
 	switch x := n.(type) {
+	case *Await:
+		v, err := g.expr(x.Val)
+		if err != nil {
+			return "", err
+		}
+		switch g.target {
+		case "python", "javascript", "typescript":
+			return "(await " + v + ")", nil
+		case "go":
+			return "(<-" + v + ")", nil
+		}
+		return "", fmt.Errorf("%s変換では非同期（async/await）は未対応です", g.target)
 	case *Num:
 		return strconv.FormatFloat(x.V, 'g', -1, 64), nil
 	case *Str:
@@ -726,6 +857,42 @@ func (g *gen) expr(n Node) (string, error) {
 		}
 		return o + "." + x.Name, nil
 	case *MethodCall:
+		if id, ok := x.Obj.(*Ident); ok && id.Name == "super" {
+			args := []string{}
+			for _, a := range x.Args {
+				v, err := g.expr(a)
+				if err != nil {
+					return "", err
+				}
+				args = append(args, v)
+			}
+			joined := strings.Join(args, ", ")
+			switch g.target {
+			case "python":
+				name := x.Name
+				if name == "init" {
+					name = "__init__"
+				}
+				return "super()." + name + "(" + joined + ")", nil
+			case "javascript", "typescript":
+				if x.Name == "init" {
+					return "super(" + joined + ")", nil
+				}
+				return "super." + x.Name + "(" + joined + ")", nil
+			case "ruby":
+				if x.Name == "init" {
+					return "super(" + joined + ")", nil
+				}
+				return "super." + x.Name + "(" + joined + ")", nil
+			case "php":
+				name := x.Name
+				if name == "init" {
+					name = "__construct"
+				}
+				return "parent::" + name + "(" + joined + ")", nil
+			}
+			return "", fmt.Errorf("%s変換では super は未対応です", g.target)
+		}
 		o, err := g.expr(x.Obj)
 		if err != nil {
 			return "", err

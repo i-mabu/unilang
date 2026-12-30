@@ -38,28 +38,31 @@ UniLang（ユニラング）: Universal（普遍的な）+ Language。1つのソ
 | Go | 言語 | 実装・実行一致検証 |
 | Ruby | 言語 | 実装 |
 | PHP | 言語 | 実装 |
-| Rust | 言語 | 実装（Value型ランタイム同梱生成） |
+| Rust | 言語 | 実装・実行一致検証（Value型ランタイム同梱生成） |
 | Java | 言語 | 実装（Object+ヘルパー生成） |
-| C# | 言語 | 実装（object+ヘルパー生成） |
-| Kotlin | 言語 | 実装（Any?＋ヘルパー、生成のみ確認） |
-| Swift | 言語 | 実装（Any?＋ヘルパー、生成のみ確認） |
+| C# | 言語 | 実装・実行一致検証（object+ヘルパー生成） |
+| Kotlin | 言語 | 実装・実行一致検証（Any?＋ヘルパー） |
+| Swift | 言語 | 実装・実行一致検証（Any?＋ヘルパー） |
 | C | 言語 | 実装・実行一致検証（値型ランタイム同梱） |
 | C++ | 言語 | 実装・実行一致検証（値型ランタイム同梱） |
 | JSON / YAML / TOML / XML / CSV / Markdown / HTML | 形式 | 実装 |
 | JSON→UniLang、CSV→UniLang | 逆変換 | 実装 |
 | YAML→UniLang、TOML→UniLang | 逆変換 | 実装（部分集合パーサ） |
-| 各言語→UniLang | 逆変換 | 次段階（部分集合パーサ） |
+| Python/JavaScript/Go→UniLang | 逆変換 | 実装（部分集合パーサ） |
+| その他言語→UniLang | 逆変換 | 未対応（明示エラー） |
 
 ## 段階計画
 1. 第一段階（本実装）: コア言語＋9言語生成＋7形式＋逆変換2種
 2. 第二段階（本実装）: Kotlin/Swift/C/C++生成、YAML/TOML逆変換、クラス・例外
-3. 第三段階: 各言語の部分集合からUniLangへの逆変換、型推論による
-   静的型付けターゲットでの自然な型付け生成
+3. 第三段階（本実装）: Python/JavaScript/Goの部分集合からUniLangへの
+   逆変換、非同期の最小仕様、ジェネリクス、クラス継承
+4. 第四段階: 型推論による静的型付けターゲットでの自然な型付け生成、
+   逆変換対象言語の拡大
 
 ## 制約
 - 動的型付けが前提。静的型付けターゲットでは汎用値型（any/Value/Object）
   を使うため、生成コードは動作優先で慣用表現ではない
-- 非同期、ジェネリクス、クラスの継承は未対応（明示エラー）
+- 非同期は対応ターゲット以外で明示エラー。ジェネリクスは実行時消去
 - 形式変換はトップレベル変数の直列化。関数値は変換不可（明示エラー）
 
 ## 第二段階（対応範囲の拡大）
@@ -90,3 +93,57 @@ UniLang（ユニラング）: Universal（普遍的な）+ Language。1つのソ
 - 非同期は実装しない: イベントループ・Promise/Future・スレッドの
   意味がターゲットごとに大きく異なり、I/O を持たない現行コアでは
   一致した意味を定義できないため。`async`/`await` は明示エラーで停止する。
+
+## 第三段階（逆変換・非同期・ジェネリクス・継承）
+
+### 各言語→UniLang逆変換（部分集合）
+- Python: 変数・代入（複合代入含む）、`def`/`async def`、`class`（単一継承・
+  `super()`）、`if`/`elif`/`else`、`while`、`for-in`、`try`/`except`、
+  `raise`、`return`/`break`/`continue`、`True`/`False`/`None`、
+  `and`/`or`/`not`。`import`・内包表記・`lambda`・`with`・`finally`等は明示エラー。
+- JavaScript: `let`/`const`/`var`、`function`/`async function`、`class`
+  （`extends`・`constructor`・`super`）、`for-of`、`try`/`catch`/`throw`、
+  `console.log`、`===`/`!==`、`new`。アロー関数・テンプレートリテラル・
+  `import`/`export`・`switch`は明示エラー。
+- Go: `package`/`import`除去、`func`（型は落とす）、`func main`の外枠除去、
+  `var`/`:=`、`for range`、`for`条件式、`fmt.Println`、`[]any{}`/`map[string]any{}`、
+  複合代入。`go`/`defer`/`select`/`switch`/`type`宣言・`chan`・`struct`は明示エラー。
+- 変換結果はUniLangとして再パースし、範囲外構文は明示エラーで停止する。
+
+### 非同期の最小仕様（統一できる範囲）
+- 構文: `async fn f() { ... }`、`await expr`（asyncメソッドも可）。
+- 意味論: async関数の呼び出しはタスクを返し、`await`で結果を得る。
+  例外は`await`時点で伝播する。並行実行の順序・タイミングは保証せず、
+  決定的な逐次実行として意味を統一する（I/Oを持たないコアのため）。
+  `await`をタスク以外へ適用した場合はその値自体を返す。
+- 対応ターゲット: インタプリタ（遅延実行タスク、結果キャッシュ）、
+  Python（`async def`＋`asyncio.run`でトップレベルを包む）、
+  JavaScript/TypeScript（`async function`＋即時async関数で包む）、
+  Go（`chan any`を返すgoroutineへlowering）。
+  その他ターゲット（Ruby/PHP/Rust/Java/C#/Kotlin/Swift/C/C++）は明示エラー。
+  Go生成ではasync内の例外はpanicとして伝播し、try/catchでは捕捉できない。
+
+### ジェネリクス
+- 構文: `fn identity<T>(x) { ... }`、`class Box<T> { ... }`、
+  呼び出し時の型引数 `identity<int>(42)`、`Box<string>("hi")`。
+- 意味論: 型パラメータ・型引数は実行時消去（型検査は行わない）。
+  TypeScript生成では型パラメータを保持し、その他は消去する。
+
+### クラス継承
+- 構文: `class Dog extends Animal { ... }`、`super.init(...)`、
+  `super.method(...)`。単一継承のみ。多重継承・可視性・静的メンバーは入れない。
+- 意味論: メソッドは子→親の順で解決し、子が親を上書きする。
+  `init`が子に無ければ親の`init`を使う。`super`は定義クラスの親から解決する。
+- 生成: Python/JavaScript/TypeScript/Ruby/PHPは各言語の継承構文、
+  その他（Go/Rust/Java/C#/Kotlin/Swift/C/C++）はメソッド平坦化＋
+  `super.init`の親init展開＋`super.m()`の親メソッド直接呼び出しへloweringする。
+
+### コンパイラ実行検証（2026-12-31）
+公式配布物から取得したツールチェーンでhello/class/継承サンプルの
+生成物を実行し、出力一致を確認した。
+- Kotlin 2.1.0（＋Temurin JRE 21）: 一致
+- Swift 6.0.3: 一致
+- Rust（rustc 1.101.0）: 一致。例外捕捉時のpanicノイズは
+  生成コードでpanicフックを空にして抑制した
+- C#（.NET SDK 8.0.428）: 一致。検証で見つかったCallMethodの
+  閉じ括弧不足と、旧生成物のhello.cs（括弧不足）を修正・再生成した

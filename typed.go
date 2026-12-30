@@ -24,7 +24,7 @@ func generateTyped(prog *Program, target string) (string, error) {
 			return "", err
 		}
 	}
-	classes := collectClasses(prog)
+	classes := effectiveClasses(prog)
 	prog = lowerClasses(prog)
 	g := &typedGen{target: target}
 	switch target {
@@ -52,6 +52,7 @@ func generateTyped(prog *Program, target string) (string, error) {
 	switch target {
 	case "rust":
 		g.line("fn main() {")
+		g.line("    std::panic::set_hook(Box::new(|_| {}));")
 	case "java":
 		g.line("public static void main(String[] args) {")
 	case "csharp":
@@ -133,6 +134,7 @@ func (g *typedGen) dispatch(classes []*Class) {
 			}
 		}
 		g.line("default: throw new Exception(\"未定義のメソッド\");")
+		g.line("}")
 		g.indent--
 		g.line("}")
 	}

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reverse conversion from Python, JavaScript, and Go subsets to UniLang
+  (`convert --from python|javascript|go`); unsupported constructs stop
+  with an explicit error.
+- Async minimal spec: `async fn` / `await` with deterministic sequential
+  semantics in the interpreter and Python/JavaScript/TypeScript/Go
+  generation; other targets stop with an explicit error.
+- Generics syntax (`fn f<T>(...)`, `class Box<T>`, `f<int>(...)`) with
+  runtime erasure (preserved in TypeScript output).
+- Class inheritance (`extends`, `super.init`, `super.method`) in the
+  interpreter and all generators (native syntax or flattening lowering).
+
 - Language generation for Kotlin, Swift, C, and C++ (13 languages total).
   C and C++ outputs are verified by execution with gcc/g++; Kotlin and
   Swift outputs are generation-checked only.
@@ -22,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- C# generation: missing closing brace in `CallMethod` (class samples
+  did not compile); regenerated stale `examples/hello.rs` / `hello.cs`.
+- Rust generation: suppress panic-hook noise when exceptions are caught.
 - TOML output now emits plain keys before tables so trailing keys are
   not absorbed into the preceding table.
 - Java/C# generation: parentheses in `if`/`while` conditions and
