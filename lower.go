@@ -14,6 +14,110 @@ func collectClasses(prog *Program) []*Class {
 	return out
 }
 
+// 💡 lowerCtx は lowering 中のクラス表（静的メンバー解決用）
+type lowerCtx struct {
+	classes map[string]*Class
+}
+
+// 💡 classChainOf は多重継承の線形化（自クラス→各親を左から深さ優先、重複は初出のみ）。
+// interp の classChain と同じ順序で、メソッド解決は最初に見つかった定義が勝つ。
+func classChainOf(c *Class, byName map[string]*Class) []*Class {
+	var out []*Class
+	seen := map[string]bool{}
+	var walk func(x *Class)
+	walk = func(x *Class) {
+		if x == nil || seen[x.Name] {
+			return
+		}
+		seen[x.Name] = true
+		out = append(out, x)
+		for _, name := range x.ParentNames() {
+			if parent, ok := byName[name]; ok {
+				walk(parent)
+			}
+		}
+	}
+	walk(c)
+	return out
+}
+
+// 💡 effectiveMethods は線形化順に平坦化したメソッド一覧を返す（先勝ち＝子・左の親が優先）
+func effectiveMethods(c *Class, byName map[string]*Class) []*Fn {
+	seen := map[string]bool{}
+	var out []*Fn
+	for _, cls := range classChainOf(c, byName) {
+		for _, m := range cls.Methods {
+			if !seen[m.Name] {
+				seen[m.Name] = true
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// 💡 resolveStaticMethod は ClassName.method の定義クラスとメソッドを返す
+func resolveStaticMethod(cls *Class, name string, byName map[string]*Class) (*Class, *Fn, bool) {
+	for _, c := range classChainOf(cls, byName) {
+		for _, m := range c.Methods {
+			if m.Name == name {
+				return c, m, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+// 💡 resolveStaticField は ClassName.field の定義クラスと宣言を返す
+func resolveStaticField(cls *Class, name string, byName map[string]*Class) (*Class, *StaticField, bool) {
+	for _, c := range classChainOf(cls, byName) {
+		for _, f := range c.StaticFields {
+			if f.Name == name {
+				return c, f, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+// 💡 staticFieldVar は静的フィールドの lowering 先変数名（定義クラス側で共有）
+func staticFieldVar(defining *Class, name string) string {
+	return defining.Name + "_" + name
+}
+
+// 💡 checkNativeClassFeatures はネイティブクラス構文で生成するターゲット向けの明示エラー。
+// python/javascript/typescript/ruby/php の classStmt が static/private/多重継承を
+// ネイティブ構文で出すまでは、黙って落とさずここで止めるために生成側が呼ぶ。
+func checkNativeClassFeatures(prog *Program, target string) error {
+	for _, c := range collectClasses(prog) {
+		if len(c.ParentNames()) > 1 {
+			return fmt.Errorf("%s変換では多重継承（class %s extends %v）は未対応です", target, c.Name, c.ParentNames())
+		}
+		if len(c.StaticFields) > 0 {
+			return fmt.Errorf("%s変換では静的フィールド（class %s の static let）は未対応です", target, c.Name)
+		}
+		for _, m := range c.Methods {
+			if m.Static {
+				return fmt.Errorf("%s変換では静的メソッド（%s.%s）は未対応です", target, c.Name, m.Name)
+			}
+			if m.IsPrivate() {
+				return fmt.Errorf("%s変換では private メソッド（%s.%s）は未対応です", target, c.Name, m.Name)
+			}
+		}
+	}
+	return nil
+}
+
+// 💡 hasStaticFields は静的フィールド宣言があるか返す（生成側のグローバル変数対応判定用）
+func hasStaticFields(prog *Program) bool {
+	for _, c := range collectClasses(prog) {
+		if len(c.StaticFields) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // 💡 lowerClasses はクラスをコンストラクタ関数＋メソッド関数へ変換する。
 // インスタンスは {"__class": "Point", ...} という辞書で表す。
 func lowerClasses(prog *Program) *Program {
@@ -31,107 +135,131 @@ func lowerClasses(prog *Program) *Program {
 	for _, c := range classes {
 		byName[c.Name] = c
 	}
-	// 💡 継承はメソッド平坦化で lowering する（子が親を上書き）
-	var effective func(c *Class, seen map[string]bool) []*Fn
-	effective = func(c *Class, seen map[string]bool) []*Fn {
-		if c == nil || seen[c.Name] {
-			return nil
-		}
-		seen[c.Name] = true
-		var methods []*Fn
-		if parent, ok := byName[c.Parent]; ok {
-			methods = append(methods, effective(parent, seen)...)
-		}
-		for _, m := range c.Methods {
-			replaced := false
-			for i, existing := range methods {
-				if existing.Name == m.Name {
-					methods[i] = m
-					replaced = true
-				}
-			}
-			if !replaced {
-				methods = append(methods, m)
-			}
-		}
-		return methods
-	}
+	// 💡 継承はメソッド平坦化で lowering する（多重継承も線形化順にミックスイン）
+	ctx := lowerCtx{classes: byName}
 	for _, c := range classes {
-		c = &Class{Name: c.Name, Parent: c.Parent, TypeParams: c.TypeParams, Methods: effective(c, map[string]bool{})}
+		flat := &Class{
+			Name: c.Name, Parent: c.Parent, Parents: c.Parents,
+			ParentTypeArgs: c.ParentTypeArgs, TypeParams: c.TypeParams,
+			StaticFields: c.StaticFields, Methods: effectiveMethods(c, byName),
+		}
 		var init *Fn
-		for _, m := range c.Methods {
-			if m.Name == "init" {
+		for _, m := range flat.Methods {
+			if m.Name == "init" && !m.Static {
 				init = m
 			}
 		}
 		params := []string{}
 		body := []Node{
-			&Let{Name: "_this", Val: &Dict{Keys: []string{"__class"}, Vals: []Node{&Str{c.Name}}}},
+			&Let{Name: "_this", Val: &Dict{Keys: []string{"__class"}, Vals: []Node{&Str{flat.Name}}}},
 		}
 		if init != nil {
 			params = init.Params
-			body = append(body, lowerStmts(init.Body)...)
+			body = append(body, lowerStmtsCtx(init.Body, ctx)...)
 		}
 		body = append(body, &Return{&Ident{"_this"}})
-		out.Stmts = append(out.Stmts, &Fn{Name: c.Name, Params: params, Body: body})
-		for _, m := range c.Methods {
+		out.Stmts = append(out.Stmts, &Fn{Name: flat.Name, Params: params, Body: body})
+		for _, m := range flat.Methods {
 			if m.Name == "init" {
 				continue
 			}
+			// 💡 静的メソッドも _this 付きで生成する。ClassName.m() は _this=null で呼び、
+			// ディスパッチ表（生成側）が obj を渡してもそのまま通る後方互換形。
 			out.Stmts = append(out.Stmts, &Fn{
-				Name:   c.Name + "_" + m.Name,
-				Params: append([]string{"_this"}, m.Params...),
-				Body:   lowerStmts(m.Body),
-				Async:  m.Async,
+				Name:       flat.Name + "_" + m.Name,
+				Params:     append([]string{"_this"}, m.Params...),
+				Body:       lowerStmtsCtx(m.Body, ctx),
+				Async:      m.Async,
+				Static:     m.Static,
+				Visibility: m.Visibility,
+				ParamTypes: m.ParamTypes,
+				ReturnType: m.ReturnType,
+				TypeParams: m.TypeParams,
 			})
 		}
 	}
-	for _, s := range prog.Stmts {
-		if _, ok := s.(*Class); ok {
+	for _, stmt := range prog.Stmts {
+		if c, ok := stmt.(*Class); ok {
+			// 💡 静的フィールド初期化はクラス定義の位置で let として残す（実行順を保つ）
+			for _, f := range c.StaticFields {
+				out.Stmts = append(out.Stmts, &Let{
+					Name:   staticFieldVar(c, f.Name),
+					Val:    lowerExprCtx(f.Val, ctx),
+					Type:   f.Type,
+					Global: true,
+				})
+			}
 			continue
 		}
-		out.Stmts = append(out.Stmts, lowerStmt(s))
+		out.Stmts = append(out.Stmts, lowerStmtCtx(stmt, ctx))
 	}
 	return out
 }
 
-func lowerStmts(stmts []Node) []Node {
+func lowerStmts(stmts []Node) []Node { return lowerStmtsCtx(stmts, lowerCtx{}) }
+
+func lowerStmtsCtx(stmts []Node, ctx lowerCtx) []Node {
 	out := make([]Node, len(stmts))
-	for i, s := range stmts {
-		out[i] = lowerStmt(s)
+	for i, stmt := range stmts {
+		out[i] = lowerStmtCtx(stmt, ctx)
 	}
 	return out
 }
 
-func lowerStmt(s Node) Node {
+func lowerStmt(s Node) Node { return lowerStmtCtx(s, lowerCtx{}) }
+
+func lowerStmtCtx(s Node, ctx lowerCtx) Node {
 	switch n := s.(type) {
 	case *Let:
-		return &Let{n.Name, lowerExpr(n.Val)}
+		return &Let{Name: n.Name, Val: lowerExprCtx(n.Val, ctx), Type: n.Type, Global: n.Global}
 	case *Assign:
-		return &Assign{lowerExpr(n.Target), lowerExpr(n.Val)}
+		// 💡 ClassName.field = ... は定義クラスの静的変数への代入にする
+		if m, ok := n.Target.(*Member); ok {
+			if cls := ctxClassRef(m.Obj, ctx); cls != nil {
+				if defining, _, found := resolveStaticField(cls, m.Name, ctx.classes); found {
+					return &Assign{&Ident{staticFieldVar(defining, m.Name)}, lowerExprCtx(n.Val, ctx)}
+				}
+			}
+		}
+		return &Assign{lowerExprCtx(n.Target, ctx), lowerExprCtx(n.Val, ctx)}
 	case *ExprStmt:
-		return &ExprStmt{lowerExpr(n.Val)}
+		return &ExprStmt{lowerExprCtx(n.Val, ctx)}
 	case *If:
-		return &If{lowerExpr(n.Cond), lowerStmts(n.Then), lowerStmts(n.Else)}
+		return &If{lowerExprCtx(n.Cond, ctx), lowerStmtsCtx(n.Then, ctx), lowerStmtsCtx(n.Else, ctx)}
 	case *While:
-		return &While{lowerExpr(n.Cond), lowerStmts(n.Body)}
+		return &While{lowerExprCtx(n.Cond, ctx), lowerStmtsCtx(n.Body, ctx)}
 	case *For:
-		return &For{n.Var, lowerExpr(n.Iter), lowerStmts(n.Body)}
+		return &For{n.Var, lowerExprCtx(n.Iter, ctx), lowerStmtsCtx(n.Body, ctx)}
 	case *Fn:
-		return &Fn{Name: n.Name, Params: n.Params, Body: lowerStmts(n.Body), Async: n.Async, TypeParams: n.TypeParams}
+		return &Fn{
+			Name: n.Name, Params: n.Params, Body: lowerStmtsCtx(n.Body, ctx),
+			Async: n.Async, TypeParams: n.TypeParams, Static: n.Static,
+			Visibility: n.Visibility, ParamTypes: n.ParamTypes, ReturnType: n.ReturnType,
+		}
 	case *Return:
-		return &Return{lowerExpr(n.Val)}
+		return &Return{lowerExprCtx(n.Val, ctx)}
 	case *Throw:
-		return &Throw{lowerExpr(n.Val)}
+		return &Throw{lowerExprCtx(n.Val, ctx)}
 	case *Try:
-		return &Try{lowerStmts(n.Body), n.CatchVar, lowerStmts(n.Catch)}
+		return &Try{lowerStmtsCtx(n.Body, ctx), n.CatchVar, lowerStmtsCtx(n.Catch, ctx)}
 	case *Class:
 		return n
 	}
 	return s
 }
 
-func lowerExpr(n Node) Node {
+// 💡 ctxClassRef は式がクラス名参照ならそのクラスを返す（同名変数での上書きは lowering では判別しない）
+func ctxClassRef(n Node, ctx lowerCtx) *Class {
+	id, ok := n.(*Ident)
+	if !ok || ctx.classes == nil {
+		return nil
+	}
+	return ctx.classes[id.Name]
+}
+
+func lowerExpr(n Node) Node { return lowerExprCtx(n, lowerCtx{}) }
+
+func lowerExprCtx(n Node, ctx lowerCtx) Node {
 	switch x := n.(type) {
 	case *Ident:
 		if x.Name == "this" {
@@ -139,39 +267,56 @@ func lowerExpr(n Node) Node {
 		}
 		return x
 	case *Member:
-		return &Index{lowerExpr(x.Obj), &Str{x.Name}}
-	case *MethodCall:
-		args := []Node{lowerExpr(x.Obj), &Str{x.Name}}
-		for _, a := range x.Args {
-			args = append(args, lowerExpr(a))
+		// 💡 ClassName.field は定義クラスの静的変数参照にする
+		if cls := ctxClassRef(x.Obj, ctx); cls != nil {
+			if defining, _, found := resolveStaticField(cls, x.Name, ctx.classes); found {
+				return &Ident{staticFieldVar(defining, x.Name)}
+			}
 		}
-		return &Call{"__callMethod", args}
+		return &Index{lowerExprCtx(x.Obj, ctx), &Str{x.Name}}
+	case *MethodCall:
+		// 💡 ClassName.method() は定義クラスの静的関数呼び出し（_this=null）にする。
+		// インスタンスメソッドをクラス経由で呼ぶ形は typecheck / interp が明示エラーにする。
+		if cls := ctxClassRef(x.Obj, ctx); cls != nil {
+			if defining, m, found := resolveStaticMethod(cls, x.Name, ctx.classes); found && m.Static {
+				args := []Node{&Null{}}
+				for _, a := range x.Args {
+					args = append(args, lowerExprCtx(a, ctx))
+				}
+				return &Call{Name: defining.Name + "_" + x.Name, Args: args, TypeArgs: x.TypeArgs}
+			}
+		}
+		args := []Node{lowerExprCtx(x.Obj, ctx), &Str{x.Name}}
+		for _, a := range x.Args {
+			args = append(args, lowerExprCtx(a, ctx))
+		}
+		return &Call{Name: "__callMethod", Args: args}
 	case *List:
 		elems := make([]Node, len(x.Elems))
 		for i, e := range x.Elems {
-			elems[i] = lowerExpr(e)
+			elems[i] = lowerExprCtx(e, ctx)
 		}
 		return &List{elems}
 	case *Dict:
 		vals := make([]Node, len(x.Vals))
 		for i, v := range x.Vals {
-			vals[i] = lowerExpr(v)
+			vals[i] = lowerExprCtx(v, ctx)
 		}
 		return &Dict{x.Keys, vals}
 	case *Index:
-		return &Index{lowerExpr(x.Obj), lowerExpr(x.Idx)}
+		return &Index{lowerExprCtx(x.Obj, ctx), lowerExprCtx(x.Idx, ctx)}
 	case *Call:
 		args := make([]Node, len(x.Args))
 		for i, a := range x.Args {
-			args[i] = lowerExpr(a)
+			args[i] = lowerExprCtx(a, ctx)
 		}
-		return &Call{x.Name, args}
+		return &Call{Name: x.Name, Args: args, TypeArgs: x.TypeArgs}
 	case *Binary:
-		return &Binary{x.Op, lowerExpr(x.L), lowerExpr(x.R)}
+		return &Binary{x.Op, lowerExprCtx(x.L, ctx), lowerExprCtx(x.R, ctx)}
 	case *Unary:
-		return &Unary{x.Op, lowerExpr(x.V)}
+		return &Unary{x.Op, lowerExprCtx(x.V, ctx)}
 	case *Await:
-		return &Await{lowerExpr(x.Val)}
+		return &Await{lowerExprCtx(x.Val, ctx)}
 	}
 	return n
 }
@@ -255,6 +400,9 @@ func classFields(c *Class) []string {
 		}
 	}
 	for _, m := range c.Methods {
+		if m.Static {
+			continue
+		}
 		walk(m.Body)
 	}
 	return fields
@@ -276,15 +424,23 @@ func rewriteSuperClasses(classes []*Class, byName map[string]*Class) []*Class {
 	out := make([]*Class, len(classes))
 	copied := map[string]*Class{}
 	for i, c := range classes {
-		cp := &Class{Name: c.Name, Parent: c.Parent, TypeParams: c.TypeParams}
+		cp := &Class{
+			Name: c.Name, Parent: c.Parent, Parents: c.Parents,
+			ParentTypeArgs: c.ParentTypeArgs, TypeParams: c.TypeParams,
+			StaticFields: c.StaticFields,
+		}
 		for _, m := range c.Methods {
-			cp.Methods = append(cp.Methods, &Fn{Name: m.Name, Params: m.Params, Body: m.Body, Async: m.Async, TypeParams: m.TypeParams})
+			cp.Methods = append(cp.Methods, &Fn{
+				Name: m.Name, Params: m.Params, Body: m.Body, Async: m.Async,
+				TypeParams: m.TypeParams, Static: m.Static, Visibility: m.Visibility,
+				ParamTypes: m.ParamTypes, ReturnType: m.ReturnType,
+			})
 		}
 		out[i] = cp
 		copied[c.Name] = cp
 	}
 	for _, c := range out {
-		if c.Parent == "" {
+		if len(c.ParentNames()) == 0 {
 			continue
 		}
 		for _, m := range c.Methods {
@@ -315,7 +471,12 @@ func isSuper(n Node) bool {
 }
 
 func expandParentInit(c *Class, args []Node, byName map[string]*Class) []Node {
-	parent, ok := byName[c.Parent]
+	// 💡 super.init は第一親の init を展開する（多重継承の他親 init は自動実行しない）
+	names := c.ParentNames()
+	if len(names) == 0 {
+		return nil
+	}
+	parent, ok := byName[names[0]]
 	if !ok {
 		return nil
 	}
@@ -338,7 +499,11 @@ func expandParentInit(c *Class, args []Node, byName map[string]*Class) []Node {
 				return out
 			}
 		}
-		next, ok := byName[p.Parent]
+		pNames := p.ParentNames()
+		if len(pNames) == 0 {
+			return nil
+		}
+		next, ok := byName[pNames[0]]
 		if !ok {
 			return nil
 		}
@@ -350,7 +515,7 @@ func expandParentInit(c *Class, args []Node, byName map[string]*Class) []Node {
 func rewriteSuperStmt(s Node, c *Class, byName map[string]*Class) Node {
 	switch n := s.(type) {
 	case *Let:
-		return &Let{n.Name, rewriteSuperExpr(n.Val, c, byName)}
+		return &Let{Name: n.Name, Val: rewriteSuperExpr(n.Val, c, byName), Type: n.Type}
 	case *Assign:
 		return &Assign{rewriteSuperExpr(n.Target, c, byName), rewriteSuperExpr(n.Val, c, byName)}
 	case *ExprStmt:
@@ -379,9 +544,13 @@ func rewriteSuperExpr(n Node, c *Class, byName map[string]*Class) Node {
 			args[i] = rewriteSuperExpr(a, c, byName)
 		}
 		if isSuper(x.Obj) {
-			return &Call{Name: c.Parent + "_" + x.Name, Args: append([]Node{&Ident{"this"}}, args...)}
+			parentName := ""
+			if names := c.ParentNames(); len(names) > 0 {
+				parentName = names[0]
+			}
+			return &Call{Name: parentName + "_" + x.Name, Args: append([]Node{&Ident{"this"}}, args...), TypeArgs: x.TypeArgs}
 		}
-		return &MethodCall{rewriteSuperExpr(x.Obj, c, byName), x.Name, args}
+		return &MethodCall{Obj: rewriteSuperExpr(x.Obj, c, byName), Name: x.Name, Args: args, TypeArgs: x.TypeArgs}
 	case *Member:
 		return &Member{rewriteSuperExpr(x.Obj, c, byName), x.Name}
 	case *Index:
@@ -391,7 +560,7 @@ func rewriteSuperExpr(n Node, c *Class, byName map[string]*Class) Node {
 		for i, a := range x.Args {
 			args[i] = rewriteSuperExpr(a, c, byName)
 		}
-		return &Call{Name: x.Name, Args: args}
+		return &Call{Name: x.Name, Args: args, TypeArgs: x.TypeArgs}
 	case *Binary:
 		return &Binary{x.Op, rewriteSuperExpr(x.L, c, byName), rewriteSuperExpr(x.R, c, byName)}
 	case *Unary:
@@ -499,7 +668,48 @@ func hasAsync(prog *Program) bool {
 	return found
 }
 
-// 💡 effectiveClasses は継承を平坦化したクラス一覧を返す（ディスパッチ生成用）
+// 💡 endsWithExit は末尾が return/throw（または両分岐とも）で終わるか返す。
+// async 本体の末尾に到達不能な戻り値を足さないために使う。
+func endsWithExit(stmts []Node) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	switch n := stmts[len(stmts)-1].(type) {
+	case *Return, *Throw:
+		return true
+	case *If:
+		return len(n.Else) > 0 && endsWithExit(n.Then) && endsWithExit(n.Else)
+	}
+	return false
+}
+
+// 💡 asyncImplName は async 関数の本体（遅延実行される実体）の名前を返す。
+// async 呼び出しはタスクを返すだけにし、本体は await 時まで実行しない。
+func asyncImplName(name string) string {
+	return name + "__uni_impl"
+}
+
+// 💡 checkAsyncInit は async な init を明示エラーにする。
+// コンストラクタはインスタンスを返すため、タスクを返して遅延実行する
+// 意味論と統一できない。
+func checkAsyncInit(prog *Program, target string) error {
+	for _, s := range prog.Stmts {
+		c, ok := s.(*Class)
+		if !ok {
+			continue
+		}
+		for _, m := range c.Methods {
+			if m.Async && m.Name == "init" {
+				return fmt.Errorf("%s変換では async な init は未対応です", target)
+			}
+		}
+	}
+	return nil
+}
+
+// 💡 effectiveClasses は継承を平坦化したクラス一覧を返す（ディスパッチ生成用）。
+// 多重継承・静的メソッドも線形化順に含む。静的メソッドも _this 付き関数のため
+// ディスパッチ表に載せても呼び出し形は壊れない（クラス経由呼び出しは直接呼ぶ）。
 func effectiveClasses(prog *Program) []*Class {
 	classes := collectClasses(prog)
 	byName := map[string]*Class{}
@@ -511,33 +721,13 @@ func effectiveClasses(prog *Program) []*Class {
 	for _, c := range classes {
 		byName[c.Name] = c
 	}
-	var effective func(c *Class, seen map[string]bool) []*Fn
-	effective = func(c *Class, seen map[string]bool) []*Fn {
-		if c == nil || seen[c.Name] {
-			return nil
-		}
-		seen[c.Name] = true
-		var methods []*Fn
-		if parent, ok := byName[c.Parent]; ok {
-			methods = append(methods, effective(parent, seen)...)
-		}
-		for _, m := range c.Methods {
-			replaced := false
-			for i, existing := range methods {
-				if existing.Name == m.Name {
-					methods[i] = m
-					replaced = true
-				}
-			}
-			if !replaced {
-				methods = append(methods, m)
-			}
-		}
-		return methods
-	}
 	out := make([]*Class, len(classes))
 	for i, c := range classes {
-		out[i] = &Class{Name: c.Name, Parent: c.Parent, TypeParams: c.TypeParams, Methods: effective(c, map[string]bool{})}
+		out[i] = &Class{
+			Name: c.Name, Parent: c.Parent, Parents: c.Parents,
+			ParentTypeArgs: c.ParentTypeArgs, TypeParams: c.TypeParams,
+			StaticFields: c.StaticFields, Methods: effectiveMethods(c, byName),
+		}
 	}
 	return out
 }

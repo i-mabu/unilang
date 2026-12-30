@@ -22,8 +22,28 @@ func fromLanguage(lang, src string) (string, error) {
 		out, err = jsToUni(src)
 	case "go", "golang":
 		out, err = goToUni(src)
+	case "typescript", "ts":
+		out, err = typescriptToUni(src)
+	case "ruby", "rb":
+		out, err = rubyToUni(src)
+	case "php":
+		out, err = phpToUni(src)
+	case "rust", "rs":
+		out, err = rustToUni(src)
+	case "java":
+		out, err = javaToUni(src)
+	case "csharp", "cs", "c#":
+		out, err = csharpToUni(src)
+	case "kotlin", "kt":
+		out, err = kotlinToUni(src)
+	case "swift":
+		out, err = swiftToUni(src)
+	case "c":
+		out, err = cToUni(src)
+	case "cpp", "c++", "cxx":
+		out, err = cppToUni(src)
 	default:
-		return "", fmt.Errorf("未対応の逆変換元です: %s（対応: json, csv, yaml, toml, python, javascript, go）", lang)
+		return "", fmt.Errorf("未対応の逆変換元です: %s（対応: json, csv, yaml, toml, python, javascript, go, typescript, ruby, php, rust, java, csharp, kotlin, swift, c, cpp）", lang)
 	}
 	if err != nil {
 		return "", err

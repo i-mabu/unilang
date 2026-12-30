@@ -8,6 +8,11 @@ type Program struct{ Stmts []Node }
 type Let struct {
 	Name string
 	Val  Node
+	// 💡 Type は let x: int = ... の型注釈（無ければ ""、検査・推論用）
+	Type string
+	// 💡 Global は lowering が静的フィールド用に立てる印。生成側は関数から
+	// 参照できるグローバル／静的変数として出すこと（main 内ローカルでは不可）。
+	Global bool
 }
 type Assign struct {
 	Target Node // Ident or Index
@@ -34,14 +39,58 @@ type Fn struct {
 	Body       []Node
 	Async      bool
 	TypeParams []string
+	// 💡 Static はクラス内 static fn（インスタンスなしで ClassName.method() 呼び出し）
+	Static bool
+	// 💡 Visibility は ""（既定 public）/ "public" / "private"
+	Visibility string
+	// 💡 ParamTypes は Params と同順の型注釈（無注釈は ""、検査・推論用）
+	ParamTypes []string
+	// 💡 ReturnType は fn f(x): int { ... } の戻り値型注釈（無ければ ""）
+	ReturnType string
 }
 type Return struct{ Val Node }
+
+// 💡 StaticField はクラス内 static let による静的フィールド宣言
+type StaticField struct {
+	Name string
+	Val  Node
+	// 💡 Visibility は ""（既定 public）/ "public" / "private"
+	Visibility string
+	// 💡 Type は static let count: int = 0 の型注釈（無ければ ""）
+	Type string
+}
+
 type Class struct {
-	Name       string
-	Methods    []*Fn
+	Name    string
+	Methods []*Fn
+	// 💡 Parent は後方互換用の第一親クラス名（Parents[0] と同じ、無ければ ""）
 	Parent     string
 	TypeParams []string
+	// 💡 Parents は extends に書かれた全親クラス名（多重継承時は複数、単一継承でも1件）
+	Parents []string
+	// 💡 ParentTypeArgs は Parents と同順の親への型引数（無ければ nil 要素）
+	ParentTypeArgs [][]string
+	// 💡 StaticFields は static let 宣言の一覧
+	StaticFields []*StaticField
 }
+
+// 💡 ParentNames は全親クラス名を返す（旧ASTで Parent のみの場合も拾う）
+func (c *Class) ParentNames() []string {
+	if c == nil {
+		return nil
+	}
+	if len(c.Parents) > 0 {
+		return c.Parents
+	}
+	if c.Parent != "" {
+		return []string{c.Parent}
+	}
+	return nil
+}
+
+// 💡 IsPrivate は private 宣言かどうかを返す
+func (f *Fn) IsPrivate() bool { return f != nil && f.Visibility == "private" }
+
 type Throw struct{ Val Node }
 type Try struct {
 	Body     []Node
@@ -68,6 +117,8 @@ type Index struct {
 type Call struct {
 	Name string
 	Args []Node
+	// 💡 TypeArgs は identity<int>(...) / Box<string>(...) の型引数（実行時消去、検査用に保持）
+	TypeArgs []string
 }
 type Binary struct {
 	Op   string
@@ -81,6 +132,8 @@ type MethodCall struct {
 	Obj  Node
 	Name string
 	Args []Node
+	// 💡 TypeArgs は obj.method<int>(...) の型引数（実行時消去、検査用に保持）
+	TypeArgs []string
 }
 type Await struct{ Val Node }
 type Unary struct {

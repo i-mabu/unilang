@@ -12,15 +12,15 @@ Node.jsなどの実行系は要りません。
 - **言語生成（13種）**: Python、JavaScript、TypeScript、Go、Ruby、PHP、
   Rust、Java、C#、Kotlin、Swift、C、C++
 - **形式変換（7種）**: JSON、YAML、TOML、XML、CSV、Markdown、HTML
-- **逆変換**: JSON→UniLang、CSV→UniLang、YAML→UniLang、TOML→UniLang、
-  Python / JavaScript / Goの部分集合→UniLang
+- **逆変換**: JSON / CSV / YAML / TOML→UniLang、全13言語の部分集合→UniLang
+  （生成コードの往復含む）
 - **言語コア**: 変数、算術、文字列連結、比較・論理、`if`/`else`、
   `while`、`for-in`、関数（再帰可）、リスト、辞書、
   組み込み（`print`、`len`、`range`、`str`、`int`、`push`）、
-  クラスと単一継承（`class` / `extends` / `super`）、
+  クラスと継承（多重継承・静的メンバー・`private`含む）、
   例外（`try` / `catch` / `throw`）、
-  ジェネリクス構文（実行時消去）、非同期（`async fn` / `await`、
-  決定的な逐次意味論）
+  ジェネリクス（静的型検査付き）、型注釈・型推論、
+  非同期（`async fn` / `await`、決定的な逐次意味論、全13ターゲット）
 - **単一バイナリ**: 静的リンク・標準ライブラリのみ。
   Linux / Windows / macOS向けにクロスビルド
 
@@ -72,10 +72,14 @@ print(total(scores))
 
 ## 未対応範囲
 
-- 逆変換はPython / JavaScript / Goの部分集合のみ対応で、
-  範囲外の構文は明示エラーで停止します。
-- 非同期生成はPython、JavaScript、TypeScript、Goのみ対応で、
-  その他は明示エラーです。ジェネリクスは実行時消去で型検査はしません。
+- 逆変換は全13言語の部分集合に対応し、範囲外の構文は明示エラーで
+  停止します。
+- 非同期生成は全13ターゲット対応です（`async fn init` はlowering系
+  9ターゲットで明示エラー）。ジェネリクスは静的型検査のうえ
+  実行時消去します。
+- 静的/private/多重継承クラスはlowering系（Go/Java/C#/Kotlin/C/C++）で
+  生成し、ネイティブクラス系（Python/JavaScript/TypeScript/Ruby/PHP）と
+  Rust/Swiftの静的フィールドは明示エラーです。
 - Rust、Java、C#、Kotlin、Swift、C、C++の生成物には汎用値型
   ランタイムを同梱します。全13言語の生成物はhello/class/継承
   サンプルで実行一致を検証済みです（Kotlin、Swift、Rust、C#は

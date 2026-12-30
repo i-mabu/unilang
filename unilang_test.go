@@ -187,15 +187,10 @@ print(Box<string>("hi").get())
 	if out != "42\nPochi speaks (wan)\n42\nhi\n" {
 		t.Fatalf("出力不一致: %q", out)
 	}
-	// 💡 非同期対応ターゲットと明示エラーターゲット
-	for _, target := range []string{"python", "javascript", "typescript", "go"} {
+	// 💡 非同期は全13ターゲットで生成可
+	for _, target := range langTargets {
 		if _, err := generate(prog, target); err != nil {
 			t.Fatalf("%s: %v", target, err)
-		}
-	}
-	for _, target := range []string{"rust", "java", "csharp", "kotlin", "swift", "c", "cpp", "ruby", "php"} {
-		if _, err := generate(prog, target); err == nil {
-			t.Fatalf("%s: 非同期は明示エラーになるはず", target)
 		}
 	}
 	// 💡 継承・ジェネリクス単体は全ターゲット生成可
@@ -243,5 +238,88 @@ func TestReverseLanguages(t *testing.T) {
 	}
 	if _, err := fromFormat("go", "package main\nfunc main() { go f() }\n"); err == nil {
 		t.Fatal("go goroutineは明示エラーになるはず")
+	}
+}
+
+func TestStage4(t *testing.T) {
+	// 💡 静的・private・多重継承・ジェネリクス型検査
+	src := `
+class A { fn hello() { return "A" } }
+class B { fn world() { return "B" } }
+class C extends A, B {
+  static let count: int = 0
+  private fn secret() { return 42 }
+  static fn make() { C.count = C.count + 1; return C.count }
+  fn reveal() { return this.secret() }
+}
+fn identity<T>(x: T): T { return x }
+print(C.make())
+print(C.make())
+print(C().hello() + C().world())
+print(C().reveal())
+print(identity<int>(7))
+`
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkProgram(prog); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runProgram(prog)
+	if err != nil || out != "1\n2\nAB\n42\n7\n" {
+		t.Fatalf("第四段階実行不一致: %q %v", out, err)
+	}
+	// 💡 型不一致・private外部呼び出しは検査エラー
+	for _, bad := range []string{
+		"fn id<T>(x: T): T { return x }\nprint(id<int>(\"x\"))\n",
+		"class C { private fn s() { return 1 } }\nprint(C().s())\n",
+	} {
+		p, err := parse(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkProgram(p); err == nil {
+			t.Fatalf("検査エラーになるはず: %s", bad)
+		}
+	}
+	// 💡 ネイティブクラス生成は静的/private/多重継承を明示エラー、lowering系は生成可
+	for _, target := range []string{"python", "javascript", "typescript", "ruby", "php"} {
+		if _, err := generate(prog, target); err == nil {
+			t.Fatalf("%s: 明示エラーになるはず", target)
+		}
+	}
+	for _, target := range []string{"go", "java", "csharp", "kotlin", "c", "cpp"} {
+		if _, err := generate(prog, target); err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+	}
+	for _, target := range []string{"rust", "swift"} {
+		if _, err := generate(prog, target); err == nil {
+			t.Fatalf("%s: 静的フィールドは明示エラーになるはず", target)
+		}
+	}
+	// 💡 全13言語の逆変換（生成コード往復）
+	hello, err := parse("let scores = [80, 90, 100]\nfn total(xs) { let s = 0; for x in xs { s = s + x } return s }\nprint(total(scores))\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"typescript", "ruby", "php", "rust", "java", "csharp", "kotlin", "swift", "c", "cpp"} {
+		code, err := generate(hello, target)
+		if err != nil {
+			t.Fatalf("%s生成: %v", target, err)
+		}
+		uni, err := fromFormat(target, code)
+		if err != nil {
+			t.Fatalf("%s逆変換: %v", target, err)
+		}
+		p, err := parse(uni)
+		if err != nil {
+			t.Fatalf("%s再パース: %v (%s)", target, err, uni)
+		}
+		out, _, err := runProgram(p)
+		if err != nil || out != "270\n" {
+			t.Fatalf("%s往復不一致: %q %v", target, out, err)
+		}
 	}
 }

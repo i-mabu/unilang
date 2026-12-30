@@ -12,6 +12,7 @@ type gen2 struct {
 	sb     strings.Builder
 	indent int
 	temp   int
+	async  bool
 }
 
 func (g *gen2) line(s string) {
@@ -24,29 +25,60 @@ func generateGen2(prog *Program, target string) (string, error) {
 			return "", err
 		}
 	}
+	if target == "swift" && hasStaticFields(prog) {
+		return "", fmt.Errorf("swift変換では静的フィールドは未対応です")
+	}
 	classes := effectiveClasses(prog)
+	async := hasAsync(prog)
 	prog = lowerClasses(prog)
-	g := &gen2{target: target}
+	g := &gen2{target: target, async: async}
 	switch target {
 	case "kotlin":
 		g.sb.WriteString(kotlinPrelude)
+		if async {
+			g.sb.WriteString(kotlinAsyncPrelude)
+		}
 	case "swift":
 		g.sb.WriteString(swiftPrelude)
+		if async {
+			g.sb.WriteString(swiftAsyncPrelude)
+		}
 	case "c":
 		g.sb.WriteString(cPrelude)
+		if async {
+			g.sb.WriteString(cAsyncPrelude)
+		}
 	case "cpp":
 		g.sb.WriteString(cppPrelude)
+		if async {
+			g.sb.WriteString(cppAsyncPrelude)
+		}
 	}
 	var fns []*Fn
 	for _, s := range prog.Stmts {
 		if f, ok := s.(*Fn); ok {
 			fns = append(fns, f)
 		}
+		if l, ok := s.(*Let); ok && l.Global {
+			if target == "kotlin" {
+				if err := g.stmt(l); err != nil {
+					return "", err
+				}
+			} else if target == "c" || target == "cpp" {
+				g.line("V " + l.Name + ";")
+			}
+		}
 	}
 	// 💡 C/C++ は前方宣言で相互再帰に対応する
 	if target == "c" || target == "cpp" {
 		for _, f := range fns {
 			g.line(g.fnSignature(f) + ";")
+			if f.Async {
+				g.line(g.fnSignatureNamed(f, asyncImplName(f.Name)) + ";")
+				if target == "c" {
+					g.line("static V " + f.Name + "__uni_thunk(V* _args, int _n);")
+				}
+			}
 		}
 		if len(classes) > 0 {
 			g.line(g.dispatchSignature() + ";")
@@ -74,6 +106,18 @@ func generateGen2(prog *Program, target string) (string, error) {
 		if _, ok := s.(*Fn); ok {
 			continue
 		}
+		if l, ok := s.(*Let); ok && l.Global {
+			if target == "kotlin" {
+				continue
+			}
+			// 💡 C/C++ はグローバル宣言済みのため初期化代入だけ出す
+			v, err := g.expr(l.Val)
+			if err != nil {
+				return "", err
+			}
+			g.line(l.Name + " = " + v + ";")
+			continue
+		}
 		if err := g.stmt(s); err != nil {
 			return "", err
 		}
@@ -99,11 +143,16 @@ func generateGen2(prog *Program, target string) (string, error) {
 }
 
 func (g *gen2) fnSignature(f *Fn) string {
+	return g.fnSignatureNamed(f, f.Name)
+}
+
+// 💡 fnSignatureNamed は名前を指定して C/C++ の関数シグネチャを作る
+func (g *gen2) fnSignatureNamed(f *Fn, name string) string {
 	params := make([]string, len(f.Params))
 	for i, p := range f.Params {
 		params[i] = "V " + p
 	}
-	return "V " + f.Name + "(" + strings.Join(params, ", ") + ")"
+	return "V " + name + "(" + strings.Join(params, ", ") + ")"
 }
 
 func (g *gen2) dispatchSignature() string {
@@ -203,23 +252,31 @@ func (g *gen2) dispatch(classes []*Class) {
 	}
 }
 
-func (g *gen2) fn(f *Fn) error {
+// 💡 fnHeader は関数名と引数名から宣言行を作る
+func (g *gen2) fnHeader(f *Fn, name string, paramNames []string) string {
 	switch g.target {
 	case "kotlin":
-		params := make([]string, len(f.Params))
-		for i, p := range f.Params {
+		params := make([]string, len(paramNames))
+		for i, p := range paramNames {
 			params[i] = p + ": Any?"
 		}
-		g.line("fun " + f.Name + "(" + strings.Join(params, ", ") + "): Any? {")
+		return "fun " + name + "(" + strings.Join(params, ", ") + "): Any? {"
 	case "swift":
-		params := make([]string, len(f.Params))
-		for i, p := range f.Params {
+		params := make([]string, len(paramNames))
+		for i, p := range paramNames {
 			params[i] = "_ " + p + ": V"
 		}
-		g.line("func " + f.Name + "(" + strings.Join(params, ", ") + ") throws -> V {")
-	case "c", "cpp":
-		g.line(g.fnSignature(f) + " {")
+		return "func " + name + "(" + strings.Join(params, ", ") + ") throws -> V {"
+	default:
+		return g.fnSignatureNamed(&Fn{Params: paramNames}, name) + " {"
 	}
+}
+
+func (g *gen2) fn(f *Fn) error {
+	if f.Async {
+		return g.asyncFn(f)
+	}
+	g.line(g.fnHeader(f, f.Name, f.Params))
 	g.indent++
 	for _, s := range f.Body {
 		if err := g.stmt(s); err != nil {
@@ -233,6 +290,80 @@ func (g *gen2) fn(f *Fn) error {
 		case "c", "cpp":
 			g.line("return vnull();")
 		}
+	}
+	g.indent--
+	g.line("}")
+	return nil
+}
+
+// 💡 asyncFn は本体を impl 関数へ分け、呼び出し側は遅延実行タスクを返す。
+// 本体は await 時まで実行されず、例外も await 時点で伝播する。
+func (g *gen2) asyncFn(f *Fn) error {
+	implParams := f.Params
+	if g.target == "kotlin" || g.target == "swift" {
+		// 💡 引数への代入を許すため可変ローカルへ受け直す
+		implParams = make([]string, len(f.Params))
+		for i, p := range f.Params {
+			implParams[i] = p + "__uni_arg"
+		}
+	}
+	g.line(g.fnHeader(f, asyncImplName(f.Name), implParams))
+	g.indent++
+	for _, p := range f.Params {
+		switch g.target {
+		case "kotlin":
+			g.line("var " + p + ": Any? = " + p + "__uni_arg")
+		case "swift":
+			g.line("var " + p + ": V = " + p + "__uni_arg")
+		}
+	}
+	for _, s := range f.Body {
+		if err := g.stmt(s); err != nil {
+			return err
+		}
+	}
+	if !endsWithExit(f.Body) {
+		switch g.target {
+		case "kotlin":
+			g.line("return null")
+		case "swift":
+			g.line("return nil")
+		case "c", "cpp":
+			g.line("return vnull();")
+		}
+	}
+	g.indent--
+	g.line("}")
+	joined := strings.Join(f.Params, ", ")
+	if g.target == "c" {
+		// 💡 C はクロージャがないため引数を保存する thunk を介す
+		callArgs := make([]string, len(f.Params))
+		for i := range f.Params {
+			callArgs[i] = "_args[" + strconv.Itoa(i) + "]"
+		}
+		g.line("static V " + f.Name + "__uni_thunk(V* _args, int _n) {")
+		g.indent++
+		g.line("(void)_n;")
+		g.line("return " + asyncImplName(f.Name) + "(" + strings.Join(callArgs, ", ") + ");")
+		g.indent--
+		g.line("}")
+	}
+	g.line(g.fnHeader(f, f.Name, f.Params))
+	g.indent++
+	switch g.target {
+	case "kotlin":
+		g.line("return UniTask { " + asyncImplName(f.Name) + "(" + joined + ") }")
+	case "swift":
+		g.line("return UniTask { try " + asyncImplName(f.Name) + "(" + joined + ") }")
+	case "c":
+		if len(f.Params) == 0 {
+			g.line("return uniMakeTask(" + f.Name + "__uni_thunk, NULL, 0);")
+		} else {
+			g.line("V _args[] = {" + joined + "};")
+			g.line("return uniMakeTask(" + f.Name + "__uni_thunk, _args, " + strconv.Itoa(len(f.Params)) + ");")
+		}
+	case "cpp":
+		g.line("return uniMakeTask([=]() mutable { return " + asyncImplName(f.Name) + "(" + joined + "); });")
 	}
 	g.indent--
 	g.line("}")
@@ -499,6 +630,15 @@ func (g *gen2) strLit(s string) string {
 
 func (g *gen2) expr(n Node) (string, error) {
 	switch x := n.(type) {
+	case *Await:
+		v, err := g.expr(x.Val)
+		if err != nil {
+			return "", err
+		}
+		if g.target == "swift" {
+			return "(try uniAwait(" + v + "))", nil
+		}
+		return "uniAwait(" + v + ")", nil
 	case *Num:
 		s := strconv.FormatFloat(x.V, 'g', -1, 64)
 		if !strings.Contains(s, ".") && !strings.Contains(s, "e") {
@@ -658,6 +798,15 @@ func (g *gen2) expr(n Node) (string, error) {
 		case "__callMethod":
 			return g.callMethodExpr(args, len(args)-2), nil
 		case "print":
+			if g.async && (g.target == "c" || g.target == "cpp") {
+				// 💡 タスクは表示だけ "<task>" へ差し替える
+				wrapped := make([]string, len(args))
+				for i, a := range args {
+					wrapped[i] = "uniTaskStr(" + a + ")"
+				}
+				args = wrapped
+				joined = strings.Join(args, ", ")
+			}
 			switch g.target {
 			case "kotlin", "swift":
 				return "uniPrint(" + joined + ")", nil
@@ -674,6 +823,9 @@ func (g *gen2) expr(n Node) (string, error) {
 		case "range":
 			return "uniRange(" + joined + ")", nil
 		case "str":
+			if g.async && (g.target == "c" || g.target == "cpp") && len(args) > 0 {
+				return "uniStrV(uniTaskStr(" + args[0] + "))", nil
+			}
 			return "uniStrV(" + joined + ")", nil
 		case "int":
 			return "uniInt(" + joined + ")", nil
@@ -717,3 +869,162 @@ func (g *gen2) callMethodExpr(args []string, argc int) string {
 	}
 	return ""
 }
+
+// 📌 Kotlin/Swift/C/C++ 生成コード用タスク（遅延実行・結果キャッシュ・例外は await 時）
+const kotlinAsyncPrelude = `class UniTask(private val run: () -> Any?) {
+    private var done = false
+    private var running = false
+    private var value: Any? = null
+    private var error: Exception? = null
+    fun await(): Any? {
+        if (!done) {
+            if (running) throw Exception("タスクの再帰的な await はできません")
+            running = true
+            try { value = run() } catch (e: Exception) { error = e }
+            running = false
+            done = true
+        }
+        error?.let { throw it }
+        return value
+    }
+    override fun toString(): String = "<task>"
+}
+fun uniAwait(v: Any?): Any? = if (v is UniTask) v.await() else v
+
+`
+
+const swiftAsyncPrelude = `final class UniTask: CustomStringConvertible {
+    private let run: () throws -> V
+    private var done = false
+    private var running = false
+    private var value: V = nil
+    private var error: Error? = nil
+    init(_ run: @escaping () throws -> V) { self.run = run }
+    var description: String { return "<task>" }
+    func await() throws -> V {
+        if !done {
+            if running { throw UniThrow(value: "タスクの再帰的な await はできません") }
+            running = true
+            do { value = try run() } catch { self.error = error }
+            running = false
+            done = true
+        }
+        if let e = error { throw e }
+        return value
+    }
+}
+func uniAwait(_ v: V) throws -> V {
+    if let t = v as? UniTask { return try t.await() }
+    return v
+}
+
+`
+
+const cppAsyncPrelude = `#include <exception>
+#include <functional>
+#include <map>
+struct UniTaskState {
+    std::function<V()> run;
+    bool done = false;
+    bool running = false;
+    V val;
+    std::exception_ptr err = nullptr;
+};
+static std::map<long long, std::shared_ptr<UniTaskState>>& uniTasks() {
+    static std::map<long long, std::shared_ptr<UniTaskState>> m;
+    return m;
+}
+static bool uniIsTask(const V& v) {
+    if (v.t != 5 || !v.map) return false;
+    bool magic = false, id = false;
+    for (auto& kv : *v.map) {
+        if (kv.first == "__uni_task_magic" && uniToStr(kv.second) == "uni-task") magic = true;
+        if (kv.first == "__uni_task") id = true;
+    }
+    return magic && id;
+}
+static V uniTaskStr(const V& v) { return uniIsTask(v) ? vstr("<task>") : v; }
+static V uniMakeTask(std::function<V()> run) {
+    static long long next = 1;
+    auto st = std::make_shared<UniTaskState>();
+    st->run = run;
+    long long id = next++;
+    uniTasks()[id] = st;
+    return vdict({{"__uni_task", vnum((double)id)}, {"__uni_task_magic", vstr("uni-task")}});
+}
+static V uniAwait(const V& v) {
+    if (!uniIsTask(v)) return v;
+    long long id = 0;
+    for (auto& kv : *v.map) if (kv.first == "__uni_task") id = (long long)uniNum(kv.second);
+    auto it = uniTasks().find(id);
+    if (it == uniTasks().end()) return v;
+    auto st = it->second;
+    if (!st->done) {
+        if (st->running) throw vstr("タスクの再帰的な await はできません");
+        st->running = true;
+        try { st->val = st->run(); } catch (...) { st->err = std::current_exception(); }
+        st->running = false;
+        st->done = true;
+    }
+    if (st->err) std::rethrow_exception(st->err);
+    return st->val;
+}
+
+`
+
+const cAsyncPrelude = `typedef V (*UniTaskRun)(V* args, int n);
+typedef struct UniTaskState {
+    UniTaskRun run; V* args; int n;
+    int done; int running; int hasErr;
+    V val; V err;
+} UniTaskState;
+static UniTaskState** uniTasks = NULL;
+static int uniTaskCount = 0;
+static int uniTaskCap = 0;
+static V uniMakeTask(UniTaskRun run, V* args, int n) {
+    UniTaskState* st = (UniTaskState*)calloc(1, sizeof(UniTaskState));
+    st->run = run;
+    st->n = n;
+    if (n > 0) {
+        st->args = (V*)malloc(sizeof(V) * n);
+        for (int i = 0; i < n; i++) st->args[i] = args[i];
+    }
+    if (uniTaskCount >= uniTaskCap) {
+        uniTaskCap = uniTaskCap > 0 ? uniTaskCap * 2 : 16;
+        uniTasks = (UniTaskState**)realloc(uniTasks, sizeof(UniTaskState*) * uniTaskCap);
+    }
+    int id = uniTaskCount++;
+    uniTasks[id] = st;
+    V v = vmake(6);
+    v.p->len = id;
+    return v;
+}
+static int uniIsTask(V v) { return v.p->t == 6; }
+static V uniTaskStr(V v) { return uniIsTask(v) ? vstr("<task>") : v; }
+static V uniAwait(V v) {
+    if (!uniIsTask(v)) return v;
+    UniTaskState* st = uniTasks[v.p->len];
+    if (st->done) {
+        if (st->hasErr) uniThrow(st->err);
+        return st->val;
+    }
+    if (st->running) uniThrow(vstr("タスクの再帰的な await はできません"));
+    st->running = 1;
+    uniJmpTop++;
+    if (setjmp(uniJmp[uniJmpTop - 1]) == 0) {
+        st->val = st->run(st->args, st->n);
+        uniJmpTop--;
+        st->running = 0;
+        st->done = 1;
+        return st->val;
+    } else {
+        st->err = uniThrown;
+        st->hasErr = 1;
+        st->running = 0;
+        st->done = 1;
+        uniThrow(st->err);
+        return vnull();
+    }
+}
+
+`

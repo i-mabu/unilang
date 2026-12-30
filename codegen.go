@@ -18,19 +18,30 @@ func (g *gen) line(s string) {
 }
 
 func generate(prog *Program, target string) (string, error) {
-	// 💡 非同期は意味を統一できるターゲットのみ対応し、他は明示エラー
-	if hasAsync(prog) {
-		switch target {
-		case "python", "javascript", "typescript", "go":
-		default:
-			return "", fmt.Errorf("%s変換では非同期（async/await）は未対応です", target)
+	// 💡 非同期は全ターゲットでタスク型へ lowering する。
+	// async な init だけは意味を統一できないため明示エラーにする。
+	switch target {
+	case "ruby", "php", "rust", "java", "csharp", "kotlin", "swift", "c", "cpp":
+		if err := checkAsyncInit(prog, target); err != nil {
+			return "", err
 		}
 	}
 	g := &gen{target: target}
 	switch target {
 	case "python", "javascript", "typescript", "ruby", "php":
+		// 💡 ネイティブクラス生成で未対応の静的/private/多重継承は明示エラー
+		if err := checkNativeClassFeatures(prog, target); err != nil {
+			return "", err
+		}
 		if target == "php" {
 			g.line("<?php")
+		}
+		// 💡 Ruby/PHP は遅延実行タスクのヘルパーを同梱する
+		if hasAsync(prog) && target == "ruby" {
+			g.sb.WriteString(rubyAsyncPrelude)
+		}
+		if hasAsync(prog) && target == "php" {
+			g.sb.WriteString(phpAsyncPrelude)
 		}
 		if hasAsync(prog) && (target == "python" || target == "javascript" || target == "typescript") {
 			// 💡 トップレベル await のため本体を async 関数で包む
@@ -93,6 +104,12 @@ func generate(prog *Program, target string) (string, error) {
 			if f, ok := s.(*Fn); ok {
 				fns = append(fns, f)
 			}
+			// 💡 静的フィールドはパッケージ変数として出す
+			if l, ok := s.(*Let); ok && l.Global {
+				if err := g.stmt(l); err != nil {
+					return "", err
+				}
+			}
 		}
 		for _, f := range fns {
 			if err := g.stmt(f); err != nil {
@@ -103,6 +120,9 @@ func generate(prog *Program, target string) (string, error) {
 		g.indent++
 		for _, s := range prog.Stmts {
 			if _, ok := s.(*Fn); ok {
+				continue
+			}
+			if l, ok := s.(*Let); ok && l.Global {
 				continue
 			}
 			if err := g.stmt(s); err != nil {
@@ -360,7 +380,11 @@ func (g *gen) stmt(s Node) error {
 			return g.block(n.Body)
 		case "ruby":
 			g.line("def " + n.Name + "(" + strings.Join(n.Params, ", ") + ")")
-			if err := g.block(n.Body); err != nil {
+			if n.Async {
+				if err := g.rubyAsyncBody(n.Body); err != nil {
+					return err
+				}
+			} else if err := g.block(n.Body); err != nil {
 				return err
 			}
 			g.line("end")
@@ -370,7 +394,11 @@ func (g *gen) stmt(s Node) error {
 				params[i] = "$" + p
 			}
 			g.line("function " + n.Name + "(" + strings.Join(params, ", ") + ") {")
-			if err := g.block(n.Body); err != nil {
+			if n.Async {
+				if err := g.phpAsyncBody(n.Params, n.Body); err != nil {
+					return err
+				}
+			} else if err := g.block(n.Body); err != nil {
 				return err
 			}
 			g.line("}")
@@ -489,6 +517,109 @@ func (g *gen) stmt(s Node) error {
 	return nil
 }
 
+// 💡 rubyAsyncBody は async 本体を遅延実行 lambda に包んでタスクを返す。
+// lambda 内の return は lambda 自体から戻るため意味が一致する。
+func (g *gen) rubyAsyncBody(body []Node) error {
+	g.indent++
+	g.line("return UniTask.new(-> {")
+	g.indent++
+	for _, s := range body {
+		if err := g.stmt(s); err != nil {
+			return err
+		}
+	}
+	if !endsWithExit(body) {
+		g.line("nil")
+	}
+	g.indent--
+	g.line("})")
+	g.indent--
+	return nil
+}
+
+// 💡 phpAsyncBody は async 本体を遅延実行クロージャに包んでタスクを返す。
+// 引数は use で取り込み、メソッドでは $this が自動で束縛される。
+func (g *gen) phpAsyncBody(params []string, body []Node) error {
+	use := ""
+	if len(params) > 0 {
+		captured := make([]string, len(params))
+		for i, p := range params {
+			captured[i] = "$" + p
+		}
+		use = " use (" + strings.Join(captured, ", ") + ")"
+	}
+	g.indent++
+	g.line("return new UniTask(function()" + use + " {")
+	g.indent++
+	for _, s := range body {
+		if err := g.stmt(s); err != nil {
+			return err
+		}
+	}
+	g.indent--
+	g.line("});")
+	g.indent--
+	return nil
+}
+
+// 📌 Ruby/PHP 生成コード用タスク（遅延実行・結果キャッシュ・例外は await 時）
+const rubyAsyncPrelude = `class UniTask
+    def initialize(fn)
+        @fn = fn
+        @done = false
+        @running = false
+        @val = nil
+        @err = nil
+    end
+    def await
+        if !@done
+            raise "タスクの再帰的な await はできません" if @running
+            @running = true
+            begin
+                @val = @fn.call
+            rescue => e
+                @err = e
+            end
+            @running = false
+            @done = true
+        end
+        raise @err if @err
+        @val
+    end
+    def to_s
+        "<task>"
+    end
+end
+def uni_await(v)
+    v.is_a?(UniTask) ? v.await : v
+end
+
+`
+
+const phpAsyncPrelude = `class UniTask {
+    private $fn;
+    private $done = false;
+    private $running = false;
+    private $val = null;
+    private $err = null;
+    public function __construct($fn) { $this->fn = $fn; }
+    public function await() {
+        if (!$this->done) {
+            if ($this->running) { throw new Exception("タスクの再帰的な await はできません"); }
+            $this->running = true;
+            try { $this->val = ($this->fn)(); } catch (Throwable $e) { $this->err = $e; }
+            $this->running = false;
+            $this->done = true;
+        }
+        if ($this->err !== null) { throw $this->err; }
+        return $this->val;
+    }
+    public function __toString() { return "<task>"; }
+}
+function uni_await($v) { return $v instanceof UniTask ? $v->await() : $v; }
+
+`
+
 func (g *gen) classStmt(n *Class) error {
 	fields := classFields(n)
 	switch g.target {
@@ -577,7 +708,11 @@ func (g *gen) classStmt(n *Class) error {
 				name = "initialize"
 			}
 			g.line("def " + name + "(" + strings.Join(m.Params, ", ") + ")")
-			if err := g.block(m.Body); err != nil {
+			if m.Async {
+				if err := g.rubyAsyncBody(m.Body); err != nil {
+					return err
+				}
+			} else if err := g.block(m.Body); err != nil {
 				return err
 			}
 			g.line("end")
@@ -604,7 +739,11 @@ func (g *gen) classStmt(n *Class) error {
 				params[i] = "$" + p
 			}
 			g.line("public function " + name + "(" + strings.Join(params, ", ") + ") {")
-			if err := g.block(m.Body); err != nil {
+			if m.Async {
+				if err := g.phpAsyncBody(m.Params, m.Body); err != nil {
+					return err
+				}
+			} else if err := g.block(m.Body); err != nil {
 				return err
 			}
 			g.line("}")
@@ -705,6 +844,8 @@ func (g *gen) expr(n Node) (string, error) {
 			return "(await " + v + ")", nil
 		case "go":
 			return "(<-" + v + ")", nil
+		case "ruby", "php":
+			return "uni_await(" + v + ")", nil
 		}
 		return "", fmt.Errorf("%s変換では非同期（async/await）は未対応です", g.target)
 	case *Num:

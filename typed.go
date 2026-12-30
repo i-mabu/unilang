@@ -11,6 +11,7 @@ type typedGen struct {
 	target string
 	sb     strings.Builder
 	indent int
+	async  bool
 }
 
 func (g *typedGen) line(s string) {
@@ -24,16 +25,29 @@ func generateTyped(prog *Program, target string) (string, error) {
 			return "", err
 		}
 	}
+	if target == "rust" && hasStaticFields(prog) {
+		return "", fmt.Errorf("rust変換では静的フィールドは未対応です")
+	}
 	classes := effectiveClasses(prog)
+	async := hasAsync(prog)
 	prog = lowerClasses(prog)
-	g := &typedGen{target: target}
+	g := &typedGen{target: target, async: async}
 	switch target {
 	case "rust":
 		g.sb.WriteString(rustPrelude)
+		if async {
+			g.sb.WriteString(rustAsyncPrelude)
+		}
 	case "java":
 		g.sb.WriteString(javaPreludeHead)
+		if async {
+			g.sb.WriteString(javaAsyncPrelude)
+		}
 	case "csharp":
 		g.sb.WriteString(csharpPreludeHead)
+		if async {
+			g.sb.WriteString(csharpAsyncPrelude)
+		}
 	}
 	var fns []*Fn
 	for _, s := range prog.Stmts {
@@ -49,6 +63,13 @@ func generateTyped(prog *Program, target string) (string, error) {
 	if len(classes) > 0 {
 		g.dispatch(classes)
 	}
+	for _, s := range prog.Stmts {
+		if l, ok := s.(*Let); ok && l.Global {
+			if err := g.stmt(l); err != nil {
+				return "", err
+			}
+		}
+	}
 	switch target {
 	case "rust":
 		g.line("fn main() {")
@@ -61,6 +82,9 @@ func generateTyped(prog *Program, target string) (string, error) {
 	g.indent++
 	for _, s := range prog.Stmts {
 		if _, ok := s.(*Fn); ok {
+			continue
+		}
+		if l, ok := s.(*Let); ok && l.Global {
 			continue
 		}
 		if err := g.stmt(s); err != nil {
@@ -140,27 +164,34 @@ func (g *typedGen) dispatch(classes []*Class) {
 	}
 }
 
-func (g *typedGen) fn(f *Fn) error {
-	switch g.target {
-	case "rust":
-		params := make([]string, len(f.Params))
-		for i, p := range f.Params {
+// 💡 fnHeader は関数名と引数名から宣言行を作る
+func (g *typedGen) fnHeader(name string, paramNames []string) string {
+	params := make([]string, len(paramNames))
+	for i, p := range paramNames {
+		switch g.target {
+		case "rust":
 			params[i] = p + ": V"
-		}
-		g.line("fn " + f.Name + "(" + strings.Join(params, ", ") + ") -> V {")
-	case "java":
-		params := make([]string, len(f.Params))
-		for i, p := range f.Params {
+		case "java":
 			params[i] = "Object " + p
-		}
-		g.line("static Object " + f.Name + "(" + strings.Join(params, ", ") + ") {")
-	case "csharp":
-		params := make([]string, len(f.Params))
-		for i, p := range f.Params {
+		case "csharp":
 			params[i] = "object " + p
 		}
-		g.line("static object " + f.Name + "(" + strings.Join(params, ", ") + ") {")
 	}
+	switch g.target {
+	case "rust":
+		return "fn " + name + "(" + strings.Join(params, ", ") + ") -> V {"
+	case "java":
+		return "static Object " + name + "(" + strings.Join(params, ", ") + ") {"
+	default:
+		return "static object " + name + "(" + strings.Join(params, ", ") + ") {"
+	}
+}
+
+func (g *typedGen) fn(f *Fn) error {
+	if f.Async {
+		return g.asyncFn(f)
+	}
+	g.line(g.fnHeader(f.Name, f.Params))
 	g.indent++
 	for _, s := range f.Body {
 		if err := g.stmt(s); err != nil {
@@ -173,6 +204,54 @@ func (g *typedGen) fn(f *Fn) error {
 		} else {
 			g.line("return null;")
 		}
+	}
+	g.indent--
+	g.line("}")
+	return nil
+}
+
+// 💡 asyncFn は本体を impl 関数へ分け、呼び出し側は遅延実行タスクを返す。
+// 本体は await 時まで実行されず、例外も await 時点で伝播する。
+func (g *typedGen) asyncFn(f *Fn) error {
+	implParams := f.Params
+	if g.target == "rust" {
+		// 💡 Rust は引数への代入を許すため可変ローカルへ受け直す
+		implParams = make([]string, len(f.Params))
+		for i, p := range f.Params {
+			implParams[i] = p + "__uni_arg"
+		}
+	}
+	g.line(g.fnHeader(asyncImplName(f.Name), implParams))
+	g.indent++
+	if g.target == "rust" {
+		for _, p := range f.Params {
+			g.line("let mut " + p + ": V = " + p + "__uni_arg;")
+		}
+	}
+	for _, s := range f.Body {
+		if err := g.stmt(s); err != nil {
+			return err
+		}
+	}
+	if !endsWithExit(f.Body) {
+		if g.target == "rust" {
+			g.line("V::Null")
+		} else {
+			g.line("return null;")
+		}
+	}
+	g.indent--
+	g.line("}")
+	g.line(g.fnHeader(f.Name, f.Params))
+	g.indent++
+	joined := strings.Join(f.Params, ", ")
+	switch g.target {
+	case "rust":
+		g.line("return uni_make_task(Box::new(move || " + asyncImplName(f.Name) + "(" + joined + ")));")
+	case "java":
+		g.line("return new UniTask(() -> " + asyncImplName(f.Name) + "(" + joined + "));")
+	case "csharp":
+		g.line("return new UniTask(() => " + asyncImplName(f.Name) + "(" + joined + "));")
 	}
 	g.indent--
 	g.line("}")
@@ -213,9 +292,17 @@ func (g *typedGen) stmt(s Node) error {
 		case "rust":
 			g.line("let mut " + n.Name + ": V = " + v + ";")
 		case "java":
-			g.line("Object " + n.Name + " = " + v + ";")
+			prefix := ""
+			if n.Global {
+				prefix = "static "
+			}
+			g.line(prefix + "Object " + n.Name + " = " + v + ";")
 		case "csharp":
-			g.line("object " + n.Name + " = " + v + ";")
+			prefix := ""
+			if n.Global {
+				prefix = "static "
+			}
+			g.line(prefix + "object " + n.Name + " = " + v + ";")
 		}
 	case *Assign:
 		v, err := g.expr(n.Val)
@@ -411,6 +498,19 @@ func (g *typedGen) num(v float64) string {
 
 func (g *typedGen) expr(n Node) (string, error) {
 	switch x := n.(type) {
+	case *Await:
+		v, err := g.expr(x.Val)
+		if err != nil {
+			return "", err
+		}
+		switch g.target {
+		case "rust":
+			return "uni_await(" + v + ")", nil
+		case "java":
+			return "uniAwait(" + v + ")", nil
+		default:
+			return "UniAwait(" + v + ")", nil
+		}
 	case *Num:
 		return g.num(x.V), nil
 	case *Str:
@@ -448,7 +548,7 @@ func (g *typedGen) expr(n Node) (string, error) {
 		case "java":
 			return "listOf(" + strings.Join(parts, ", ") + ")", nil
 		case "csharp":
-			return "ListOf(" + strings.Join(parts, ", ") + ")", nil
+			return "ListLit(" + strings.Join(parts, ", ") + ")", nil
 		}
 	case *Dict:
 		parts := []string{}
@@ -556,6 +656,14 @@ func (g *typedGen) expr(n Node) (string, error) {
 		case "print":
 			switch g.target {
 			case "rust":
+				if g.async {
+					// 💡 タスクは辞書マーカーで表すため表示だけ差し替える
+					wrapped := make([]string, len(args))
+					for i, a := range args {
+						wrapped[i] = "uni_task_str(" + a + ")"
+					}
+					return "printv(vec![" + strings.Join(wrapped, ", ") + "])", nil
+				}
 				return "printv(vec![" + joined + "])", nil
 			case "java":
 				return "printv(" + joined + ")", nil
@@ -583,6 +691,9 @@ func (g *typedGen) expr(n Node) (string, error) {
 		case "str":
 			switch g.target {
 			case "rust":
+				if g.async && len(args) > 0 {
+					return "strv(uni_task_str(" + args[0] + "))", nil
+				}
 				return "strv(" + joined + ")", nil
 			case "java":
 				return "strv(" + joined + ")", nil
@@ -612,6 +723,109 @@ func (g *typedGen) expr(n Node) (string, error) {
 	}
 	return "", fmt.Errorf("変換未対応の式です: %T", n)
 }
+
+// 📌 Rust/Java/C# 生成コード用タスク（遅延実行・結果キャッシュ・例外は await 時）
+const rustAsyncPrelude = `struct UniTaskState { run: Option<Box<dyn FnOnce() -> V>>, done: bool, running: bool, val: V, err: Option<String> }
+thread_local! {
+    static UNI_TASKS: std::cell::RefCell<std::collections::HashMap<i64, std::rc::Rc<std::cell::RefCell<UniTaskState>>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static UNI_TASK_NEXT: std::cell::Cell<i64> = std::cell::Cell::new(1);
+}
+fn uni_make_task(run: Box<dyn FnOnce() -> V>) -> V {
+    let id = UNI_TASK_NEXT.with(|c| { let id = c.get(); c.set(id + 1); id });
+    let state = std::rc::Rc::new(std::cell::RefCell::new(UniTaskState { run: Some(run), done: false, running: false, val: V::Null, err: None }));
+    UNI_TASKS.with(|m| { m.borrow_mut().insert(id, state); });
+    V::Dict(std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::from([("__uni_task".to_string(), V::Num(id as f64)), ("__uni_task_magic".to_string(), V::Str("uni-task".to_string()))]))))
+}
+fn uni_task_id(v: &V) -> Option<i64> {
+    if let V::Dict(m) = v {
+        let m = m.borrow();
+        if matches!(m.get("__uni_task_magic"), Some(V::Str(x)) if x == "uni-task") {
+            if let Some(V::Num(n)) = m.get("__uni_task") { return Some(*n as i64); }
+        }
+    }
+    None
+}
+fn uni_task_str(v: V) -> V { if uni_task_id(&v).is_some() { V::Str("<task>".to_string()) } else { v } }
+fn uni_await(v: V) -> V {
+    let id = match uni_task_id(&v) { Some(i) => i, None => return v };
+    let state = match UNI_TASKS.with(|m| m.borrow().get(&id).cloned()) { Some(s) => s, None => return v };
+    let run = {
+        let mut b = state.borrow_mut();
+        if b.done {
+            if let Some(e) = &b.err { panic!("{}", e.clone()); }
+            return b.val.clone();
+        }
+        if b.running { panic!("タスクの再帰的な await はできません"); }
+        b.running = true;
+        b.run.take()
+    };
+    match run {
+        Some(f) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(val) => {
+                let mut b = state.borrow_mut();
+                b.running = false; b.done = true; b.val = val.clone();
+                val
+            }
+            Err(e) => {
+                let msg = if let Some(x) = e.downcast_ref::<String>() { x.clone() } else if let Some(x) = e.downcast_ref::<&str>() { x.to_string() } else { String::new() };
+                {
+                    let mut b = state.borrow_mut();
+                    b.running = false; b.done = true; b.err = Some(msg.clone());
+                }
+                panic!("{}", msg);
+            }
+        },
+        None => V::Null,
+    }
+}
+
+`
+
+const javaAsyncPrelude = `    static class UniTask {
+        java.util.function.Supplier<Object> run;
+        boolean done = false;
+        boolean running = false;
+        Object val = null;
+        RuntimeException err = null;
+        UniTask(java.util.function.Supplier<Object> run) { this.run = run; }
+        Object await() {
+            if (!done) {
+                if (running) throw new RuntimeException("タスクの再帰的な await はできません");
+                running = true;
+                try { val = run.get(); } catch (RuntimeException e) { err = e; }
+                running = false;
+                done = true;
+            }
+            if (err != null) throw err;
+            return val;
+        }
+        public String toString() { return "<task>"; }
+    }
+    static Object uniAwait(Object v) { return v instanceof UniTask ? ((UniTask) v).await() : v; }
+`
+
+const csharpAsyncPrelude = `    class UniTask {
+        Func<object> run;
+        bool done = false;
+        bool running = false;
+        object val = null;
+        Exception err = null;
+        public UniTask(Func<object> run) { this.run = run; }
+        public object Await() {
+            if (!done) {
+                if (running) throw new Exception("タスクの再帰的な await はできません");
+                running = true;
+                try { val = run(); } catch (Exception e) { err = e; }
+                running = false;
+                done = true;
+            }
+            if (err != null) throw err;
+            return val;
+        }
+        public override string ToString() { return "<task>"; }
+    }
+    static object UniAwait(object v) { return v is UniTask ? ((UniTask) v).Await() : v; }
+`
 
 const rustPrelude = `#[derive(Clone, Debug)]
 enum V { Null, Bool(bool), Num(f64), Str(String), List(std::rc::Rc<std::cell::RefCell<Vec<V>>>), Dict(std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, V>>>) }
@@ -715,7 +929,7 @@ class Program {
     static object Ge(object a, object b) { return Num(a) >= Num(b); }
     static object Len(object a) { if (a is List<object>) return (double)((List<object>)a).Count; if (a is string) return (double)((string)a).Length; if (a is Dictionary<string, object>) return (double)((Dictionary<string, object>)a).Count; return 0.0; }
     static object Range(object a) { var o = new List<object>(); for (int i = 0; i < Num(a); i++) o.Add((double)i); return o; }
-    static List<object> ListOf(params object[] xs) { return new List<object>(xs); }
+    static List<object> ListLit(params object[] xs) { return new List<object>(xs); }
     static List<object> ListOf(object a) { return a is List<object> ? (List<object>)a : new List<object>(); }
     static object Index(object a, object i) { if (a is List<object>) return ((List<object>)a)[(int)Num(i)]; if (a is string) return ((string)a)[(int)Num(i)].ToString(); if (a is Dictionary<string, object>) { object v; return ((Dictionary<string, object>)a).TryGetValue(S(i), out v) ? v : null; } return null; }
     static object Str(object a) { return S(a); }

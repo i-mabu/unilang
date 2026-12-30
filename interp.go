@@ -15,10 +15,40 @@ type Env struct {
 	fns     map[string]*Fn
 	classes map[string]*Class
 	out     *strings.Builder
+	// 💡 callerClass は実行中メソッドの定義クラス（private 検査用、クラス外は nil）
+	callerClass *Class
+	// 💡 statics はクラス名→静的フィールド値（定義クラス側に保持し全環境で共有）
+	statics map[string]*OrderedMap
 }
 
 func newEnv(out *strings.Builder) *Env {
-	return &Env{vars: map[string]interface{}{}, fns: map[string]*Fn{}, classes: map[string]*Class{}, out: out}
+	return &Env{
+		vars: map[string]interface{}{}, fns: map[string]*Fn{},
+		classes: map[string]*Class{}, statics: map[string]*OrderedMap{}, out: out,
+	}
+}
+
+// 💡 childEnv は関数・メソッド呼び出し用の子環境を作る（定義表と静的領域は共有）
+func (e *Env) childEnv() *Env {
+	child := newEnv(e.out)
+	child.parent = e
+	child.fns = e.fns
+	child.classes = e.classes
+	child.statics = e.statics
+	return child
+}
+
+// 💡 evalArgs は引数列を順に評価する
+func (e *Env) evalArgs(args []Node) ([]interface{}, error) {
+	out := []interface{}{}
+	for _, a := range args {
+		v, err := e.eval(a)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 func (e *Env) set(name string, v interface{}) {
@@ -190,12 +220,20 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 				return flowNormal, nil, fmt.Errorf("添字代入できない値です")
 			}
 		case *Member:
+			if cls, ok := e.classRef(t.Obj); ok {
+				return flowNormal, nil, e.setStaticField(cls, t.Name, v)
+			}
 			obj, err := e.eval(t.Obj)
 			if err != nil {
 				return flowNormal, nil, err
 			}
 			switch o := obj.(type) {
 			case *Instance:
+				if _, has := o.Fields.Vals[t.Name]; !has {
+					if _, def, isStatic := e.findStaticField(o.Class, t.Name); isStatic {
+						return flowNormal, nil, fmt.Errorf("静的フィールド %s.%s へは %s.%s = ... と代入してください", def.Name, t.Name, def.Name, t.Name)
+					}
+				}
 				if _, ok := o.Fields.Vals[t.Name]; !ok {
 					o.Fields.Keys = append(o.Fields.Keys, t.Name)
 				}
@@ -261,6 +299,9 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 		e.fns[n.Name] = n
 	case *Class:
 		e.classes[n.Name] = n
+		if err := e.initStatics(n); err != nil {
+			return flowNormal, nil, err
+		}
 	case *Throw:
 		v, err := e.eval(n.Val)
 		if err != nil {
@@ -371,6 +412,9 @@ func (e *Env) eval(n Node) (interface{}, error) {
 	case *Call:
 		return e.call(x)
 	case *Member:
+		if cls, ok := e.classRef(x.Obj); ok {
+			return e.getStaticField(cls, x.Name)
+		}
 		obj, err := e.eval(x.Obj)
 		if sup, ok := obj.(*SuperRef); ok {
 			_ = sup
@@ -381,28 +425,42 @@ func (e *Env) eval(n Node) (interface{}, error) {
 		}
 		switch o := obj.(type) {
 		case *Instance:
-			return o.Fields.Vals[x.Name], nil
+			if v, has := o.Fields.Vals[x.Name]; has {
+				return v, nil
+			}
+			if _, def, isStatic := e.findStaticField(o.Class, x.Name); isStatic {
+				return nil, fmt.Errorf("静的フィールド %s.%s へは %s.%s と参照してください", def.Name, x.Name, def.Name, x.Name)
+			}
+			return nil, nil
 		case *OrderedMap:
 			return o.Vals[x.Name], nil
 		}
 		return nil, fmt.Errorf("メンバー参照できない値です: %s", x.Name)
 	case *MethodCall:
+		// 💡 ClassName.method() は静的メソッド呼び出し（同名変数があればそちら優先）
+		if cls, ok := e.classRef(x.Obj); ok {
+			args, err := e.evalArgs(x.Args)
+			if err != nil {
+				return nil, err
+			}
+			return e.callStatic(cls, x.Name, args)
+		}
 		obj, err := e.eval(x.Obj)
 		if err != nil {
 			return nil, err
 		}
 		if sup, ok := obj.(*SuperRef); ok {
-			args := []interface{}{}
-			for _, a := range x.Args {
-				v, err := e.eval(a)
-				if err != nil {
-					return nil, err
-				}
-				args = append(args, v)
+			args, err := e.evalArgs(x.Args)
+			if err != nil {
+				return nil, err
 			}
 			parent, ok := e.parentClass(sup.Class)
 			if !ok {
 				return nil, fmt.Errorf("親クラスがありません: %s", sup.Class.Name)
+			}
+			if sup.Inst == nil {
+				// 💡 静的メソッド内の super.m() は親の静的メソッドを呼ぶ
+				return e.callStaticFrom(parent, x.Name, args)
 			}
 			return e.callMethodFrom(sup.Inst, parent, x.Name, args)
 		}
@@ -410,13 +468,9 @@ func (e *Env) eval(n Node) (interface{}, error) {
 		if !ok {
 			return nil, fmt.Errorf("メソッド呼び出しできない値です: %s", x.Name)
 		}
-		args := []interface{}{}
-		for _, a := range x.Args {
-			v, err := e.eval(a)
-			if err != nil {
-				return nil, err
-			}
-			args = append(args, v)
+		args, err := e.evalArgs(x.Args)
+		if err != nil {
+			return nil, err
 		}
 		return e.callMethod(inst, x.Name, args)
 	}
@@ -555,10 +609,7 @@ func (e *Env) call(x *Call) (interface{}, error) {
 		return nil, fmt.Errorf("未定義の関数: %s", x.Name)
 	}
 	run := func() (interface{}, error) {
-		child := newEnv(e.out)
-		child.parent = e
-		child.fns = e.fns
-		child.classes = e.classes
+		child := e.childEnv()
 		for i, p := range fn.Params {
 			if i < len(args) {
 				child.set(p, args[i])
@@ -590,71 +641,220 @@ func (e *Env) lookupClass(name string) (*Class, bool) {
 	return nil, false
 }
 
-// 💡 parentClass は親クラス定義を返す
+// 💡 parentClass は第一親クラス定義を返す（super の解決先）
 func (e *Env) parentClass(cls *Class) (*Class, bool) {
-	if cls == nil || cls.Parent == "" {
+	names := cls.ParentNames()
+	if len(names) == 0 {
 		return nil, false
 	}
-	return e.lookupClass(cls.Parent)
+	return e.lookupClass(names[0])
 }
 
-// 💡 findMethod は継承チェーンを辿ってメソッドと定義クラスを返す
-func (e *Env) findMethod(cls *Class, name string) (*Fn, bool) {
-	for c := cls; c != nil; {
-		for _, m := range c.Methods {
-			if m.Name == name {
-				return m, true
+// 💡 classChain は多重継承の線形化を返す。自クラス→各親（左から深さ優先）で、
+// 同名クラスは初出のみ（ダイヤモンド継承でも1回）。メソッド解決はこの順で
+// 最初に見つかった定義が勝ち、自クラスの定義が全ての親に優先する。
+func (e *Env) classChain(cls *Class) []*Class {
+	var out []*Class
+	seen := map[string]bool{}
+	var walk func(c *Class)
+	walk = func(c *Class) {
+		if c == nil || seen[c.Name] {
+			return
+		}
+		seen[c.Name] = true
+		out = append(out, c)
+		for _, name := range c.ParentNames() {
+			if parent, ok := e.lookupClass(name); ok {
+				walk(parent)
 			}
 		}
-		parent, ok := e.parentClass(c)
-		if !ok {
-			return nil, false
-		}
-		c = parent
 	}
-	return nil, false
+	walk(cls)
+	return out
+}
+
+// 💡 classRef は式が「変数で上書きされていないクラス名」ならそのクラスを返す
+func (e *Env) classRef(n Node) (*Class, bool) {
+	id, ok := n.(*Ident)
+	if !ok || id.Name == "this" || id.Name == "super" {
+		return nil, false
+	}
+	if _, isVar := e.get(id.Name); isVar {
+		return nil, false
+	}
+	return e.lookupClass(id.Name)
+}
+
+// 💡 checkPrivate は private メンバーへのクラス外アクセスを明示エラーにする。
+// 同じ定義クラスのメソッド内（別インスタンス経由含む）からのみ許可する。
+func (e *Env) checkPrivate(defining *Class, visibility, name string) error {
+	if visibility != "private" {
+		return nil
+	}
+	if e.callerClass != nil && e.callerClass.Name == defining.Name {
+		return nil
+	}
+	return fmt.Errorf("private メンバー %s.%s へはクラス外からアクセスできません", defining.Name, name)
+}
+
+// 💡 findStaticField は静的フィールドと定義クラスを線形化順に探す
+func (e *Env) findStaticField(cls *Class, name string) (*StaticField, *Class, bool) {
+	for _, c := range e.classChain(cls) {
+		for _, f := range c.StaticFields {
+			if f.Name == name {
+				return f, c, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+// 💡 initStatics はクラス定義時に静的フィールド初期化子を評価する（再定義時は作り直す）
+func (e *Env) initStatics(cls *Class) error {
+	store := &OrderedMap{Vals: map[string]interface{}{}}
+	e.statics[cls.Name] = store
+	child := e.childEnv()
+	child.callerClass = cls
+	for _, f := range cls.StaticFields {
+		if _, dup := store.Vals[f.Name]; dup {
+			return fmt.Errorf("静的フィールド %s.%s が重複しています", cls.Name, f.Name)
+		}
+		v, err := child.eval(f.Val)
+		if err != nil {
+			return err
+		}
+		store.Keys = append(store.Keys, f.Name)
+		store.Vals[f.Name] = v
+	}
+	return nil
+}
+
+func (e *Env) staticStore(defining *Class) *OrderedMap {
+	store, ok := e.statics[defining.Name]
+	if !ok {
+		store = &OrderedMap{Vals: map[string]interface{}{}}
+		e.statics[defining.Name] = store
+	}
+	return store
+}
+
+// 💡 getStaticField は ClassName.field 参照（継承した静的フィールドは定義側の値を共有）
+func (e *Env) getStaticField(cls *Class, name string) (interface{}, error) {
+	f, defining, ok := e.findStaticField(cls, name)
+	if !ok {
+		if m, mDef, isMethod := e.findMethodDef(cls, name); isMethod {
+			if m.Static {
+				return nil, fmt.Errorf("静的メソッド %s.%s は %s.%s(...) と呼び出してください", mDef.Name, name, cls.Name, name)
+			}
+			return nil, fmt.Errorf("インスタンスメソッド %s.%s へはインスタンス経由でアクセスしてください", cls.Name, name)
+		}
+		return nil, fmt.Errorf("未定義の静的フィールド: %s.%s", cls.Name, name)
+	}
+	if err := e.checkPrivate(defining, f.Visibility, name); err != nil {
+		return nil, err
+	}
+	return e.staticStore(defining).Vals[name], nil
+}
+
+// 💡 setStaticField は ClassName.field = ... 代入
+func (e *Env) setStaticField(cls *Class, name string, v interface{}) error {
+	f, defining, ok := e.findStaticField(cls, name)
+	if !ok {
+		return fmt.Errorf("未定義の静的フィールド: %s.%s（static let で宣言してください）", cls.Name, name)
+	}
+	if err := e.checkPrivate(defining, f.Visibility, name); err != nil {
+		return err
+	}
+	store := e.staticStore(defining)
+	if _, has := store.Vals[name]; !has {
+		store.Keys = append(store.Keys, name)
+	}
+	store.Vals[name] = v
+	return nil
+}
+
+// 💡 findMethodDef は線形化順にメソッドと定義クラスを探す
+func (e *Env) findMethodDef(cls *Class, name string) (*Fn, *Class, bool) {
+	for _, c := range e.classChain(cls) {
+		for _, m := range c.Methods {
+			if m.Name == name {
+				return m, c, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+// 💡 findMethod は継承チェーンを辿ってメソッドを返す（後方互換）
+func (e *Env) findMethod(cls *Class, name string) (*Fn, bool) {
+	m, _, ok := e.findMethodDef(cls, name)
+	return m, ok
 }
 
 func (e *Env) callMethod(inst *Instance, name string, args []interface{}) (interface{}, error) {
 	return e.callMethodFrom(inst, inst.Class, name, args)
 }
 
-func (e *Env) callMethodFrom(inst *Instance, start *Class, name string, args []interface{}) (interface{}, error) {
-	for c := start; c != nil; {
-		for _, m := range c.Methods {
-			if m.Name == name {
-				defining := c
-				run := func() (interface{}, error) {
-					child := newEnv(e.out)
-					child.parent = e
-					child.fns = e.fns
-					child.classes = e.classes
-					child.set("this", inst)
-					child.set("super", &SuperRef{Inst: inst, Class: defining})
-					for i, p := range m.Params {
-						if i < len(args) {
-							child.set(p, args[i])
-						}
-					}
-					f, v, err := child.exec(m.Body)
-					if f == flowThrow {
-						return nil, &thrownError{v}
-					}
-					return v, err
-				}
-				if m.Async {
-					return &Task{run: run}, nil
-				}
-				return run()
+// 💡 runMethodBody はメソッド本体を実行する（this/super/callerClass を設定）
+func (e *Env) runMethodBody(inst *Instance, defining *Class, m *Fn, args []interface{}) (interface{}, error) {
+	run := func() (interface{}, error) {
+		child := e.childEnv()
+		child.callerClass = defining
+		if inst != nil {
+			child.set("this", inst)
+		}
+		child.set("super", &SuperRef{Inst: inst, Class: defining})
+		for i, p := range m.Params {
+			if i < len(args) {
+				child.set(p, args[i])
 			}
 		}
-		parent, ok := e.parentClass(c)
-		if !ok {
-			break
+		f, v, err := child.exec(m.Body)
+		if f == flowThrow {
+			return nil, &thrownError{v}
 		}
-		c = parent
+		return v, err
 	}
-	return nil, fmt.Errorf("未定義のメソッド: %s.%s", start.Name, name)
+	if m.Async {
+		return &Task{run: run}, nil
+	}
+	return run()
+}
+
+func (e *Env) callMethodFrom(inst *Instance, start *Class, name string, args []interface{}) (interface{}, error) {
+	m, defining, ok := e.findMethodDef(start, name)
+	if !ok {
+		return nil, fmt.Errorf("未定義のメソッド: %s.%s", start.Name, name)
+	}
+	if m.Static {
+		return nil, fmt.Errorf("静的メソッド %s.%s は %s.%s(...) と呼び出してください", defining.Name, name, defining.Name, name)
+	}
+	if err := e.checkPrivate(defining, m.Visibility, name); err != nil {
+		return nil, err
+	}
+	return e.runMethodBody(inst, defining, m, args)
+}
+
+// 💡 callStatic は ClassName.method() 呼び出し
+func (e *Env) callStatic(cls *Class, name string, args []interface{}) (interface{}, error) {
+	return e.callStaticFrom(cls, name, args)
+}
+
+func (e *Env) callStaticFrom(start *Class, name string, args []interface{}) (interface{}, error) {
+	m, defining, ok := e.findMethodDef(start, name)
+	if !ok {
+		if _, _, isField := e.findStaticField(start, name); isField {
+			return nil, fmt.Errorf("静的フィールド %s.%s は呼び出せません", start.Name, name)
+		}
+		return nil, fmt.Errorf("未定義の静的メソッド: %s.%s", start.Name, name)
+	}
+	if !m.Static {
+		return nil, fmt.Errorf("インスタンスメソッド %s.%s へはインスタンス経由でアクセスしてください", defining.Name, name)
+	}
+	if err := e.checkPrivate(defining, m.Visibility, name); err != nil {
+		return nil, err
+	}
+	return e.runMethodBody(nil, defining, m, args)
 }
 
 func runProgram(prog *Program) (string, *Env, error) {

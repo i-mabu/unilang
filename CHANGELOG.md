@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reverse conversion from subsets of the remaining ten languages
+  (TypeScript, Ruby, PHP, Rust, Java, C#, Kotlin, Swift, C, C++) to
+  UniLang, including generated-code round-trips; unsupported constructs
+  stop with an explicit error.
+- Async generation for the remaining nine targets (Ruby, PHP, Rust,
+  Java, C#, Kotlin, Swift, C, C++), so all 13 targets support
+  `async fn` / `await` with lazy task semantics.
+- Static members (`static fn`, `static let`), `private` methods, and
+  multiple inheritance (linearized mixin lowering) in the interpreter
+  and lowering generators; native-class targets stop with an explicit
+  error for these features.
+- Generics static type checking, type annotations
+  (`let x: int`, `fn f<T>(x: T): T`), and type inference, checked on
+  `run` and `convert`.
+
 - Reverse conversion from Python, JavaScript, and Go subsets to UniLang
   (`convert --from python|javascript|go`); unsupported constructs stop
   with an explicit error.
