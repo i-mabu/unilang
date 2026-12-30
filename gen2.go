@@ -1,0 +1,719 @@
+// 📌 Kotlin/Swift/C/C++ 生成
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type gen2 struct {
+	target string
+	sb     strings.Builder
+	indent int
+	temp   int
+}
+
+func (g *gen2) line(s string) {
+	g.sb.WriteString(strings.Repeat("    ", g.indent) + s + "\n")
+}
+
+func generateGen2(prog *Program, target string) (string, error) {
+	if target == "c" {
+		if err := checkTryBody(prog, target); err != nil {
+			return "", err
+		}
+	}
+	classes := collectClasses(prog)
+	prog = lowerClasses(prog)
+	g := &gen2{target: target}
+	switch target {
+	case "kotlin":
+		g.sb.WriteString(kotlinPrelude)
+	case "swift":
+		g.sb.WriteString(swiftPrelude)
+	case "c":
+		g.sb.WriteString(cPrelude)
+	case "cpp":
+		g.sb.WriteString(cppPrelude)
+	}
+	var fns []*Fn
+	for _, s := range prog.Stmts {
+		if f, ok := s.(*Fn); ok {
+			fns = append(fns, f)
+		}
+	}
+	// 💡 C/C++ は前方宣言で相互再帰に対応する
+	if target == "c" || target == "cpp" {
+		for _, f := range fns {
+			g.line(g.fnSignature(f) + ";")
+		}
+		if len(classes) > 0 {
+			g.line(g.dispatchSignature() + ";")
+		}
+		g.sb.WriteString("\n")
+	}
+	for _, f := range fns {
+		if err := g.fn(f); err != nil {
+			return "", err
+		}
+	}
+	if len(classes) > 0 {
+		g.dispatch(classes)
+	}
+	switch target {
+	case "kotlin":
+		g.line("fun main() {")
+	case "swift":
+		g.line("do {")
+	case "c", "cpp":
+		g.line("int main() {")
+	}
+	g.indent++
+	for _, s := range prog.Stmts {
+		if _, ok := s.(*Fn); ok {
+			continue
+		}
+		if err := g.stmt(s); err != nil {
+			return "", err
+		}
+	}
+	if target == "c" || target == "cpp" {
+		g.line("return 0;")
+	}
+	g.indent--
+	if target == "swift" {
+		g.line("} catch let _ex as UniThrow {")
+		g.indent++
+		g.line("print(\"未捕捉の例外: \" + uniStr(_ex.value))")
+		g.indent--
+		g.line("} catch {")
+		g.indent++
+		g.line("print(\"未捕捉の例外: \\(error)\")")
+		g.indent--
+		g.line("}")
+	} else {
+		g.line("}")
+	}
+	return g.sb.String(), nil
+}
+
+func (g *gen2) fnSignature(f *Fn) string {
+	params := make([]string, len(f.Params))
+	for i, p := range f.Params {
+		params[i] = "V " + p
+	}
+	return "V " + f.Name + "(" + strings.Join(params, ", ") + ")"
+}
+
+func (g *gen2) dispatchSignature() string {
+	if g.target == "c" {
+		return "V uniCallMethod(V obj, const char* name, int n, ...)"
+	}
+	return "V uniCallMethod(V obj, std::string name, std::initializer_list<V> args)"
+}
+
+func (g *gen2) dispatch(classes []*Class) {
+	switch g.target {
+	case "kotlin":
+		g.line("fun uniCallMethod(obj: Any?, name: String, vararg args: Any?): Any? {")
+		g.indent++
+		g.line("when (uniStr(uniGet(obj, \"__class\")) + \".\" + name) {")
+		g.indent++
+		for _, c := range classes {
+			for _, m := range c.Methods {
+				if m.Name == "init" {
+					continue
+				}
+				callArgs := []string{"obj"}
+				for i := range m.Params {
+					callArgs = append(callArgs, fmt.Sprintf("args[%d]", i))
+				}
+				g.line(fmt.Sprintf("%q -> return %s(%s)", c.Name+"."+m.Name, c.Name+"_"+m.Name, strings.Join(callArgs, ", ")))
+			}
+		}
+		g.line("else -> throw Exception(\"未定義のメソッド: \" + name)")
+		g.indent--
+		g.line("}")
+		g.indent--
+		g.line("}")
+	case "swift":
+		g.line("func uniCallMethod(_ obj: V, _ name: String, _ args: [V]) throws -> V {")
+		g.indent++
+		g.line("switch uniStr(uniGet(obj, \"__class\")) + \".\" + name {")
+		for _, c := range classes {
+			for _, m := range c.Methods {
+				if m.Name == "init" {
+					continue
+				}
+				callArgs := []string{"obj"}
+				for i := range m.Params {
+					callArgs = append(callArgs, fmt.Sprintf("args[%d]", i))
+				}
+				g.line(fmt.Sprintf("case %q: return try %s(%s)", c.Name+"."+m.Name, c.Name+"_"+m.Name, strings.Join(callArgs, ", ")))
+			}
+		}
+		g.line("default: throw UniThrow(value: \"未定義のメソッド: \" + name)")
+		g.line("}")
+		g.indent--
+		g.line("}")
+	case "c":
+		g.line("V uniCallMethod(V obj, const char* name, int n, ...) {")
+		g.indent++
+		g.line("V args[16]; va_list ap; va_start(ap, n);")
+		g.line("for (int i = 0; i < n && i < 16; i++) args[i] = va_arg(ap, V);")
+		g.line("va_end(ap);")
+		g.line("char* cls = uniToStr(uniGet(obj, vstr(\"__class\")));")
+		for _, c := range classes {
+			for _, m := range c.Methods {
+				if m.Name == "init" {
+					continue
+				}
+				callArgs := []string{"obj"}
+				for i := range m.Params {
+					callArgs = append(callArgs, fmt.Sprintf("args[%d]", i))
+				}
+				g.line(fmt.Sprintf("if (strcmp(cls, %q) == 0 && strcmp(name, %q) == 0) return %s(%s);",
+					c.Name, m.Name, c.Name+"_"+m.Name, strings.Join(callArgs, ", ")))
+			}
+		}
+		g.line("uniThrow(vstr(\"未定義のメソッド\")); return vnull();")
+		g.indent--
+		g.line("}")
+	case "cpp":
+		g.line("V uniCallMethod(V obj, std::string name, std::initializer_list<V> argsList) {")
+		g.indent++
+		g.line("std::vector<V> args(argsList);")
+		g.line("std::string key = uniToStr(uniGet(obj, vstr(\"__class\"))) + \".\" + name;")
+		for _, c := range classes {
+			for _, m := range c.Methods {
+				if m.Name == "init" {
+					continue
+				}
+				callArgs := []string{"obj"}
+				for i := range m.Params {
+					callArgs = append(callArgs, fmt.Sprintf("args[%d]", i))
+				}
+				g.line(fmt.Sprintf("if (key == %q) return %s(%s);", c.Name+"."+m.Name, c.Name+"_"+m.Name, strings.Join(callArgs, ", ")))
+			}
+		}
+		g.line("throw vstr(\"未定義のメソッド: \" + name);")
+		g.indent--
+		g.line("}")
+	}
+}
+
+func (g *gen2) fn(f *Fn) error {
+	switch g.target {
+	case "kotlin":
+		params := make([]string, len(f.Params))
+		for i, p := range f.Params {
+			params[i] = p + ": Any?"
+		}
+		g.line("fun " + f.Name + "(" + strings.Join(params, ", ") + "): Any? {")
+	case "swift":
+		params := make([]string, len(f.Params))
+		for i, p := range f.Params {
+			params[i] = "_ " + p + ": V"
+		}
+		g.line("func " + f.Name + "(" + strings.Join(params, ", ") + ") throws -> V {")
+	case "c", "cpp":
+		g.line(g.fnSignature(f) + " {")
+	}
+	g.indent++
+	for _, s := range f.Body {
+		if err := g.stmt(s); err != nil {
+			return err
+		}
+	}
+	if !endsWithReturn(f.Body) {
+		switch g.target {
+		case "kotlin", "swift":
+			g.line("return null")
+		case "c", "cpp":
+			g.line("return vnull();")
+		}
+	}
+	g.indent--
+	g.line("}")
+	return nil
+}
+
+func (g *gen2) block(stmts []Node) error {
+	g.indent++
+	for _, s := range stmts {
+		if err := g.stmt(s); err != nil {
+			return err
+		}
+	}
+	g.indent--
+	return nil
+}
+
+func (g *gen2) semi() string {
+	if g.target == "c" || g.target == "cpp" {
+		return ";"
+	}
+	return ""
+}
+
+func (g *gen2) stmt(s Node) error {
+	switch n := s.(type) {
+	case *Let:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		switch g.target {
+		case "kotlin":
+			g.line("var " + n.Name + ": Any? = " + v)
+		case "swift":
+			g.line("var " + n.Name + ": V = " + v)
+		case "c", "cpp":
+			g.line("V " + n.Name + " = " + v + ";")
+		}
+	case *Assign:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		if id, ok := n.Target.(*Ident); ok {
+			g.line(id.Name + " = " + v + g.semi())
+			return nil
+		}
+		if idx, ok := n.Target.(*Index); ok {
+			o, err := g.expr(idx.Obj)
+			if err != nil {
+				return err
+			}
+			iv, err := g.expr(idx.Idx)
+			if err != nil {
+				return err
+			}
+			g.line("uniSet(" + o + ", " + iv + ", " + v + ")" + g.semi())
+			return nil
+		}
+		if m, ok := n.Target.(*Member); ok {
+			o, err := g.expr(m.Obj)
+			if err != nil {
+				return err
+			}
+			g.line("uniSet(" + o + ", " + g.strLit(m.Name) + ", " + v + ")" + g.semi())
+			return nil
+		}
+		return fmt.Errorf("代入先が不正です")
+	case *ExprStmt:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		if g.target == "swift" {
+			g.line("_ = " + v)
+		} else {
+			g.line(v + g.semi())
+		}
+	case *If:
+		c, err := g.expr(n.Cond)
+		if err != nil {
+			return err
+		}
+		g.line("if (uniTruthy(" + c + ")) {")
+		if err := g.block(n.Then); err != nil {
+			return err
+		}
+		if len(n.Else) > 0 {
+			g.line("} else {")
+			if err := g.block(n.Else); err != nil {
+				return err
+			}
+		}
+		g.line("}")
+	case *While:
+		c, err := g.expr(n.Cond)
+		if err != nil {
+			return err
+		}
+		g.line("while (uniTruthy(" + c + ")) {")
+		if err := g.block(n.Body); err != nil {
+			return err
+		}
+		g.line("}")
+	case *For:
+		iter, err := g.expr(n.Iter)
+		if err != nil {
+			return err
+		}
+		g.temp++
+		t := strconv.Itoa(g.temp)
+		switch g.target {
+		case "kotlin":
+			g.line("for (_item" + t + " in uniList(" + iter + ")) {")
+			g.indent++
+			g.line("var " + n.Var + ": Any? = _item" + t)
+		case "swift":
+			g.line("for _item" + t + " in uniList(" + iter + ") {")
+			g.indent++
+			g.line("var " + n.Var + ": V = _item" + t)
+		case "c":
+			g.line("{ V _iter" + t + " = " + iter + ";")
+			g.indent++
+			g.line("for (int _i" + t + " = 0; _i" + t + " < uniListLen(_iter" + t + "); _i" + t + "++) {")
+			g.indent++
+			g.line("V " + n.Var + " = uniIndexNum(_iter" + t + ", _i" + t + ");")
+		case "cpp":
+			g.line("for (auto _item" + t + " : uniList(" + iter + ")) {")
+			g.indent++
+			g.line("V " + n.Var + " = _item" + t + ";")
+		}
+		for _, st := range n.Body {
+			if err := g.stmt(st); err != nil {
+				return err
+			}
+		}
+		g.indent--
+		g.line("}")
+		if g.target == "c" {
+			g.indent--
+			g.line("}")
+		}
+	case *Return:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		g.line("return " + v + g.semi())
+	case *Break:
+		g.line("break" + g.semi())
+	case *Continue:
+		g.line("continue" + g.semi())
+	case *Throw:
+		v, err := g.expr(n.Val)
+		if err != nil {
+			return err
+		}
+		switch g.target {
+		case "kotlin":
+			g.line("throw Exception(uniStr(" + v + "))")
+		case "swift":
+			g.line("throw UniThrow(value: " + v + ")")
+		case "c":
+			g.line("uniThrow(" + v + ");")
+		case "cpp":
+			g.line("throw " + v + ";")
+		}
+	case *Try:
+		return g.tryStmt(n)
+	default:
+		return fmt.Errorf("変換未対応の構文です: %T", s)
+	}
+	return nil
+}
+
+func (g *gen2) tryStmt(n *Try) error {
+	catchVar := n.CatchVar
+	if catchVar == "" {
+		catchVar = "_e"
+	}
+	switch g.target {
+	case "kotlin":
+		g.line("try {")
+		if err := g.block(n.Body); err != nil {
+			return err
+		}
+		g.line("} catch (_ex: Exception) {")
+		g.indent++
+		g.line("var " + catchVar + ": Any? = _ex.message")
+		g.indent--
+		if err := g.block(n.Catch); err != nil {
+			return err
+		}
+		g.line("}")
+	case "swift":
+		g.line("do {")
+		if err := g.block(n.Body); err != nil {
+			return err
+		}
+		g.line("} catch let _ex as UniThrow {")
+		g.indent++
+		g.line("var " + catchVar + ": V = _ex.value")
+		g.indent--
+		if err := g.block(n.Catch); err != nil {
+			return err
+		}
+		g.line("} catch {")
+		g.indent++
+		g.line("var " + catchVar + ": V = \"\\(error)\"")
+		g.indent--
+		if err := g.block(n.Catch); err != nil {
+			return err
+		}
+		g.line("}")
+	case "c":
+		g.line("uniJmpTop++;")
+		g.line("if (setjmp(uniJmp[uniJmpTop - 1]) == 0) {")
+		if err := g.block(n.Body); err != nil {
+			return err
+		}
+		g.indent++
+		g.line("uniJmpTop--;")
+		g.indent--
+		g.line("} else {")
+		g.indent++
+		g.line("V " + catchVar + " = uniThrown;")
+		g.indent--
+		if err := g.block(n.Catch); err != nil {
+			return err
+		}
+		g.line("}")
+	case "cpp":
+		g.line("try {")
+		if err := g.block(n.Body); err != nil {
+			return err
+		}
+		g.line("} catch (V _ex) {")
+		g.indent++
+		g.line("V " + catchVar + " = _ex;")
+		g.indent--
+		if err := g.block(n.Catch); err != nil {
+			return err
+		}
+		g.line("}")
+	}
+	return nil
+}
+
+func (g *gen2) strLit(s string) string {
+	q := strconv.Quote(s)
+	switch g.target {
+	case "kotlin":
+		q = strings.ReplaceAll(q, "$", "${'$'}")
+		return q
+	case "swift":
+		q = strings.ReplaceAll(q, "\\(", "\\\\(")
+		return q
+	case "c", "cpp":
+		return "vstr(" + q + ")"
+	}
+	return q
+}
+
+func (g *gen2) expr(n Node) (string, error) {
+	switch x := n.(type) {
+	case *Num:
+		s := strconv.FormatFloat(x.V, 'g', -1, 64)
+		if !strings.Contains(s, ".") && !strings.Contains(s, "e") {
+			s += ".0"
+		}
+		if g.target == "c" || g.target == "cpp" {
+			return "vnum(" + s + ")", nil
+		}
+		return s, nil
+	case *Str:
+		return g.strLit(x.V), nil
+	case *Bool:
+		if g.target == "c" || g.target == "cpp" {
+			return fmt.Sprintf("vbool(%v)", x.V), nil
+		}
+		return fmt.Sprintf("%v", x.V), nil
+	case *Null:
+		if g.target == "c" || g.target == "cpp" {
+			return "vnull()", nil
+		}
+		if g.target == "swift" {
+			return "nil", nil
+		}
+		return "null", nil
+	case *Ident:
+		return x.Name, nil
+	case *List:
+		parts := []string{}
+		for _, e := range x.Elems {
+			v, err := g.expr(e)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, v)
+		}
+		switch g.target {
+		case "kotlin":
+			return "mutableListOf<Any?>(" + strings.Join(parts, ", ") + ")", nil
+		case "swift":
+			return "UniList([" + strings.Join(parts, ", ") + "])", nil
+		case "c":
+			if len(parts) == 0 {
+				return "vlist(0)", nil
+			}
+			return "vlist(" + strconv.Itoa(len(parts)) + ", " + strings.Join(parts, ", ") + ")", nil
+		case "cpp":
+			return "vlist({" + strings.Join(parts, ", ") + "})", nil
+		}
+	case *Dict:
+		parts := []string{}
+		for i, k := range x.Keys {
+			v, err := g.expr(x.Vals[i])
+			if err != nil {
+				return "", err
+			}
+			switch g.target {
+			case "kotlin":
+				parts = append(parts, strconv.Quote(k)+" to "+v)
+			case "swift":
+				parts = append(parts, strconv.Quote(k)+": "+v)
+			case "c":
+				parts = append(parts, strconv.Quote(k)+", "+v)
+			case "cpp":
+				parts = append(parts, "{"+strconv.Quote(k)+", "+v+"}")
+			}
+		}
+		switch g.target {
+		case "kotlin":
+			return "mutableMapOf<String, Any?>(" + strings.Join(parts, ", ") + ")", nil
+		case "swift":
+			if len(parts) == 0 {
+				return "UniDict([:])", nil
+			}
+			return "UniDict([" + strings.Join(parts, ", ") + "])", nil
+		case "c":
+			if len(parts) == 0 {
+				return "vdict(0)", nil
+			}
+			return "vdict(" + strconv.Itoa(len(x.Keys)) + ", " + strings.Join(parts, ", ") + ")", nil
+		case "cpp":
+			return "vdict({" + strings.Join(parts, ", ") + "})", nil
+		}
+	case *Index:
+		o, err := g.expr(x.Obj)
+		if err != nil {
+			return "", err
+		}
+		idx, err := g.expr(x.Idx)
+		if err != nil {
+			return "", err
+		}
+		return "uniGet(" + o + ", " + idx + ")", nil
+	case *Member:
+		o, err := g.expr(x.Obj)
+		if err != nil {
+			return "", err
+		}
+		return "uniGet(" + o + ", " + g.strLit(x.Name) + ")", nil
+	case *MethodCall:
+		o, err := g.expr(x.Obj)
+		if err != nil {
+			return "", err
+		}
+		args := []string{o, g.strLit(x.Name)}
+		for _, a := range x.Args {
+			v, err := g.expr(a)
+			if err != nil {
+				return "", err
+			}
+			args = append(args, v)
+		}
+		return g.callMethodExpr(args, len(x.Args)), nil
+	case *Unary:
+		v, err := g.expr(x.V)
+		if err != nil {
+			return "", err
+		}
+		if x.Op == "-" {
+			return "uniNeg(" + v + ")", nil
+		}
+		if g.target == "c" || g.target == "cpp" {
+			return "vbool(!uniTruthy(" + v + "))", nil
+		}
+		return "(!uniTruthy(" + v + "))", nil
+	case *Binary:
+		l, err := g.expr(x.L)
+		if err != nil {
+			return "", err
+		}
+		r, err := g.expr(x.R)
+		if err != nil {
+			return "", err
+		}
+		if x.Op == "&&" || x.Op == "||" {
+			if g.target == "c" || g.target == "cpp" {
+				return "vbool(uniTruthy(" + l + ") " + x.Op + " uniTruthy(" + r + "))", nil
+			}
+			return "(uniTruthy(" + l + ") " + x.Op + " uniTruthy(" + r + "))", nil
+		}
+		names := map[string]string{
+			"+": "uniAdd", "-": "uniSub", "*": "uniMul", "/": "uniDiv",
+			"%": "uniMod", "==": "uniEq", "!=": "uniNe", "<": "uniLt",
+			"<=": "uniLe", ">": "uniGt", ">=": "uniGe",
+		}
+		return names[x.Op] + "(" + l + ", " + r + ")", nil
+	case *Call:
+		args := []string{}
+		for _, a := range x.Args {
+			v, err := g.expr(a)
+			if err != nil {
+				return "", err
+			}
+			args = append(args, v)
+		}
+		joined := strings.Join(args, ", ")
+		switch x.Name {
+		case "__callMethod":
+			return g.callMethodExpr(args, len(args)-2), nil
+		case "print":
+			switch g.target {
+			case "kotlin", "swift":
+				return "uniPrint(" + joined + ")", nil
+			case "c":
+				if len(args) == 0 {
+					return "uniPrint(0)", nil
+				}
+				return "uniPrint(" + strconv.Itoa(len(args)) + ", " + joined + ")", nil
+			case "cpp":
+				return "uniPrint({" + joined + "})", nil
+			}
+		case "len":
+			return "uniLen(" + joined + ")", nil
+		case "range":
+			return "uniRange(" + joined + ")", nil
+		case "str":
+			return "uniStrV(" + joined + ")", nil
+		case "int":
+			return "uniInt(" + joined + ")", nil
+		case "push":
+			return "uniPush(" + joined + ")", nil
+		}
+		if g.target == "swift" {
+			return "(try " + x.Name + "(" + joined + "))", nil
+		}
+		return x.Name + "(" + joined + ")", nil
+	}
+	return "", fmt.Errorf("変換未対応の式です: %T", n)
+}
+
+// 💡 callMethodExpr は args=[obj, "name", 実引数...] から呼び出しを作る
+func (g *gen2) callMethodExpr(args []string, argc int) string {
+	switch g.target {
+	case "kotlin":
+		return "uniCallMethod(" + strings.Join(args, ", ") + ")"
+	case "swift":
+		rest := "[]"
+		if argc > 0 {
+			rest = "[" + strings.Join(args[2:], ", ") + "]"
+		}
+		return "(try uniCallMethod(" + args[0] + ", " + args[1] + ", " + rest + "))"
+	case "c":
+		// 💡 args[1] は vstr("name") 形式なので文字列リテラルへ戻す
+		name := strings.TrimSuffix(strings.TrimPrefix(args[1], "vstr("), ")")
+		rest := ""
+		if argc > 0 {
+			rest = ", " + strings.Join(args[2:], ", ")
+		}
+		return "uniCallMethod(" + args[0] + ", " + name + ", " + strconv.Itoa(argc) + rest + ")"
+	case "cpp":
+		name := strings.TrimSuffix(strings.TrimPrefix(args[1], "vstr("), ")")
+		rest := "{}"
+		if argc > 0 {
+			rest = "{" + strings.Join(args[2:], ", ") + "}"
+		}
+		return "uniCallMethod(" + args[0] + ", " + name + ", " + rest + ")"
+	}
+	return ""
+}

@@ -118,7 +118,14 @@ func writeYAML(sb *strings.Builder, v interface{}, indent string) {
 }
 
 func writeTOML(sb *strings.Builder, m *OrderedMap) error {
-	for _, k := range m.Keys {
+	// 💡 テーブルより先に通常キーを出す（後続キーがテーブル配下になるのを防ぐ）
+	keys := append([]string{}, m.Keys...)
+	sort.SliceStable(keys, func(i, j int) bool {
+		_, iTable := m.Vals[keys[i]].(*OrderedMap)
+		_, jTable := m.Vals[keys[j]].(*OrderedMap)
+		return !iTable && jTable
+	})
+	for _, k := range keys {
 		v := m.Vals[k]
 		switch x := v.(type) {
 		case *OrderedMap:
@@ -315,6 +322,10 @@ func fromFormat(format, src string) (string, error) {
 		}
 		sb.WriteString("]\n")
 		return sb.String(), nil
+	case "yaml", "yml":
+		return parseYAML(src)
+	case "toml":
+		return parseTOML(src)
 	}
-	return "", fmt.Errorf("逆変換未対応の形式です: %s（対応: json, csv）", format)
+	return "", fmt.Errorf("逆変換未対応の形式です: %s（対応: json, csv, yaml, toml）", format)
 }

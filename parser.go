@@ -152,6 +152,55 @@ func (p *parser) stmt() (Node, error) {
 		}
 		v, err := p.expr()
 		return &Return{v}, err
+	case t.Text == "class":
+		p.next()
+		name := p.next()
+		if name.Kind != "ident" {
+			return nil, fmt.Errorf("%d行目: クラス名が必要です", name.Line)
+		}
+		if err := p.expect("{"); err != nil {
+			return nil, err
+		}
+		cls := &Class{Name: name.Text}
+		for !p.accept("}") {
+			if p.peek().Kind == "eof" {
+				return nil, fmt.Errorf("クラスが閉じていません")
+			}
+			if p.accept(";") {
+				continue
+			}
+			m, err := p.stmt()
+			if err != nil {
+				return nil, err
+			}
+			fn, ok := m.(*Fn)
+			if !ok {
+				return nil, fmt.Errorf("%d行目: クラス内には fn のみ書けます", t.Line)
+			}
+			cls.Methods = append(cls.Methods, fn)
+		}
+		return cls, nil
+	case t.Text == "try":
+		p.next()
+		body, err := p.block()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expect("catch"); err != nil {
+			return nil, err
+		}
+		varName := ""
+		if p.peek().Kind == "ident" {
+			varName = p.next().Text
+		}
+		catchBody, err := p.block()
+		return &Try{body, varName, catchBody}, err
+	case t.Text == "throw":
+		p.next()
+		v, err := p.expr()
+		return &Throw{v}, err
+	case t.Text == "async" || t.Text == "await":
+		return nil, fmt.Errorf("%d行目: 非同期（async/await）は未対応です（ターゲットごとに意味が異なるため）", t.Line)
 	case t.Text == "break":
 		p.next()
 		return &Break{}, nil
@@ -170,7 +219,7 @@ func (p *parser) stmt() (Node, error) {
 			return nil, err
 		}
 		switch e.(type) {
-		case *Ident, *Index:
+		case *Ident, *Index, *Member:
 			return &Assign{e, v}, nil
 		}
 		return nil, fmt.Errorf("%d行目: 代入先が不正です", t.Line)
@@ -230,15 +279,47 @@ func (p *parser) postfix() (Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.accept("[") {
-		idx, err := p.expr()
-		if err != nil {
-			return nil, err
+	for {
+		if p.accept("[") {
+			idx, err := p.expr()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expect("]"); err != nil {
+				return nil, err
+			}
+			e = &Index{e, idx}
+			continue
 		}
-		if err := p.expect("]"); err != nil {
-			return nil, err
+		if p.accept(".") {
+			name := p.next()
+			if name.Kind != "ident" && name.Kind != "kw" {
+				return nil, fmt.Errorf("%d行目: メンバー名が必要です", name.Line)
+			}
+			if p.accept("(") {
+				var args []Node
+				if !p.accept(")") {
+					for {
+						a, err := p.expr()
+						if err != nil {
+							return nil, err
+						}
+						args = append(args, a)
+						if p.accept(")") {
+							break
+						}
+						if err := p.expect(","); err != nil {
+							return nil, err
+						}
+					}
+				}
+				e = &MethodCall{e, name.Text, args}
+			} else {
+				e = &Member{e, name.Text}
+			}
+			continue
 		}
-		e = &Index{e, idx}
+		break
 	}
 	return e, nil
 }
@@ -258,6 +339,10 @@ func (p *parser) primary() (Node, error) {
 			return &Bool{false}, nil
 		case "null":
 			return &Null{}, nil
+		case "this":
+			return &Ident{"this"}, nil
+		case "async", "await":
+			return nil, fmt.Errorf("%d行目: 非同期（async/await）は未対応です（ターゲットごとに意味が異なるため）", t.Line)
 		}
 	case "ident":
 		if p.accept("(") {

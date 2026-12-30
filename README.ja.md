@@ -9,13 +9,14 @@ Node.jsなどの実行系は要りません。
 
 ## 機能
 
-- **言語生成（9種）**: Python、JavaScript、TypeScript、Go、Ruby、PHP、
-  Rust、Java、C#
+- **言語生成（13種）**: Python、JavaScript、TypeScript、Go、Ruby、PHP、
+  Rust、Java、C#、Kotlin、Swift、C、C++
 - **形式変換（7種）**: JSON、YAML、TOML、XML、CSV、Markdown、HTML
-- **逆変換**: JSON→UniLang、CSV→UniLang
+- **逆変換**: JSON→UniLang、CSV→UniLang、YAML→UniLang、TOML→UniLang
 - **言語コア**: 変数、算術、文字列連結、比較・論理、`if`/`else`、
   `while`、`for-in`、関数（再帰可）、リスト、辞書、
-  組み込み（`print`、`len`、`range`、`str`、`int`、`push`）
+  組み込み（`print`、`len`、`range`、`str`、`int`、`push`）、
+  クラス（`class` / `this` / メソッド）、例外（`try` / `catch` / `throw`）
 - **単一バイナリ**: 静的リンク・標準ライブラリのみ。
   Linux / Windows / macOS向けにクロスビルド
 
@@ -66,12 +67,13 @@ print(total(scores))
 
 ## 未対応範囲
 
-- Kotlin、Swift、C、C++への生成は未対応です。
-- YAML/TOMLの逆変換、各言語からUniLangへの逆変換は未対応です。
-- クラス、例外、非同期、ジェネリクスは、意味を黙って変えず
+- 各言語からUniLangへの逆変換は未対応です。
+- 非同期、ジェネリクス、クラスの継承は、意味を黙って変えず
   明示エラーで停止します。
-- Rust、Java、C#の生成物には汎用値型ランタイムを同梱しますが、
-  その実行検証はCIでは未実施です。
+- Rust、Java、C#、Kotlin、Swift、C、C++の生成物には汎用値型
+  ランタイムを同梱します。C、C++、Javaは実行一致を検証済みで、
+  Rust、C#、Kotlin、Swiftは生成のみ確認です
+  （検証環境にコンパイラが無いため）。
 
 設計と段階計画は [design.md](design.md) を参照してください。
 

@@ -9,7 +9,7 @@ import (
 
 const version = "0.1.0"
 
-var langTargets = []string{"python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp"}
+var langTargets = []string{"python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp", "kotlin", "swift", "c", "cpp"}
 var formatTargets = []string{"json", "yaml", "toml", "xml", "csv", "markdown", "html"}
 
 func contains(list []string, s string) bool {
@@ -40,7 +40,7 @@ func run(args []string) error {
 	case "targets":
 		fmt.Println("言語:", strings.Join(langTargets, ", "))
 		fmt.Println("形式:", strings.Join(formatTargets, ", "))
-		fmt.Println("逆変換: json, csv")
+		fmt.Println("逆変換: json, csv, yaml, toml")
 		return nil
 	case "run":
 		if len(args) < 2 {
