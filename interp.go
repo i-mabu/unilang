@@ -62,6 +62,29 @@ type Instance struct {
 	Fields *OrderedMap
 }
 
+// 💡 Task は async 関数の遅延実行を表す。await で初めて実行され、
+// 結果はキャッシュされる（決定的・逐次意味論）。
+type Task struct {
+	run  func() (interface{}, error)
+	done bool
+	val  interface{}
+	err  error
+}
+
+func (t *Task) await() (interface{}, error) {
+	if !t.done {
+		t.val, t.err = t.run()
+		t.done = true
+	}
+	return t.val, t.err
+}
+
+// 💡 SuperRef は super 参照（親クラスのメソッド解決起点）
+type SuperRef struct {
+	Inst  *Instance
+	Class *Class // このクラスの親から解決する
+}
+
 func truthy(v interface{}) bool {
 	switch x := v.(type) {
 	case nil:
@@ -106,6 +129,8 @@ func stringify(v interface{}) string {
 		return "{" + strings.Join(parts, ", ") + "}"
 	case *Instance:
 		return stringify(x.Fields)
+	case *Task:
+		return "<task>"
 	}
 	return fmt.Sprintf("%v", v)
 }
@@ -334,10 +359,23 @@ func (e *Env) eval(n Node) (interface{}, error) {
 		return !truthy(v), nil
 	case *Binary:
 		return e.binary(x)
+	case *Await:
+		v, err := e.eval(x.Val)
+		if err != nil {
+			return nil, err
+		}
+		if task, ok := v.(*Task); ok {
+			return task.await()
+		}
+		return v, nil
 	case *Call:
 		return e.call(x)
 	case *Member:
 		obj, err := e.eval(x.Obj)
+		if sup, ok := obj.(*SuperRef); ok {
+			_ = sup
+			return nil, fmt.Errorf("super.%s はメソッド呼び出しでのみ使えます", x.Name)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -352,6 +390,21 @@ func (e *Env) eval(n Node) (interface{}, error) {
 		obj, err := e.eval(x.Obj)
 		if err != nil {
 			return nil, err
+		}
+		if sup, ok := obj.(*SuperRef); ok {
+			args := []interface{}{}
+			for _, a := range x.Args {
+				v, err := e.eval(a)
+				if err != nil {
+					return nil, err
+				}
+				args = append(args, v)
+			}
+			parent, ok := e.parentClass(sup.Class)
+			if !ok {
+				return nil, fmt.Errorf("親クラスがありません: %s", sup.Class.Name)
+			}
+			return e.callMethodFrom(sup.Inst, parent, x.Name, args)
 		}
 		inst, ok := obj.(*Instance)
 		if !ok {
@@ -479,12 +532,7 @@ func (e *Env) call(x *Call) (interface{}, error) {
 	}
 	if cls, ok := e.lookupClass(x.Name); ok {
 		inst := &Instance{Class: cls, Fields: &OrderedMap{Vals: map[string]interface{}{}}}
-		hasInit := false
-		for _, m := range cls.Methods {
-			if m.Name == "init" {
-				hasInit = true
-			}
-		}
+		_, hasInit := e.findMethod(cls, "init")
 		if hasInit {
 			if _, err := e.callMethod(inst, "init", args); err != nil {
 				return nil, err
@@ -506,18 +554,26 @@ func (e *Env) call(x *Call) (interface{}, error) {
 	if !ok {
 		return nil, fmt.Errorf("未定義の関数: %s", x.Name)
 	}
-	child := newEnv(e.out)
-	child.parent = e
-	child.fns = e.fns
-	child.classes = e.classes
-	for i, p := range fn.Params {
-		child.set(p, args[i])
+	run := func() (interface{}, error) {
+		child := newEnv(e.out)
+		child.parent = e
+		child.fns = e.fns
+		child.classes = e.classes
+		for i, p := range fn.Params {
+			if i < len(args) {
+				child.set(p, args[i])
+			}
+		}
+		f, v, err := child.exec(fn.Body)
+		if f == flowThrow {
+			return nil, &thrownError{v}
+		}
+		return v, err
 	}
-	f, v, err := child.exec(fn.Body)
-	if f == flowThrow {
-		return nil, &thrownError{v}
+	if fn.Async {
+		return &Task{run: run}, nil
 	}
-	return v, err
+	return run()
 }
 
 type thrownError struct{ v interface{} }
@@ -534,27 +590,71 @@ func (e *Env) lookupClass(name string) (*Class, bool) {
 	return nil, false
 }
 
-func (e *Env) callMethod(inst *Instance, name string, args []interface{}) (interface{}, error) {
-	for _, m := range inst.Class.Methods {
-		if m.Name == name {
-			child := newEnv(e.out)
-			child.parent = e
-			child.fns = e.fns
-			child.classes = e.classes
-			child.set("this", inst)
-			for i, p := range m.Params {
-				if i < len(args) {
-					child.set(p, args[i])
-				}
-			}
-			f, v, err := child.exec(m.Body)
-			if f == flowThrow {
-				return nil, &thrownError{v}
-			}
-			return v, err
-		}
+// 💡 parentClass は親クラス定義を返す
+func (e *Env) parentClass(cls *Class) (*Class, bool) {
+	if cls == nil || cls.Parent == "" {
+		return nil, false
 	}
-	return nil, fmt.Errorf("未定義のメソッド: %s.%s", inst.Class.Name, name)
+	return e.lookupClass(cls.Parent)
+}
+
+// 💡 findMethod は継承チェーンを辿ってメソッドと定義クラスを返す
+func (e *Env) findMethod(cls *Class, name string) (*Fn, bool) {
+	for c := cls; c != nil; {
+		for _, m := range c.Methods {
+			if m.Name == name {
+				return m, true
+			}
+		}
+		parent, ok := e.parentClass(c)
+		if !ok {
+			return nil, false
+		}
+		c = parent
+	}
+	return nil, false
+}
+
+func (e *Env) callMethod(inst *Instance, name string, args []interface{}) (interface{}, error) {
+	return e.callMethodFrom(inst, inst.Class, name, args)
+}
+
+func (e *Env) callMethodFrom(inst *Instance, start *Class, name string, args []interface{}) (interface{}, error) {
+	for c := start; c != nil; {
+		for _, m := range c.Methods {
+			if m.Name == name {
+				defining := c
+				run := func() (interface{}, error) {
+					child := newEnv(e.out)
+					child.parent = e
+					child.fns = e.fns
+					child.classes = e.classes
+					child.set("this", inst)
+					child.set("super", &SuperRef{Inst: inst, Class: defining})
+					for i, p := range m.Params {
+						if i < len(args) {
+							child.set(p, args[i])
+						}
+					}
+					f, v, err := child.exec(m.Body)
+					if f == flowThrow {
+						return nil, &thrownError{v}
+					}
+					return v, err
+				}
+				if m.Async {
+					return &Task{run: run}, nil
+				}
+				return run()
+			}
+		}
+		parent, ok := e.parentClass(c)
+		if !ok {
+			break
+		}
+		c = parent
+	}
+	return nil, fmt.Errorf("未定義のメソッド: %s.%s", start.Name, name)
 }
 
 func runProgram(prog *Program) (string, *Env, error) {

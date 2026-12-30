@@ -29,14 +29,18 @@ type For struct {
 	Body []Node
 }
 type Fn struct {
-	Name   string
-	Params []string
-	Body   []Node
+	Name       string
+	Params     []string
+	Body       []Node
+	Async      bool
+	TypeParams []string
 }
 type Return struct{ Val Node }
 type Class struct {
-	Name    string
-	Methods []*Fn
+	Name       string
+	Methods    []*Fn
+	Parent     string
+	TypeParams []string
 }
 type Throw struct{ Val Node }
 type Try struct {
@@ -78,6 +82,7 @@ type MethodCall struct {
 	Name string
 	Args []Node
 }
+type Await struct{ Val Node }
 type Unary struct {
 	Op string
 	V  Node
@@ -104,6 +109,7 @@ func (*Index) node()      {}
 func (*Call) node()       {}
 func (*Binary) node()     {}
 func (*Unary) node()      {}
+func (*Await) node()      {}
 func (*Class) node()      {}
 func (*Throw) node()      {}
 func (*Try) node()        {}

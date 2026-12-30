@@ -125,9 +125,21 @@ func (p *parser) stmt() (Node, error) {
 		}
 		body, err := p.block()
 		return &For{name.Text, iter, body}, err
-	case t.Text == "fn":
-		p.next()
+	case t.Text == "fn" || (t.Text == "async" && p.toks[p.pos+1].Text == "fn"):
+		isAsync := false
+		if t.Text == "async" {
+			isAsync = true
+			p.next()
+		}
+		p.next() // fn
 		name := p.next()
+		if name.Kind != "ident" {
+			return nil, fmt.Errorf("%d行目: 関数名が必要です", name.Line)
+		}
+		typeParams, err := p.typeParams()
+		if err != nil {
+			return nil, err
+		}
 		if err := p.expect("("); err != nil {
 			return nil, err
 		}
@@ -144,7 +156,7 @@ func (p *parser) stmt() (Node, error) {
 			}
 		}
 		body, err := p.block()
-		return &Fn{name.Text, params, body}, err
+		return &Fn{Name: name.Text, Params: params, Body: body, Async: isAsync, TypeParams: typeParams}, err
 	case t.Text == "return":
 		p.next()
 		if p.peek().Text == "}" || p.peek().Text == ";" {
@@ -158,10 +170,25 @@ func (p *parser) stmt() (Node, error) {
 		if name.Kind != "ident" {
 			return nil, fmt.Errorf("%d行目: クラス名が必要です", name.Line)
 		}
+		typeParams, err := p.typeParams()
+		if err != nil {
+			return nil, err
+		}
+		cls := &Class{Name: name.Text, TypeParams: typeParams}
+		if p.accept("extends") {
+			parent := p.next()
+			if parent.Kind != "ident" {
+				return nil, fmt.Errorf("%d行目: 親クラス名が必要です", parent.Line)
+			}
+			cls.Parent = parent.Text
+			// 💡 親の型引数は実行時消去のため読み飛ばす
+			if _, err := p.typeArgs(); err != nil {
+				return nil, err
+			}
+		}
 		if err := p.expect("{"); err != nil {
 			return nil, err
 		}
-		cls := &Class{Name: name.Text}
 		for !p.accept("}") {
 			if p.peek().Kind == "eof" {
 				return nil, fmt.Errorf("クラスが閉じていません")
@@ -199,8 +226,8 @@ func (p *parser) stmt() (Node, error) {
 		p.next()
 		v, err := p.expr()
 		return &Throw{v}, err
-	case t.Text == "async" || t.Text == "await":
-		return nil, fmt.Errorf("%d行目: 非同期（async/await）は未対応です（ターゲットごとに意味が異なるため）", t.Line)
+	case t.Text == "async":
+		return nil, fmt.Errorf("%d行目: async は fn の前にのみ書けます", t.Line)
 	case t.Text == "break":
 		p.next()
 		return &Break{}, nil
@@ -263,6 +290,10 @@ func (p *parser) add() (Node, error) { return p.binary(p.mul, "+", "-") }
 func (p *parser) mul() (Node, error) { return p.binary(p.unary, "*", "/", "%") }
 
 func (p *parser) unary() (Node, error) {
+	if p.accept("await") {
+		v, err := p.unary()
+		return &Await{v}, err
+	}
 	if p.accept("-") {
 		v, err := p.unary()
 		return &Unary{"-", v}, err
@@ -341,10 +372,18 @@ func (p *parser) primary() (Node, error) {
 			return &Null{}, nil
 		case "this":
 			return &Ident{"this"}, nil
-		case "async", "await":
-			return nil, fmt.Errorf("%d行目: 非同期（async/await）は未対応です（ターゲットごとに意味が異なるため）", t.Line)
+		case "super":
+			return &Ident{"super"}, nil
 		}
 	case "ident":
+		if p.peek().Text == "<" {
+			save := p.pos
+			if _, err := p.typeArgs(); err == nil && p.peek().Text == "(" {
+				// 💡 型引数は実行時消去
+			} else {
+				p.pos = save
+			}
+		}
 		if p.accept("(") {
 			var args []Node
 			if !p.accept(")") {
@@ -420,4 +459,52 @@ func (p *parser) primary() (Node, error) {
 		}
 	}
 	return nil, fmt.Errorf("%d行目: 式が不正です: %q", t.Line, t.Text)
+}
+
+// 💡 typeParams は <T, U> 形式の型パラメータ宣言を読む（無ければ nil）
+func (p *parser) typeParams() ([]string, error) {
+	if !p.accept("<") {
+		return nil, nil
+	}
+	var out []string
+	for {
+		t := p.next()
+		if t.Kind != "ident" {
+			return nil, fmt.Errorf("%d行目: 型パラメータ名が必要です", t.Line)
+		}
+		out = append(out, t.Text)
+		if p.accept(">") {
+			return out, nil
+		}
+		if err := p.expect(","); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// 💡 typeArgs は <int, string> 形式の型引数を読む（実行時消去）
+func (p *parser) typeArgs() ([]string, error) {
+	if !p.accept("<") {
+		return nil, nil
+	}
+	var out []string
+	for {
+		t := p.next()
+		if t.Kind != "ident" && t.Kind != "kw" {
+			return nil, fmt.Errorf("%d行目: 型名が必要です", t.Line)
+		}
+		out = append(out, t.Text)
+		// 💡 入れ子の型引数 List<int> 等は読み飛ばす
+		if p.peek().Text == "<" {
+			if _, err := p.typeArgs(); err != nil {
+				return nil, err
+			}
+		}
+		if p.accept(">") {
+			return out, nil
+		}
+		if err := p.expect(","); err != nil {
+			return nil, err
+		}
+	}
 }

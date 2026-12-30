@@ -20,7 +20,7 @@ var keywords = map[string]bool{
 	"in": true, "fn": true, "return": true, "break": true,
 	"continue": true, "true": true, "false": true, "null": true,
 	"class": true, "this": true, "try": true, "catch": true, "throw": true,
-	"async": true, "await": true,
+	"async": true, "await": true, "extends": true, "super": true,
 }
 
 func lex(src string) ([]Token, error) {

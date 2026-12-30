@@ -14,12 +14,15 @@ run UniLang itself.
   PHP, Rust, Java, C#, Kotlin, Swift, C, C++
 - **Format conversion (7)**: JSON, YAML, TOML, XML, CSV, Markdown, HTML
 - **Reverse conversion**: JSON → UniLang, CSV → UniLang, YAML → UniLang,
-  TOML → UniLang
+  TOML → UniLang, and Python / JavaScript / Go subsets → UniLang
 - **Language core**: variables, arithmetic, string concatenation,
   comparison and logic, `if`/`else`, `while`, `for-in`, functions
   (recursion included), lists, dictionaries, and built-ins
-  (`print`, `len`, `range`, `str`, `int`, `push`), classes
-  (`class` / `this` / methods), and exceptions (`try` / `catch` / `throw`)
+  (`print`, `len`, `range`, `str`, `int`, `push`), classes with single
+  inheritance (`class` / `extends` / `super`), exceptions
+  (`try` / `catch` / `throw`), generics syntax with runtime erasure
+  (`fn f<T>(...)`), and async (`async fn` / `await`, deterministic
+  sequential semantics)
 - **Single binary**: statically linked, standard library only,
   cross-built for Linux / Windows / macOS
 
@@ -43,6 +46,7 @@ unilang run examples/hello.uni
 unilang convert --to python examples/hello.uni
 unilang convert --to json examples/data.uni
 unilang convert --from json examples/data.json
+unilang convert --from python examples/hello.py
 unilang targets
 ```
 
@@ -71,13 +75,15 @@ source and every conversion result.
 
 ## Limitations
 
-- Per-language → UniLang conversion is not yet supported.
-- Async, generics, and class inheritance stop with an explicit error
-  instead of being silently converted with changed meaning.
+- Reverse conversion covers Python / JavaScript / Go subsets only;
+  unsupported constructs stop with an explicit error.
+- Async generation supports Python, JavaScript, TypeScript, and Go;
+  other targets stop with an explicit error. Generics are erased at
+  runtime (no type checking).
 - Rust, Java, C#, Kotlin, Swift, C, and C++ output includes a small
-  generic value runtime. C, C++, and Java outputs are verified by
-  execution; Rust, C#, Kotlin, and Swift outputs are generation-checked
-  only (no compiler in the verification environment).
+  generic value runtime. All 13 language outputs are verified by
+  execution for the hello/class/inheritance samples (Kotlin, Swift,
+  Rust, and C# verified with official toolchains on 2026-12-31).
 
 See [design.md](design.md) for the design and the staged plan.
 

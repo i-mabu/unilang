@@ -1,0 +1,10 @@
+// UniLang 非同期のサンプル（決定的・逐次意味論）
+async fn fetch(x) {
+  return x * 2
+}
+async fn main2() {
+  let a = await fetch(21)
+  print(a)
+  return a + 1
+}
+print(await main2())

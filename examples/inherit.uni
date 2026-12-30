@@ -1,0 +1,18 @@
+// UniLang 継承とジェネリクスのサンプル
+class Animal {
+  fn init(name) { this.name = name }
+  fn speak() { return this.name + " speaks" }
+}
+class Dog extends Animal {
+  fn init(name) { super.init(name) }
+  fn speak() { return super.speak() + " (wan)" }
+}
+fn identity<T>(x) { return x }
+class Box<T> {
+  fn init(v) { this.v = v }
+  fn get() { return this.v }
+}
+let d = Dog("Pochi")
+print(d.speak())
+print(identity<int>(42))
+print(Box<string>("hi").get())

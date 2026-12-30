@@ -24,7 +24,7 @@ func generateGen2(prog *Program, target string) (string, error) {
 			return "", err
 		}
 	}
-	classes := collectClasses(prog)
+	classes := effectiveClasses(prog)
 	prog = lowerClasses(prog)
 	g := &gen2{target: target}
 	switch target {
