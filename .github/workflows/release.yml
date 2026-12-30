@@ -1,0 +1,75 @@
+# 📌 タグで単一バイナリをReleaseへ添付する
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.23"
+      - name: Check version matches tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "const version = \"$version\"" main.go || {
+            echo "main.go の version がタグ $GITHUB_REF_NAME と一致しません"
+            exit 1
+          }
+      - name: Test
+        run: |
+          go vet .
+          go test .
+      - name: Build binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/unilang-linux-amd64 .
+          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/unilang-linux-arm64 .
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/unilang-windows-amd64.exe .
+          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/unilang-darwin-arm64 .
+          cd dist && sha256sum unilang-* > SHA256SUMS && cat SHA256SUMS
+      - name: Create release notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v ver="$version" '
+            $0 ~ "^## \\[" ver "\\]" {flag=1; next}
+            /^## \[/ {flag=0}
+            flag {print}
+          ' CHANGELOG.md > /tmp/changelog-section.md
+          {
+            echo "🌐 **UniLang ${GITHUB_REF_NAME}**"
+            echo ""
+            echo "統一言語UniLangのリリースです。単一バイナリで実行と変換ができます。"
+            echo ""
+            echo "## 変更内容"
+            cat /tmp/changelog-section.md
+            echo ""
+            echo "## 添付ファイル"
+            echo "- unilang-linux-amd64 / unilang-linux-arm64"
+            echo "- unilang-windows-amd64.exe"
+            echo "- unilang-darwin-arm64"
+            echo "- SHA256SUMS（照合用）"
+          } > /tmp/release-notes.md
+          cat /tmp/release-notes.md
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "UniLang $GITHUB_REF_NAME" \
+            --notes-file /tmp/release-notes.md \
+            dist/unilang-linux-amd64 \
+            dist/unilang-linux-arm64 \
+            dist/unilang-windows-amd64.exe \
+            dist/unilang-darwin-arm64 \
+            dist/SHA256SUMS

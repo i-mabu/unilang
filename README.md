@@ -1,12 +1,42 @@
-# UniLang
+# 🌐 UniLang
 
-Universal + Language。1つのソース（`.uni`）を実行し、主要開発言語と
-データ形式へ変換できる統一言語。Go単一バイナリ（標準ライブラリのみ、
-静的リンク）で動く。
+UniLang (Universal + Language) is a unified language whose single source
+file (`.uni`) can be executed directly and converted to major programming
+languages and data formats. It ships as one static binary built with the Go
+standard library only — no Python, Node.js, or other runtime is required to
+run UniLang itself.
 
-## 使い方
+[日本語 README](README.ja.md)
+
+## Features
+
+- **Language generation (9)**: Python, JavaScript, TypeScript, Go, Ruby,
+  PHP, Rust, Java, C#
+- **Format conversion (7)**: JSON, YAML, TOML, XML, CSV, Markdown, HTML
+- **Reverse conversion**: JSON → UniLang, CSV → UniLang
+- **Language core**: variables, arithmetic, string concatenation,
+  comparison and logic, `if`/`else`, `while`, `for-in`, functions
+  (recursion included), lists, dictionaries, and built-ins
+  (`print`, `len`, `range`, `str`, `int`, `push`)
+- **Single binary**: statically linked, standard library only,
+  cross-built for Linux / Windows / macOS
+
+## Install
+
+Download the binary for your platform from the
+[Releases](https://github.com/i-mabu/unilang/releases) page and place it on
+your `PATH`. Verify the download against `SHA256SUMS` if you like.
+
+Or build from source (Go 1.23+):
 
 ```sh
+CGO_ENABLED=0 go build -o unilang .
+```
+
+## Usage
+
+```sh
+unilang --version
 unilang run examples/hello.uni
 unilang convert --to python examples/hello.uni
 unilang convert --to json examples/data.uni
@@ -14,15 +44,41 @@ unilang convert --from json examples/data.json
 unilang targets
 ```
 
-## 対応
+Use `-o <file>` with `convert` to write the result to a file instead of
+standard output.
 
-- 言語生成: Python / JavaScript / TypeScript / Go / Ruby / PHP / Rust / Java / C#
-- 形式変換: JSON / YAML / TOML / XML / CSV / Markdown / HTML
-- 逆変換: JSON→UniLang、CSV→UniLang
-- 詳細と制約は design.md を参照
+## Example
 
-## ビルド
-
-```sh
-CGO_ENABLED=0 go build -o unilang .
+```uni
+let name = "UniLang"
+let scores = [80, 90, 100]
+fn total(xs) {
+  let sum = 0
+  for x in xs {
+    sum = sum + x
+  }
+  return sum
+}
+print("Hello, " + name)
+print(total(scores))
 ```
+
+Running this file and running the generated Python, JavaScript, and Go
+versions all produce the same output. See `examples/` for the sample
+source and every conversion result.
+
+## Limitations
+
+- Kotlin, Swift, C, and C++ generation are not yet supported.
+- YAML/TOML reverse conversion and per-language → UniLang conversion are
+  not yet supported.
+- Classes, exceptions, async, and generics stop with an explicit error
+  instead of being silently converted with changed meaning.
+- Rust, Java, and C# output includes a small generic value runtime;
+  execution of those outputs is not yet verified in CI.
+
+See [design.md](design.md) for the design and the staged plan.
+
+## License
+
+[MIT](LICENSE)

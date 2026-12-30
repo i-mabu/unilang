@@ -1,1 +1,5 @@
-unilang
+# 📌 ビルド生成物
+/unilang
+/unilang.exe
+/dist/
+*.test
