@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dictionary support and index assignment in Rust/Java/C# generation,
   and execution verification of the Java output.
 
+### Changed
+
+- ドキュメント構成を整理: 日本語READMEを正本（`README.md`）とし、英語版を
+  `README.en.md` へ移した（旧 `README.ja.md` は廃止）。設計書を
+  `docs/design.md` へ移し、両READMEの相互リンクと参照を追随させた。
+  コード・CLI・生成物の挙動は変更していない。
+
 ### Fixed
 
 - C# generation: missing closing brace in `CallMethod` (class samples
