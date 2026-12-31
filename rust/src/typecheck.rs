@@ -145,10 +145,6 @@ fn is_builtin_type(t: &str) -> bool {
     )
 }
 
-// 💡 builtin_types は組み込み型名（正規化後）かどうかを返す
-pub(crate) fn builtin_types(t: &str) -> bool {
-    is_builtin_type(t)
-}
 
 // 💡 normalize_type は型名の表記ゆれ（str/List/number 等）を正規化する
 pub(crate) fn normalize_type(t: &str) -> String {

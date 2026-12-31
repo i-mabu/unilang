@@ -877,19 +877,12 @@ static_re!(
     r"^for\s*\(\s*(?:let|const|var)\s+(\w+)\s+of\s+(.+)\)\s*\{(.*)$"
 );
 static_re!(js_catch_re, r"catch\s*\(\s*(\w+)\s*\)");
-static_re!(
-    js_method_body_re,
-    r"^(async\s+)?(\w+)\s*\(([^)]*)\)\s*\{(.*)\}$"
-);
-static_re!(js_method_open_re, r"^(async\s+)?(\w+)\s*\(([^)]*)\)\s*\{$");
 
 static_re!(
     js_arrow_re,
     r"^(?:let|const|var)\s+(\w+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>\s*(.+)$"
 );
 static_re!(js_switch_re, r"^switch\s*\((.+)\)\s*\{$");
-static_re!(js_field_init_re, r"^(?:static\s+)?(\w+)\s*=\s*(.+);$");
-static_re!(js_field_re, r"^(?:static\s+)?(\w+);$");
 static_re!(js_case_re, r"^case\s+(.+):$");
 static_re!(js_helper_fn_re, r"^(?:async\s+)?function\s+(uni_str|uniCheckType|uniTypeParts|uniActualType|uniTypeNameCompatible)\s*\(");
 static_re!(js_spread_push_re, r"^(.+?)\s*=\s*\(\[\.\.\.\(([^()]+)\),\s*(.+)\]\);?$");
@@ -1498,9 +1491,9 @@ fn go_to_uni(src: &str) -> Result<String, String> {
 }
 
 
-// 💡 rewrite_go_helper_calls は生成Goヘルパー呼び出しを UniLang 式へ戻す
+// 💡 GoRevCtx は生成Goコードの逆変換中に保持する文脈
 struct GoRevCtx { dispatch: std::collections::HashMap<String,String>, var_class: std::collections::HashMap<String,String>, cur_class: String }
-fn rewrite_go_helper_calls(s: &str) -> String { rewrite_go_helper_calls_ctx(s, &GoRevCtx{dispatch:Default::default(),var_class:Default::default(),cur_class:String::new()}) }
+// 💡 rewrite_go_helper_calls_ctx は生成Goヘルパー呼び出しを UniLang 式へ戻す
 fn rewrite_go_helper_calls_ctx(s: &str, ctx:&GoRevCtx) -> String {
     let ops: std::collections::HashMap<&str, &str> = [
         ("uniAdd", "+"), ("uniSub", "-"), ("uniMul", "*"), ("uniDiv", "/"), ("uniMod", "%"),

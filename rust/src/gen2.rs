@@ -597,7 +597,7 @@ impl Gen2 {
                 }
             }
             Node::Num(v) => {
-                let mut s = format_float_g(*v);
+                let mut s = crate::codegen::format_float_g(*v);
                 if !s.contains('.') && !s.contains('e') {
                     s.push_str(".0");
                 }
@@ -1129,57 +1129,6 @@ fn is_print_go(c: char) -> bool {
     )
 }
 
-// 💡 Go の strconv.FormatFloat(v, 'g', -1, 64) と同じ表記を作る
-fn format_float_g(v: f64) -> String {
-    if v.is_nan() {
-        return "NaN".to_string();
-    }
-    if v.is_infinite() {
-        return if v > 0.0 { "+Inf" } else { "-Inf" }.to_string();
-    }
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    // 💡 Rust の最短指数表記から有効数字と指数を取り出す
-    let exp_form = format!("{:e}", v.abs());
-    let (mantissa, exp_str) = exp_form.split_once('e').unwrap();
-    let exp: i32 = exp_str.parse().unwrap();
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let digits = digits.trim_end_matches('0');
-    let digits = if digits.is_empty() { "0" } else { digits };
-    let nd = digits.len() as i32;
-    let dp = exp + 1;
-    let mut out = String::new();
-    if v < 0.0 {
-        out.push('-');
-    }
-    if exp < -4 || exp >= 6 {
-        // 💡 指数表記（指数は符号付き2桁以上）
-        out.push_str(&digits[..1]);
-        if nd > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        out.push('e');
-        out.push(if exp < 0 { '-' } else { '+' });
-        out.push_str(&format!("{:02}", exp.abs()));
-    } else if dp <= 0 {
-        // 💡 0.000ddd 形式
-        out.push_str("0.");
-        out.push_str(&"0".repeat((-dp) as usize));
-        out.push_str(digits);
-    } else if dp >= nd {
-        // 💡 ddd000 形式
-        out.push_str(digits);
-        out.push_str(&"0".repeat((dp - nd) as usize));
-    } else {
-        // 💡 ddd.ddd 形式
-        out.push_str(&digits[..dp as usize]);
-        out.push('.');
-        out.push_str(&digits[dp as usize..]);
-    }
-    out
-}
 
 // 📌 Kotlin/Swift/C/C++ 生成コード用タスク（遅延実行・結果キャッシュ・例外は await 時）
 // 💡 Kotlin 用非同期ランタイム（Go版そのまま）

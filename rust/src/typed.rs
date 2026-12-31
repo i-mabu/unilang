@@ -23,11 +23,6 @@ impl TypedGen {
         self.sb.push('\n');
     }
 
-    // 💡 Go版の semi に対応（現行生成では未使用）
-    #[allow(dead_code)]
-    fn semi(&self) -> &str {
-        ";"
-    }
 }
 
 // 💡 Go版 generateTyped に対応する入口
@@ -663,7 +658,7 @@ impl TypedGen {
 
     // 💡 数値リテラルを生成する（Go版 FormatFloat 'g' 相当）
     fn num(&self, v: f64) -> String {
-        let mut s = go_format_float_g(v);
+        let mut s = crate::codegen::format_float_g(v);
         match self.target.as_str() {
             "rust" => {
                 if !s.contains('.') {
@@ -952,60 +947,6 @@ fn go_type_name(n: &Node) -> &'static str {
     }
 }
 
-// 💡 Go版 strconv.FormatFloat(v, 'g', -1, 64) 相当の最短表記
-fn go_format_float_g(v: f64) -> String {
-    if v.is_nan() {
-        return "NaN".to_string();
-    }
-    if v.is_infinite() {
-        return if v > 0.0 {
-            "+Inf".to_string()
-        } else {
-            "-Inf".to_string()
-        };
-    }
-    let sign = if v.is_sign_negative() { "-" } else { "" };
-    let a = v.abs();
-    if a == 0.0 {
-        return format!("{}0", sign);
-    }
-    // 💡 Rust の指数表記から最短の数字列と小数点位置を取り出す
-    let e_str = format!("{:e}", a);
-    let (mantissa, exp_str) = e_str.split_once('e').unwrap();
-    let exp: i32 = exp_str.parse().unwrap();
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let dp = exp + 1;
-    if exp < -4 || exp >= 6 {
-        // 💡 指数表記（指数は符号付き2桁以上）
-        let mut out = String::new();
-        out.push_str(sign);
-        out.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        out.push('e');
-        out.push(if exp < 0 { '-' } else { '+' });
-        out.push_str(&format!("{:02}", exp.abs()));
-        out
-    } else if dp <= 0 {
-        format!("{}0.{}{}", sign, "0".repeat((-dp) as usize), digits)
-    } else if (dp as usize) >= digits.len() {
-        format!(
-            "{}{}{}",
-            sign,
-            digits,
-            "0".repeat(dp as usize - digits.len())
-        )
-    } else {
-        format!(
-            "{}{}.{}",
-            sign,
-            &digits[..dp as usize],
-            &digits[dp as usize..]
-        )
-    }
-}
 
 // 💡 Go版 strconv.Quote / %q 相当の二重引用符文字列
 fn go_quote(s: &str) -> String {

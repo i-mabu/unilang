@@ -1,14 +1,12 @@
 // 📌 UniLang CLI（Rust単体バイナリ）
-// 💡 Go版API互換のため未使用関数も保持する
-#![allow(dead_code)]
 mod ast;
 mod checkhelpers;
 mod codegen;
-mod gencheck;
-mod genruntime;
 mod formats;
 mod gen2;
 mod gen2prelude;
+mod gencheck;
+mod genruntime;
 mod interp;
 mod lexer;
 mod lower;
@@ -19,8 +17,8 @@ mod reverse;
 mod reverse_lang;
 mod reverse_lang2;
 mod runtimecheck;
-mod typecheck;
 mod transform;
+mod typecheck;
 mod typed;
 
 use std::process::ExitCode;

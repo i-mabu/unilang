@@ -1,15 +1,6 @@
 // 📌 各言語→UniLang 逆変換（第四段階: TypeScript/Ruby/PHP/Rust/Java/C#/Kotlin/Swift/C/C++）
-//
-// 💡 対応範囲は UniLang コア（変数・制御・関数・クラス・例外・print相当・
-// 💡 真偽/null・複合代入）に収まる部分集合のみ。範囲外の構文は明示エラーで
-// 💡 停止し、黙って意味を変えない。
-//
-// 💡 生成コード（generate 出力）の逆変換も対象にする。TypeScript/Ruby/PHP
-// 💡 生成物は通常の部分集合として読める。Rust/Java/C#/Kotlin/Swift/C/C++
-// 💡 生成物はランタイム前置部（ヘルパー関数群）を検出して読み飛ばし、
-// 💡 ヘルパー呼び出し（add/printv/uniPrint/V::Num 等）を UniLang の演算・
-// 💡 組み込みへ戻す。クラスは lowering 済み関数（Point/Point_sum）と
-// 💡 ディスパッチ表からメソッド呼び出しを復元する。
+// 💡 対応範囲は UniLang コア（変数・制御・関数・クラス・例外・print相当・真偽/null・複合代入）に収まる部分集合のみで、範囲外は明示エラーで停止する。
+// 💡 生成コードの逆変換も対象とし、Rust/Java/C#/Kotlin/Swift/C/C++ ではランタイム前置部を読み飛ばし、ヘルパー呼び出しやディスパッチ表から元の式・メソッド呼び出しを復元する。
 
 use std::collections::HashMap;
 
@@ -4482,14 +4473,13 @@ impl RevCtx {
                     if depth_before.get(&j).copied().unwrap_or(0) == 1
                         && trimmed[j as usize].starts_with("Err(_ex) =>")
                     {
-                        for k in j + 1..=end {
-                            if k >= lines.len() as i64 { break; }
+                        let k = j + 1;
+                        if k <= end && k < lines.len() as i64 {
                             let m = re_captures(r"let\s+mut\s+(\w+)\s*:", &trimmed[k as usize]);
                             if !m.is_empty() && trimmed[k as usize].contains("_ex") {
                                 catch_var = m[1].clone();
                                 self.skip_lines.insert(k, true);
                             }
-                            break;
                         }
                         break;
                     }
@@ -7119,31 +7109,6 @@ impl RevCtx {
     unreachable_code,
     unused_assignments
 )]
-fn extract_field_name(s: &str) -> String {
-    let mut m = re_captures("\\$(\\w+)$", s);
-    if !m.clone().is_empty() {
-        return m.clone()[(1) as usize].clone();
-    }
-    let mut m = re_captures("\\b(?:var|let|val)\\s+(\\w+)", s);
-    if !m.clone().is_empty() {
-        return m.clone()[(1) as usize].clone();
-    }
-    let mut idx = index_str(s, ":");
-    if (idx >= 0) {
-        let mut fields = fields_str(&(slice_to(s, idx)));
-        if ((fields.clone().len() as i64) > 0) {
-            return fields[fields.len() - 1]
-                .trim_end_matches(['!', '?'])
-                .to_string();
-        }
-    }
-    let mut fields = fields_str(s);
-    if ((fields.clone().len() as i64) > 0) {
-        return fields.clone()[((fields.clone().len() as i64) - 1) as usize].clone();
-    }
-    return "".to_string();
-    Default::default()
-}
 
 // 💡 processDecl は変数宣言を処理する
 impl RevCtx {

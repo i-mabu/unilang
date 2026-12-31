@@ -108,7 +108,6 @@ struct InitFrame {
 struct Actx {
     scope_id: usize,
     kind: String,
-    class: Option<Rc<ClassDecl>>,
     in_static: bool,
     path: String,
 }
@@ -314,7 +313,6 @@ pub fn transform_program(prog: &Program) -> Result<(Program, LambdaInfo), String
         &Actx {
             scope_id: top_scope_id,
             kind: "top".to_string(),
-            class: None,
             in_static: false,
             path: String::new(),
         },
@@ -342,7 +340,6 @@ pub fn transform_program(prog: &Program) -> Result<(Program, LambdaInfo), String
     r.info.typed_name = r.fresh_name("uniCallValueTyped");
     r.info.subst_name = r.fresh_name("uniSubstType");
     let top = Rc::new(RScope {
-        analysis: top_scope_id,
         parent: None,
         vars: RefCell::new(
             r.a.scopes[top_scope_id]
@@ -857,7 +854,6 @@ impl Analyzer {
                     let fn_ctx = Actx {
                         scope_id: self.fn_top_scope_id,
                         kind: "fn".to_string(),
-                        class: None,
                         in_static: false,
                         path: String::new(),
                     };
@@ -905,7 +901,6 @@ impl Analyzer {
                         let sctx = Actx {
                             scope_id: self.top_scope_id,
                             kind: "top".to_string(),
-                            class: Some(c.clone()),
                             in_static: true,
                             path: String::new(),
                         };
@@ -917,7 +912,6 @@ impl Analyzer {
                         let fctx = Actx {
                             scope_id: self.fn_top_scope_id,
                             kind: "fn".to_string(),
-                            class: Some(c.clone()),
                             in_static: false,
                             path: String::new(),
                         };
@@ -928,7 +922,6 @@ impl Analyzer {
                     let mctx = Actx {
                         scope_id: self.fn_top_scope_id,
                         kind: "fn".to_string(),
-                        class: Some(c.clone()),
                         in_static: m.static_,
                         path: String::new(),
                     };
@@ -1083,7 +1076,6 @@ impl Analyzer {
 // 📌 書き換え
 
 struct RScope {
-    analysis: usize,
     parent: Option<Rc<RScope>>,
     vars: RefCell<HashMap<String, BindingRef>>,
 }
@@ -1361,7 +1353,6 @@ impl Rewriter {
     fn fn_body_scope(&self, key: &str, params: &[String]) -> Rc<RScope> {
         let fn_top = self.a.fn_top_scope_id;
         let top = Rc::new(RScope {
-            analysis: fn_top,
             parent: None,
             vars: RefCell::new(
                 self.a.scopes[fn_top]
@@ -1373,7 +1364,6 @@ impl Rewriter {
             ),
         });
         let body = Rc::new(RScope {
-            analysis: self.a.body_scope.get(key).copied().unwrap_or(fn_top),
             parent: Some(top),
             vars: RefCell::new(HashMap::new()),
         });
@@ -1732,7 +1722,6 @@ impl Rewriter {
                     let val = if let Some(v) = &f.val {
                         let fn_top = self.a.fn_top_scope_id;
                         let top = Rc::new(RScope {
-                            analysis: fn_top,
                             parent: None,
                             vars: RefCell::new(
                                 self.a.scopes[fn_top]
@@ -2205,7 +2194,6 @@ impl Rewriter {
         let (names, prologue) = self.param_prologue(key, params);
         let body_scope_id = self.a.body_scope.get(key).copied().unwrap_or(0);
         let body_scope = Rc::new(RScope {
-            analysis: body_scope_id,
             parent: Some(ctx.scope.clone()),
             vars: RefCell::new(HashMap::new()),
         });
@@ -3309,12 +3297,3 @@ pub fn program_has_call(prog: &Program, name: &str) -> bool {
     found
 }
 
-// 💡 program_has_call_prefix は指定接頭辞の呼び出しがあるか返す
-pub fn program_has_call_prefix(prog: &Program, prefix: &str) -> bool {
-    for suffix in ["", "1", "2", "3"] {
-        if program_has_call(prog, &format!("{}{}", prefix, suffix)) {
-            return true;
-        }
-    }
-    false
-}

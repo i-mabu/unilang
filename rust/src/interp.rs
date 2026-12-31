@@ -48,9 +48,6 @@ impl OrderedMap {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<&Value> {
-        self.vals.get(key)
-    }
 
     // 💡 取得値を所有権ごと取り出す補助
     pub fn get_cloned(&self, key: &str) -> Option<Value> {
@@ -139,13 +136,6 @@ pub struct Task {
 }
 
 impl Task {
-    // 💡 文字列エラーを返すクロージャからタスクを作る
-    pub fn new<F>(run: F) -> Self
-    where
-        F: FnOnce() -> Result<Value, String> + 'static,
-    {
-        Self::from_internal(move || run().map_err(EvalError::msg))
-    }
 
     fn from_internal<F>(run: F) -> Self
     where
@@ -157,10 +147,6 @@ impl Task {
         }
     }
 
-    // 💡 await_task は遅延実行を走らせ、結果をキャッシュして返す
-    pub fn await_task(&self) -> Result<Value, String> {
-        self.await_internal().map_err(|e| e.to_string())
-    }
 
     // 💡 内部用awaitはthrowされた値を保持したまま返す（try/catch用）
     fn await_internal(&self) -> EvalResult<Value> {
@@ -241,14 +227,6 @@ impl Env {
         }
     }
 
-    // 💡 set は現環境へ代入し、新規名だけ order へ追加する
-    pub fn set(&mut self, name: impl Into<String>, val: Value) {
-        let name = name.into();
-        if !self.vars.contains_key(&name) {
-            self.order.push(name.clone());
-        }
-        self.vars.insert(name, val);
-    }
 
     // 💡 get は親環境まで辿って変数を探す
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -261,17 +239,6 @@ impl Env {
         }
     }
 
-    // 💡 assign は変数が定義された環境まで遡って代入する
-    pub fn assign(&mut self, name: &str, val: Value) -> bool {
-        if let Some(slot) = self.vars.get_mut(name) {
-            *slot = val;
-            return true;
-        }
-        match &self.parent {
-            Some(parent) => parent.borrow_mut().assign(name, val),
-            None => false,
-        }
-    }
 
     // 💡 assign_in_place は代入しつつ、変数を所有する環境の known_types も更新する
     fn assign_and_update_known(

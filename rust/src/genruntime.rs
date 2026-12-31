@@ -172,9 +172,6 @@ pub struct FnSig {
     pub return_type: String,
     // 💡 type_params はシグネチャへ出す型パラメータ（使用分のみ）
     pub type_params: Vec<String>,
-    // 💡 raw_params は注釈・推定を含む全引数型（検査・推定用）
-    pub raw_params: Vec<String>,
-    pub raw_return: String,
 }
 
 impl TypedInfo {
@@ -302,8 +299,6 @@ impl TypedInfo {
         }
         let mut sig = FnSig {
             qual: qual.to_string(),
-            raw_params: raw_params.clone(),
-            raw_return: raw_return.clone(),
             ..Default::default()
         };
         sig.param_types = vec![String::new(); raw_params.len()];
@@ -710,11 +705,8 @@ impl TypedInfo {
         String::new()
     }
 
-    // 💡 call_param_types は呼び出し先の型付け引数型を返す（通常関数・コンストラクタ・静的メソッド）。
+    // 💡 call_param_types_for_call は呼び出し先の型付け引数型を返す（通常関数・コンストラクタ・静的メソッド）。
     // 型パラメータは呼び出し側の型引数・推定で置換し、解決できない分は変換しない。
-    pub fn call_param_types(&self, name: &str, target: &str) -> Vec<String> {
-        self.call_param_types_for_call(name, &[], &[], &HashMap::new(), target)
-    }
 
     pub fn call_param_types_for_call(
         &self,

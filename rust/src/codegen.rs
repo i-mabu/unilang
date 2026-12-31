@@ -596,7 +596,7 @@ fn is_print(c: char) -> bool {
 }
 
 // 💡 Go の strconv.FormatFloat(v, 'g', -1, 64) を再現する
-fn format_float_g(v: f64) -> String {
+pub(crate) fn format_float_g(v: f64) -> String {
     if v.is_nan() {
         return "NaN".to_string();
     }

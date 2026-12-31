@@ -447,10 +447,6 @@ pub fn lower_stmts_ctx(stmts: &[Node], ctx: &LowerCtx) -> Vec<Node> {
     stmts.iter().map(|s| lower_stmt_ctx(s, ctx)).collect()
 }
 
-// 💡 lower_stmt はクラス表なしで文を lowering する
-pub fn lower_stmt(s: &Node) -> Node {
-    lower_stmt_ctx(s, &LowerCtx::default())
-}
 
 // 💡 lower_stmt_ctx はクラス表を使って文を lowering する
 pub fn lower_stmt_ctx(s: &Node, ctx: &LowerCtx) -> Node {
@@ -552,10 +548,6 @@ pub fn ctx_class_ref(n: &Node, ctx: &LowerCtx) -> Option<Rc<ClassDecl>> {
     None
 }
 
-// 💡 lower_expr はクラス表なしで式を lowering する
-pub fn lower_expr(n: &Node) -> Node {
-    lower_expr_ctx(n, &LowerCtx::default())
-}
 
 // 💡 lower_expr_ctx はクラス表を使って式を lowering する
 pub fn lower_expr_ctx(n: &Node, ctx: &LowerCtx) -> Node {
@@ -657,50 +649,6 @@ pub fn lower_expr_ctx(n: &Node, ctx: &LowerCtx) -> Node {
         Node::Await(val) => Node::Await(Box::new(lower_expr_ctx(val, ctx))),
         _ => n.clone(),
     }
-}
-
-// 💡 check_try_body は try 本体内の return/break/continue を検出する
-// 💡 Go/Rust/C 生成では意味が変わるため明示エラーにする
-pub fn check_try_body(prog: &Program, target: &str) -> Result<(), String> {
-    fn walk_stmts(stmts: &[Node], in_try: bool, target: &str) -> Result<(), String> {
-        for s in stmts {
-            match s {
-                Node::Try {
-                    body,
-                    catch,
-                    finally,
-                    ..
-                } => {
-                    walk_stmts(body, true, target)?;
-                    walk_stmts(catch, in_try, target)?;
-                    walk_stmts(finally, in_try, target)?;
-                }
-                Node::If { then, else_, .. } => {
-                    walk_stmts(then, in_try, target)?;
-                    walk_stmts(else_, in_try, target)?;
-                }
-                Node::While { body, .. } => walk_stmts(body, in_try, target)?,
-                Node::For { body, .. } => walk_stmts(body, in_try, target)?,
-                Node::Fn(n) => walk_stmts(&n.body, false, target)?,
-                Node::Class(c) => {
-                    for m in &c.methods {
-                        walk_stmts(&m.body, false, target)?;
-                    }
-                }
-                Node::Return { .. } | Node::Break | Node::Continue => {
-                    if in_try {
-                        return Err(format!(
-                            "{}変換では try 本体内の return/break/continue は未対応です",
-                            target
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-    walk_stmts(&prog.stmts, false, target)
 }
 
 // 💡 class_fields は this.x 代入からフィールド名を集める（静的メソッドは除く）
