@@ -1,3 +1,5 @@
+![UniLang バナー：変換先ファイルが周回する光る球体](assets/unilang-banner.jpg)
+
 # 🌐 UniLang
 
 UniLang（Universal + Language）は、1つのソース（`.uni`）をそのまま実行でき、
