@@ -90,9 +90,9 @@ func wordRe(word string) *regexp.Regexp {
 
 // 📌 Python 部分集合
 func pythonToUni(src string) (string, error) {
-	unsupported := []string{"import ", "from ", "lambda", "yield", "with ", "global ", "nonlocal ", "assert ", "del ", "@"}
+	unsupported := []string{"import ", "from ", "yield", "with ", "global ", "nonlocal ", "assert ", "del ", "@"}
 	declared := map[string]bool{}
-	type frame struct{ indent int }
+	type frame struct{ indent, parent int }
 	var stack []frame
 	var out []string
 	lines := strings.Split(src, "\n")
@@ -115,19 +115,21 @@ func pythonToUni(src string) (string, error) {
 		if strings.Contains(trimmedRight[:len(trimmedRight)-len(strings.TrimLeft(trimmedRight, " \t"))], "\t") {
 			indent = (len(trimmedRight) - len(strings.TrimLeft(trimmedRight, "\t"))) * 4
 		}
-		// 💡 ブロックを閉じる
-		for len(stack) > 0 && indent < stack[len(stack)-1].indent {
-			stack = stack[:len(stack)-1]
-			out = append(out, strings.Repeat(" ", indent)+"}")
-		}
-		// 💡 else/elif/except は直前ブロックを閉じてから開く
 		isBranch := strings.HasPrefix(content, "else:") || strings.HasPrefix(content, "elif ") ||
-			strings.HasPrefix(content, "except") || strings.HasPrefix(content, "finally")
+			strings.HasPrefix(content, "except") || strings.HasPrefix(content, "finally") ||
+			strings.HasPrefix(content, "case ")
 		if isBranch {
-			if strings.HasPrefix(content, "finally") {
-				return "", fmt.Errorf("python逆変換: %d行目: finally は未対応です", lineNo)
+			// 💡 対応するブロックだけ閉じる（外側は残す）
+			for len(stack) > 0 && stack[len(stack)-1].parent > indent {
+				stack = stack[:len(stack)-1]
+				out = append(out, strings.Repeat(" ", indent)+"}")
 			}
-			if len(stack) > 0 && indent == stack[len(stack)-1].indent {
+			if len(stack) > 0 && stack[len(stack)-1].parent == indent {
+				stack = stack[:len(stack)-1]
+				out = append(out, strings.Repeat(" ", indent)+"}")
+			}
+		} else {
+			for len(stack) > 0 && indent < stack[len(stack)-1].indent {
 				stack = stack[:len(stack)-1]
 				out = append(out, strings.Repeat(" ", indent)+"}")
 			}
@@ -140,7 +142,7 @@ func pythonToUni(src string) (string, error) {
 			out = append(out, strings.Repeat(" ", indent)+conv)
 		}
 		if opens {
-			stack = append(stack, frame{indent: indent + 1})
+			stack = append(stack, frame{indent: indent + 1, parent: indent})
 			// 💡 次行のインデントがこの値より大きい間ブロック内とみなすため
 			// 実際の子インデントで上書きする
 			stack[len(stack)-1].indent = indent + 4
@@ -225,6 +227,20 @@ func pythonLine(content string, declared map[string]bool, lineNo int) (string, b
 		return "for " + m[1] + " in " + pythonExpr(m[2]) + " {", true, nil
 	case content == "try:":
 		return "try {", true, nil
+	case content == "finally:":
+		return "finally {", true, nil
+	case strings.HasPrefix(content, "match ") && strings.HasSuffix(content, ":"):
+		return "switch " + pythonExpr(strings.TrimSpace(content[6:len(content)-1])) + " {", true, nil
+	case strings.HasPrefix(content, "case ") && strings.HasSuffix(content, ":"):
+		pat := strings.TrimSpace(content[5 : len(content)-1])
+		if pat == "_" {
+			return "default {", true, nil
+		}
+		var vals []string
+		for _, v := range strings.Split(pat, "|") {
+			vals = append(vals, pythonExpr(strings.TrimSpace(v)))
+		}
+		return "case " + strings.Join(vals, ", ") + " {", true, nil
 	case pyExceptRe.MatchString(content):
 		m := pyExceptRe.FindStringSubmatch(content)
 		v := m[1]
@@ -251,6 +267,19 @@ func pythonLine(content string, declared map[string]bool, lineNo int) (string, b
 		return content, false, nil
 	case pyAssignRe.MatchString(content):
 		m := pyAssignRe.FindStringSubmatch(content)
+		if strings.Contains(m[3], ".args[0] if ") {
+			return m[1] + " = _ex", false, nil
+		}
+		if strings.HasPrefix(strings.TrimSpace(m[3]), "lambda") {
+			rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m[3]), "lambda"))
+			ci := strings.Index(rest, ":")
+			if ci < 0 {
+				return "", false, fmt.Errorf("python逆変換: %d行目: lambda の形式が未対応です", lineNo)
+			}
+			params := strings.TrimSpace(rest[:ci])
+			body := pythonExpr(strings.TrimSpace(rest[ci+1:]))
+			return "fn " + m[1] + "(" + params + ") { return " + body + " }", false, nil
+		}
 		target, op, val := pythonExpr(m[1]), m[2], pythonExpr(m[3])
 		if op != "" {
 			return target + " = " + target + " " + op + " " + val, false, nil
@@ -270,11 +299,11 @@ func jsToUni(src string) (string, error) {
 	if strings.Contains(src, "`") {
 		return "", fmt.Errorf("javascript逆変換: テンプレートリテラルは未対応です")
 	}
-	if strings.Contains(src, "=>") {
-		return "", fmt.Errorf("javascript逆変換: アロー関数は未対応です")
-	}
+
 	var out []string
 	inClass := 0
+	switchDepth := -1
+	armOpen := false
 	classDepth := 0
 	for idx, raw := range strings.Split(src, "\n") {
 		lineNo := idx + 1
@@ -282,7 +311,7 @@ func jsToUni(src string) (string, error) {
 		if content == "" || strings.HasPrefix(content, "//") {
 			continue
 		}
-		for _, u := range []string{"import ", "export ", "switch", "do {"} {
+		for _, u := range []string{"import ", "export ", "do {"} {
 			if strings.HasPrefix(content, u) {
 				return "", fmt.Errorf("javascript逆変換: %d行目: %q は未対応です", lineNo, strings.TrimSpace(u))
 			}
@@ -304,6 +333,17 @@ func jsToUni(src string) (string, error) {
 		}
 		// 💡 catch (e) → catch e
 		s = regexp.MustCompile(`catch\s*\(\s*(\w+)\s*\)`).ReplaceAllString(s, "catch $1")
+		// 💡 クラス内フィールド宣言 name = value;
+		if inClass > 0 && classDepth == 1 {
+			if m := regexp.MustCompile(`^(?:static\s+)?(\w+)\s*=\s*(.+);$`).FindStringSubmatch(content); m != nil {
+				out = append(out, indent+"let "+m[1]+" = "+m[2])
+				continue
+			}
+			if m := regexp.MustCompile(`^(?:static\s+)?(\w+);$`).FindStringSubmatch(content); m != nil {
+				out = append(out, indent+"let "+m[1])
+				continue
+			}
+		}
 		// 💡 クラス内メソッド
 		if inClass > 0 {
 			if m := regexp.MustCompile(`^(async\s+)?(\w+)\s*\(([^)]*)\)\s*\{(.*)\}$`).FindStringSubmatch(s); m != nil && strings.TrimSpace(m[4]) != "" {
@@ -329,6 +369,44 @@ func jsToUni(src string) (string, error) {
 				s = prefix + name + "(" + m[3] + ") {"
 			}
 		}
+		// 💡 アロー関数代入 → 名前付き関数
+		if m := regexp.MustCompile(`^(?:let|const|var)\s+(\w+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>\s*(.+)$`).FindStringSubmatch(content); m != nil {
+			body := strings.TrimSuffix(strings.TrimSpace(m[3]), ";")
+			if strings.HasPrefix(body, "{") {
+				s = "fn " + m[1] + "(" + m[2] + ") " + body
+			} else {
+				s = "fn " + m[1] + "(" + m[2] + ") { return " + body + " }"
+			}
+			out = append(out, indent+s)
+			continue
+		}
+		// 💡 switch/case/default
+		if m := regexp.MustCompile(`^switch\s*\((.+)\)\s*\{$`).FindStringSubmatch(s); m != nil {
+			switchDepth = 0
+			s = "switch " + m[1] + " {"
+		} else if switchDepth >= 0 {
+			if m := regexp.MustCompile(`^case\s+(.+):$`).FindStringSubmatch(s); m != nil {
+				if armOpen {
+					out = append(out, indent+"}")
+				}
+				s = "case " + m[1] + " {"
+				armOpen = true
+			} else if s == "default:" {
+				if armOpen {
+					out = append(out, indent+"}")
+				}
+				s = "default {"
+				armOpen = true
+			} else if s == "}" && switchDepth == 0 {
+				if armOpen {
+					out = append(out, indent+"}")
+					armOpen = false
+				}
+				switchDepth = -1
+			} else {
+				switchDepth += strings.Count(s, "{") - strings.Count(s, "}")
+			}
+		}
 		if strings.HasPrefix(s, "class ") {
 			inClass++
 			classDepth = 0
@@ -348,10 +426,14 @@ func jsToUni(src string) (string, error) {
 
 // 📌 Go 部分集合
 func goToUni(src string) (string, error) {
+	src = goPrescanGenerated(src)
 	var out []string
 	declared := map[string]bool{}
 	inImport := false
 	mainDepth := -1
+	switchDepth := -1
+	armOpen := false
+	inStruct := false
 	depth := 0
 	for idx, raw := range strings.Split(src, "\n") {
 		lineNo := idx + 1
@@ -375,7 +457,7 @@ func goToUni(src string) (string, error) {
 		if strings.HasPrefix(content, "import ") {
 			continue
 		}
-		for _, u := range []string{"go ", "defer ", "select", "switch", "type ", "chan ", "struct"} {
+		for _, u := range []string{"go ", "defer ", "select", "chan "} {
 			if strings.HasPrefix(content, u) {
 				return "", fmt.Errorf("go逆変換: %d行目: %q は未対応です", lineNo, strings.TrimSpace(u))
 			}
@@ -395,6 +477,91 @@ func goToUni(src string) (string, error) {
 		depth += opens
 		indent := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
 		s := content
+		// 💡 type X struct { ... } → class X { let field }
+		if m := regexp.MustCompile(`^type\s+(\w+)\s+struct\s*\{$`).FindStringSubmatch(s); m != nil {
+			inStruct = true
+			out = append(out, indent+"class "+m[1]+" {")
+			continue
+		}
+		if inStruct {
+			if s == "}" {
+				inStruct = false
+				out = append(out, indent+"}")
+				continue
+			}
+			fields := strings.Fields(s)
+			if len(fields) >= 1 {
+				out = append(out, indent+"let "+fields[0])
+			}
+			continue
+		}
+		// 💡 メソッド func (p Point) M(...) → class Point { fn M(...) }
+		if m := regexp.MustCompile(`^func\s*\(\s*\w+\s+\*?(\w+)\)\s+(\w+)\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$`).FindStringSubmatch(s); m != nil {
+			var params []string
+			if strings.TrimSpace(m[3]) != "" {
+				for _, pp := range strings.Split(m[3], ",") {
+					f := strings.Fields(strings.TrimSpace(pp))
+					if len(f) > 0 {
+						params = append(params, f[0])
+					}
+				}
+			}
+			out = append(out, indent+"class "+m[1]+" {")
+			out = append(out, indent+"fn "+m[2]+"("+strings.Join(params, ", ")+") {")
+			// 💡 メソッド終了で class も閉じる印として depth を使う代わりに
+			// 次の } 行で二重に閉じるため、ここでは開いたままにする
+			continue
+		}
+		// 💡 switch/case/default
+		if m := regexp.MustCompile(`^switch\s+(.+)\s*\{$`).FindStringSubmatch(s); m != nil {
+			switchDepth = 0
+			out = append(out, indent+"switch "+m[1]+" {")
+			continue
+		}
+		if switchDepth >= 0 {
+			if m := regexp.MustCompile(`^case\s+(.+):$`).FindStringSubmatch(s); m != nil {
+				if armOpen {
+					out = append(out, indent+"}")
+				}
+				armOpen = true
+				out = append(out, indent+"case "+m[1]+" {")
+				continue
+			}
+			if s == "default:" {
+				if armOpen {
+					out = append(out, indent+"}")
+				}
+				armOpen = true
+				out = append(out, indent+"default {")
+				continue
+			}
+			if s == "}" && switchDepth == 0 {
+				if armOpen {
+					out = append(out, indent+"}")
+					armOpen = false
+				}
+				switchDepth = -1
+				out = append(out, indent+"}")
+				continue
+			}
+			switchDepth += strings.Count(s, "{") - strings.Count(s, "}")
+		}
+		// 💡 関数リテラル代入 f := func(x int) int { → fn f(x) {
+		if m := regexp.MustCompile(`^(\w+)\s*:=\s*func\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$`).FindStringSubmatch(s); m != nil {
+			var params []string
+			if strings.TrimSpace(m[2]) != "" {
+				for _, pp := range strings.Split(m[2], ",") {
+					f := strings.Fields(strings.TrimSpace(pp))
+					if len(f) > 0 {
+						params = append(params, f[0])
+					}
+				}
+			}
+			declared[m[1]] = true
+			out = append(out, indent+"fn "+m[1]+"("+strings.Join(params, ", ")+") {")
+			continue
+		}
+		s = regexp.MustCompile(`(?m)^(\s*)panic\((.*)\)$`).ReplaceAllString(s, "${1}throw $2")
 		s = replaceOutsideStrings(s, regexp.MustCompile(`\bfmt\.Println\(`), "print(")
 		s = replaceOutsideStrings(s, wordRe("nil"), "null")
 		if strings.Contains(s, "[]any{") {
@@ -405,7 +572,7 @@ func goToUni(src string) (string, error) {
 		}
 		s = replaceOutsideStrings(s, regexp.MustCompile(`map\[string\]any\{`), "{")
 		// 💡 関数宣言（型を落とす）
-		if m := regexp.MustCompile(`^func\s+(\w+)\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$`).FindStringSubmatch(s); m != nil {
+		if m := regexp.MustCompile(`^func\s+(\w+)(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*(?:[\w\[\]<>., ]+?\s*)?\{$`).FindStringSubmatch(s); m != nil {
 			var params []string
 			if strings.TrimSpace(m[2]) != "" {
 				for _, p := range strings.Split(m[2], ",") {
@@ -438,7 +605,7 @@ func goToUni(src string) (string, error) {
 			continue
 		}
 		// 💡 var 宣言
-		if m := regexp.MustCompile(`^var\s+(\w+)(?:\s+[\w\[\]]+)?\s*=\s*(.+)$`).FindStringSubmatch(s); m != nil {
+		if m := regexp.MustCompile(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+?)?\s*=\s*(.+)$`).FindStringSubmatch(s); m != nil {
 			declared[m[1]] = true
 			s = "let " + m[1] + " = " + m[2]
 			out = append(out, indent+s)
@@ -462,4 +629,126 @@ func goToUni(src string) (string, error) {
 		out = append(out, indent+s)
 	}
 	return strings.Join(out, "\n") + "\n", nil
+}
+
+// 💡 goPrescanGenerated は生成Goコードのヘルパー除去と try 形への並べ替えを行う
+func goPrescanGenerated(src string) string {
+	lines := strings.Split(src, "\n")
+	trimmed := make([]string, len(lines))
+	for i, l := range lines {
+		trimmed[i] = strings.TrimSpace(l)
+	}
+	skip := map[int]bool{}
+	rewrite := map[int]string{}
+	blockEnd := func(start int) int {
+		depth := 0
+		started := false
+		for i := start; i < len(lines); i++ {
+			d := strings.Count(lines[i], "{") - strings.Count(lines[i], "}")
+			if d > 0 {
+				started = true
+			}
+			depth += d
+			if started && depth <= 0 {
+				return i
+			}
+		}
+		return len(lines) - 1
+	}
+	dispatch := map[string]string{}
+	for _, t := range trimmed {
+		if m := regexp.MustCompile(`^case\s+"(\w+)\.(\w+)":`).FindStringSubmatch(t); m != nil {
+			dispatch[m[2]] = m[1] + "_" + m[2]
+		}
+	}
+	for i, t := range trimmed {
+		if m := regexp.MustCompile(`^func\s+(uni\w+)\s*\(`).FindStringSubmatch(t); m != nil {
+			end := blockEnd(i)
+			for x := i; x <= end; x++ {
+				skip[x] = true
+			}
+			continue
+		}
+		if t == "func() {" {
+			end := blockEnd(i)
+			var fin, catch, body []string
+			catchVar := "_e"
+			j := i + 1
+			ok := false
+			for j < end && strings.HasPrefix(trimmed[j], "defer func() {") {
+				dend := blockEnd(j)
+				seg := lines[j+1 : dend]
+				if strings.Contains(strings.Join(seg, "\n"), "recover()") {
+					for _, l := range seg {
+						lt := strings.TrimSpace(l)
+						if m := regexp.MustCompile(`^var\s+(\w+)\s+any\s*=\s*_r`).FindStringSubmatch(lt); m != nil {
+							catchVar = m[1]
+							continue
+						}
+						if strings.HasPrefix(lt, "if _r :=") || lt == "}" {
+							continue
+						}
+						catch = append(catch, l)
+					}
+				} else {
+					fin = seg
+				}
+				j = dend + 1
+				ok = true
+			}
+			if ok {
+				body = lines[j:end]
+				var out []string
+				out = append(out, "try {")
+				out = append(out, body...)
+				if catch != nil {
+					out = append(out, "} catch "+catchVar+" {")
+					out = append(out, catch...)
+				}
+				if fin != nil {
+					out = append(out, "} finally {")
+					out = append(out, fin...)
+				}
+				out = append(out, "}")
+				rewrite[i] = strings.Join(out, "\n")
+				for x := i + 1; x <= end; x++ {
+					skip[x] = true
+				}
+			}
+		}
+	}
+	var out []string
+	for i, l := range lines {
+		if skip[i] {
+			continue
+		}
+		if r, ok := rewrite[i]; ok {
+			l = r
+		}
+		// 💡 生成ヘルパー呼び出しの書き戻し（行単位・単純形）
+		for {
+			prev := l
+			l = regexp.MustCompile(`uniCheckType\(([^,()]+(?:\([^)]*\))?),\s*"[^"]*",\s*"[^"]*"\)`).ReplaceAllString(l, "$1")
+			l = regexp.MustCompile(`uniCallMethod\((\w+),\s*"(\w+)"\)`).ReplaceAllStringFunc(l, func(m string) string {
+				mm := regexp.MustCompile(`uniCallMethod\((\w+),\s*"(\w+)"\)`).FindStringSubmatch(m)
+				if fn, ok := dispatch[mm[2]]; ok {
+					return fn + "(" + mm[1] + ")"
+				}
+				return mm[1] + "." + mm[2] + "()"
+			})
+			l = regexp.MustCompile(`uniTruthy\(([^()]*(?:\([^()]*\))?[^()]*)\)`).ReplaceAllString(l, "$1")
+			l = regexp.MustCompile(`uniEq\(([^,()]+),\s*([^()]*)\)`).ReplaceAllString(l, "($1 == $2)")
+			l = strings.ReplaceAll(l, "uniPrint(", "print(")
+			l = regexp.MustCompile(`uniSetIndex\((\w+),\s*("[^"]*"),\s*([^()]*)\)`).ReplaceAllString(l, "$1[$2] = $3")
+			l = regexp.MustCompile(`uniIndex\((\w+),\s*("[^"]*")\)`).ReplaceAllString(l, "$1[$2]")
+			l = regexp.MustCompile(`\.\([A-Z]\)`).ReplaceAllString(l, "")
+			l = regexp.MustCompile(`\.\((?:map\[string\]any|float64|string|bool|\[\]any)\)`).ReplaceAllString(l, "")
+			l = regexp.MustCompile(`(?m)^(\s*)panic\((.*)\)$`).ReplaceAllString(l, "${1}throw $2")
+			if l == prev {
+				break
+			}
+		}
+		out = append(out, l)
+	}
+	return strings.Join(out, "\n")
 }

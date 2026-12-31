@@ -22,8 +22,10 @@ same commands and produce the same output.
   (recursion included), lists, dictionaries, and built-ins
   (`print`, `len`, `range`, `str`, `int`, `push`), classes with
   inheritance including multiple inheritance, static members,
-  `private` methods and fields (`private let x: int = 0`), exceptions (`try` / `catch` / `throw`), generics
-  with static type checking (`fn f<T>(x: T): T`), type annotations and
+  `private` methods and fields (`private let x: int = 0`), exceptions (`try` / `catch` / `finally` / `throw`), `switch` / `match` /
+  `when`, let-bound lambdas (`let f = lambda(x) x + 1`), `struct` as a
+  class alias, generics with static type checking and runtime checks
+  (`fn f<T>(x: T): T`), type annotations and
   inference, and async (`async fn` / `await`, deterministic sequential
   semantics, all 13 targets)
 - **Single binary**: the Go binary is statically linked, standard library
@@ -100,7 +102,10 @@ source and every conversion result.
   constructs stop with an explicit error.
 - Async generation supports all 13 targets (`async fn init` is an
   explicit error on the nine lowering targets). Generics are checked
-  statically and erased at runtime.
+  statically and also at runtime against the supplied type arguments;
+  statically typed targets emit natural typed code with runtime checks.
+  Inline lambdas as general values are not supported (let-bound only);
+  `break` inside a switch arm does not exit an enclosing loop.
 - Static/private/multiple-inheritance classes and declared instance
   fields (`let` / `private let` in a class body) generate for all 13
   targets. Native-class targets (Python/JavaScript/TypeScript/Ruby/PHP)

@@ -9,6 +9,7 @@ import (
 type parser struct {
 	toks []Token
 	pos  int
+	temp int
 }
 
 func parse(src string) (*Program, error) {
@@ -84,6 +85,9 @@ func (p *parser) stmt() (Node, error) {
 		if err := p.expect("="); err != nil {
 			return nil, err
 		}
+		if p.peek().Text == "lambda" || p.peek().Text == "fn" {
+			return p.lambdaDecl(name.Text)
+		}
 		v, err := p.expr()
 		return &Let{Name: name.Text, Val: v, Type: typ}, err
 	case t.Text == "if":
@@ -152,7 +156,7 @@ func (p *parser) stmt() (Node, error) {
 		}
 		v, err := p.expr()
 		return &Return{v}, err
-	case t.Text == "class":
+	case t.Text == "class" || t.Text == "struct":
 		p.next()
 		name := p.next()
 		if name.Kind != "ident" {
@@ -197,21 +201,35 @@ func (p *parser) stmt() (Node, error) {
 			}
 		}
 		return cls, nil
+	case t.Text == "switch" || t.Text == "match" || t.Text == "when":
+		return p.switchStmt()
 	case t.Text == "try":
 		p.next()
 		body, err := p.block()
 		if err != nil {
 			return nil, err
 		}
-		if err := p.expect("catch"); err != nil {
-			return nil, err
+		tr := &Try{Body: body}
+		if p.accept("catch") {
+			tr.HasCatch = true
+			if p.peek().Kind == "ident" {
+				tr.CatchVar = p.next().Text
+			}
+			tr.Catch, err = p.block()
+			if err != nil {
+				return nil, err
+			}
 		}
-		varName := ""
-		if p.peek().Kind == "ident" {
-			varName = p.next().Text
+		if p.accept("finally") {
+			tr.Finally, err = p.block()
+			if err != nil {
+				return nil, err
+			}
 		}
-		catchBody, err := p.block()
-		return &Try{body, varName, catchBody}, err
+		if !tr.HasCatch && tr.Finally == nil {
+			return nil, fmt.Errorf("%d行目: try には catch か finally が必要です", t.Line)
+		}
+		return tr, nil
 	case t.Text == "throw":
 		p.next()
 		v, err := p.expr()
@@ -670,4 +688,181 @@ func (p *parser) classMember(cls *Class) error {
 	}
 	cls.Methods = append(cls.Methods, fn)
 	return nil
+}
+
+// 💡 switchStmt は switch/match/when を一時変数＋if 連鎖へ展開する。
+// 書式: switch 式 { case 値 { ... } case 値, 値 { ... } default { ... } }
+// match/when は case の代わりに 値 => { ... } / _ => { ... } も書ける。
+func (p *parser) switchStmt() (Node, error) {
+	p.next()
+	subject, err := p.expr()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect("{"); err != nil {
+		return nil, err
+	}
+	p.temp++
+	tmp := fmt.Sprintf("__switch%d", p.temp)
+	type arm struct {
+		vals []Node
+		body []Node
+		def  bool
+	}
+	var arms []arm
+	for !p.accept("}") {
+		if p.peek().Kind == "eof" {
+			return nil, fmt.Errorf("switch が閉じていません")
+		}
+		if p.accept(";") {
+			continue
+		}
+		var a arm
+		if p.accept("case") || p.accept("when") {
+			for {
+				v, err := p.expr()
+				if err != nil {
+					return nil, err
+				}
+				a.vals = append(a.vals, v)
+				if !p.accept(",") {
+					break
+				}
+			}
+		} else if p.accept("default") || p.accept("_") {
+			a.def = true
+		} else {
+			// 💡 match 形式: 値 => { ... }（カンマ区切り複数値も可）
+			for {
+				if p.accept("_") {
+					a.def = true
+					break
+				}
+				v, err := p.expr()
+				if err != nil {
+					return nil, err
+				}
+				a.vals = append(a.vals, v)
+				if p.peek().Text == "=>" {
+					break
+				}
+				if !p.accept(",") {
+					break
+				}
+			}
+		}
+		p.accept(":")
+		p.accept("=>")
+		if p.peek().Text == "{" {
+			a.body, err = p.block()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			// 💡 ブロックなしは次の case/default/} まで文を並べる
+			for p.peek().Text != "}" && p.peek().Text != "case" && p.peek().Text != "default" && p.peek().Kind != "eof" {
+				// 💡 match 形式の次 arm（値 => / _ =>）で止まる
+				if len(a.body) > 0 {
+					j := p.pos
+					for j < len(p.toks) && p.toks[j].Text != "=>" && p.toks[j].Text != "{" && p.toks[j].Text != "}" && p.toks[j].Kind != "eof" {
+						j++
+					}
+					if j < len(p.toks) && p.toks[j].Text == "=>" && j-p.pos <= 5 {
+						break
+					}
+				}
+				if p.accept(";") {
+					continue
+				}
+				if p.peek().Text == "break" {
+					p.next()
+					p.accept(";")
+					break
+				}
+				s, err := p.stmt()
+				if err != nil {
+					return nil, err
+				}
+				a.body = append(a.body, s)
+			}
+		}
+		// 💡 末尾 break は switch 脱出として落とす
+		if n := len(a.body); n > 0 {
+			if _, ok := a.body[n-1].(*Break); ok {
+				a.body = a.body[:n-1]
+			}
+		}
+		arms = append(arms, a)
+	}
+	var chain []Node
+	for i := len(arms) - 1; i >= 0; i-- {
+		a := arms[i]
+		if a.def {
+			chain = a.body
+			continue
+		}
+		var cond Node
+		for _, v := range a.vals {
+			eq := &Binary{"==", &Ident{tmp}, v}
+			if cond == nil {
+				cond = eq
+			} else {
+				cond = &Binary{"||", cond, eq}
+			}
+		}
+		chain = []Node{&If{cond, a.body, chain}}
+	}
+	// 💡 一時変数への代入と if 連鎖を 1 文にまとめるため while で包まず
+	// ブロック相当として Try(finally なし) ではなく If(true) で包む
+	stmts := append([]Node{&Let{Name: tmp, Val: subject}}, chain...)
+	return &If{&Bool{true}, stmts, nil}, nil
+}
+
+// 💡 lambdaDecl は let f = lambda(x) 式 / let f = fn(x) => 式 /
+// let f = lambda(x) { ... } を名前付き関数宣言へ展開する。
+func (p *parser) lambdaDecl(name string) (Node, error) {
+	p.next() // lambda / fn
+	if err := p.expect("("); err != nil {
+		return nil, err
+	}
+	var params, paramTypes []string
+	if !p.accept(")") {
+		for {
+			pt := p.next()
+			if pt.Kind != "ident" {
+				return nil, fmt.Errorf("%d行目: 引数名が必要です", pt.Line)
+			}
+			params = append(params, pt.Text)
+			typ, err := p.optTypeAnnot()
+			if err != nil {
+				return nil, err
+			}
+			paramTypes = append(paramTypes, typ)
+			if p.accept(")") {
+				break
+			}
+			if err := p.expect(","); err != nil {
+				return nil, err
+			}
+		}
+	}
+	retType, err := p.optTypeAnnot()
+	if err != nil {
+		return nil, err
+	}
+	p.accept("=>")
+	var body []Node
+	if p.peek().Text == "{" {
+		body, err = p.block()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		v, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		body = []Node{&Return{v}}
+	}
+	return &Fn{Name: name, Params: params, ParamTypes: paramTypes, ReturnType: retType, Body: body}, nil
 }

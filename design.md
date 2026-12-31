@@ -215,3 +215,25 @@ UniLang（ユニラング）: Universal（普遍的な）+ Language。1つのソ
 - `inferTypes` が変数・引数・ローカル・静的フィールド・フィールドの
   推定型を返し、生成側の自然な型付けに使える形にした。
   静的型付けターゲットの生成自体は汎用値型のまま（動作優先）。
+
+## 第五段階（switch/finally/ラムダ・実行時型検査・逆変換再拡大）
+
+- 構文追加: `switch`/`match`/`when`（case複数値・default、match/whenは
+  `値 => {}`・`_ =>`・ブロック無しarm）、`try`/`finally`
+  （catch有無どちらも可）、let束縛ラムダ
+  （`let f = lambda(x) x + 1`、`let f = fn(x) => x + 1`、ブロック本体可）、
+  `struct`（classの別名）。インタプリタと全13生成に対応する。
+  インラインラムダを一般の式値として使う形は未対応（let束縛のみ）。
+  switch arm内の `break` は外側ループを抜けない（末尾breakはarm脱出として落とす）。
+- ジェネリクス実行時検査: 型引数・型注釈に基づき、インタプリタと
+  生成コード（静的型付けターゲットは自然な型付け生成＋
+  `uniCheckType` 等の検査ヘルパー）で実値を検査し、不一致は実行時エラー。
+- 逆変換再拡大: Python match/finally/lambda、JavaScriptアロー関数/switch、
+  Go switch/struct/メソッド/関数リテラル、brace系
+  switch/match/when/finally/struct/impl/trait/interface/静的メソッド。
+  同名クラス再オープン（struct+impl等）は統合する。
+  生成チェックヘルパーは読み飛ばし、`uniCheckType` 呼び出しは
+  第一引数へ戻す。
+- Ruby/PHP/Java非同期生成物を Ruby 3.2 / PHP 8.3 / OpenJDK 21 で
+  実行検証し、インタプリタと出力一致（42/43）を確認した。
+- examples の陳腐化生成物を現行生成器で再生成した。

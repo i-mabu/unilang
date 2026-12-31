@@ -21,7 +21,7 @@ func (g *typedGen) line(s string) {
 }
 func (g *typedGen) semi() string { return ";" }
 
-func generateTyped(prog *Program, target string) (string, error) {
+func generateTyped(prog *Program, target string, info *typedInfo) (string, error) {
 	if target == "rust" {
 		if err := checkTryBody(prog, target); err != nil {
 			return "", err
@@ -34,16 +34,19 @@ func generateTyped(prog *Program, target string) (string, error) {
 	switch target {
 	case "rust":
 		g.sb.WriteString(rustPrelude)
+		g.sb.WriteString(rustCheckHelper)
 		if async {
 			g.sb.WriteString(rustAsyncPrelude)
 		}
 	case "java":
 		g.sb.WriteString(javaPreludeHead)
+		g.sb.WriteString(javaCheckHelper)
 		if async {
 			g.sb.WriteString(javaAsyncPrelude)
 		}
 	case "csharp":
 		g.sb.WriteString(csharpPreludeHead)
+		g.sb.WriteString(csharpCheckHelper)
 		if async {
 			g.sb.WriteString(csharpAsyncPrelude)
 		}
@@ -469,6 +472,13 @@ func (g *typedGen) stmt(s Node) error {
 			g.line("}")
 			g.indent--
 			g.line("}")
+			if len(n.Finally) > 0 {
+				g.line("{")
+				if err := g.block(n.Finally); err != nil {
+					return err
+				}
+				g.line("}")
+			}
 		case "java":
 			g.line("try {")
 			if err := g.block(n.Body); err != nil {
@@ -480,6 +490,12 @@ func (g *typedGen) stmt(s Node) error {
 			g.indent--
 			if err := g.block(n.Catch); err != nil {
 				return err
+			}
+			if len(n.Finally) > 0 {
+				g.line("} finally {")
+				if err := g.block(n.Finally); err != nil {
+					return err
+				}
 			}
 			g.line("}")
 		case "csharp":
@@ -493,6 +509,12 @@ func (g *typedGen) stmt(s Node) error {
 			g.indent--
 			if err := g.block(n.Catch); err != nil {
 				return err
+			}
+			if len(n.Finally) > 0 {
+				g.line("} finally {")
+				if err := g.block(n.Finally); err != nil {
+					return err
+				}
 			}
 			g.line("}")
 		}

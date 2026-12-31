@@ -821,6 +821,7 @@ type revCtx struct {
 	classMethods     map[string]map[string]bool
 	fnScopes         []revScope
 	loops            []revLoop
+	switches         []revSwitch
 	skipLines        map[int]bool
 	skipDepth        int // 💡 >=0 の間、この深さ以下へ戻るまで読み飛ばす
 	inForIter        bool
@@ -835,6 +836,11 @@ type revClass struct {
 type revScope struct {
 	depthBefore int
 	names       map[string]bool
+}
+
+type revSwitch struct {
+	depthBefore int
+	started     bool
 }
 
 type revLoop struct {
@@ -1450,6 +1456,10 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 			return "(" + args[0] + " " + op + " " + args[1] + ")", true, nil
 		}
 		switch name {
+		case "uniCheckType", "UniCheckType", "uni_check_type":
+			if len(args) >= 1 {
+				return args[0], true, nil
+			}
 		case "neg", "Neg", "uniNeg":
 			if len(args) == 1 {
 				return "(-" + args[0] + ")", true, nil
@@ -1484,7 +1494,15 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 			}
 		case "strv", "Str", "uniStrV", "s", "S", "uniStr", "uniToStr", "uni_str":
 			if len(args) == 1 {
-				return "str(" + strings.TrimPrefix(strings.TrimSpace(args[0]), "&") + ")", true, nil
+				a := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(args[0]), "&"), ".to_string()")
+				if strings.HasPrefix(a, "V::Str(") {
+					a = strings.TrimSuffix(strings.TrimPrefix(a, "V::Str("), ")")
+					a = strings.TrimSuffix(a, ".to_string()")
+				}
+				if strings.HasPrefix(a, "\"") {
+					return a, true, nil
+				}
+				return "str(" + a + ")", true, nil
 			}
 		case "uniAwait", "UniAwait", "uni_await":
 			if len(args) == 1 {
@@ -1901,8 +1919,9 @@ func (c *revCtx) parseParam(p string) (string, error) {
 		}
 		return m[1], nil
 	case "rust":
-		if strings.Contains(p, "self") {
-			return "", c.errf("impl の self 引数は未対応です: %s", orig)
+		if p == "self" || p == "&self" || p == "&mut self" || p == "mut self" {
+			// 💡 impl メソッドの self は UniLang の this に対応し引数から除く
+			return "", nil
 		}
 		name := strings.TrimSpace(strings.SplitN(p, ":", 2)[0])
 		name = strings.TrimPrefix(name, "mut ")
@@ -2016,27 +2035,32 @@ func (c *revCtx) trackVarClass(name, rhs string) {
 // 📌 生成コードの検出と前置部・ラッパーの読み飛ばし
 
 var helperNames = map[string]map[string]bool{
-	"rust":   {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "index": true, "setindex": true, "strv": true, "intv": true, "pushv": true, "uni_call_method": true},
-	"java":   {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "listOf": true, "index": true, "strv": true, "intv": true, "pushv": true, "dictOf": true, "setindex": true, "callMethod": true},
-	"csharp": {"S": true, "Num": true, "Truthy": true, "Print": true, "Add": true, "Sub": true, "Mul": true, "Div": true, "Mod": true, "Neg": true, "Eq": true, "Ne": true, "Lt": true, "Le": true, "Gt": true, "Ge": true, "Len": true, "Range": true, "ListOf": true, "ListLit": true, "Index": true, "Str": true, "Int": true, "Push": true, "DictOf": true, "SetIndex": true, "CallMethod": true},
-	"kotlin": {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
-	"swift":  {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
-	"c":      {"vmake": true, "vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniJoin": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniListLen": true, "uniIndexNum": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniThrow": true, "uniCallMethod": true},
-	"php":    {"uni_str": true, "uni_add": true},
-	"cpp":    {"vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
+	"typescript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true},
+	"javascript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true},
+	"go":         {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true, "uniPrint": true, "uniStr": true, "uniNum": true, "uniTruthy": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniIndex": true, "uniSetIndex": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniDict": true, "uniCallMethod": true, "uniAwait": true},
+	"rust":       {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "index": true, "setindex": true, "strv": true, "intv": true, "pushv": true, "uni_call_method": true},
+	"java":       {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "listOf": true, "index": true, "strv": true, "intv": true, "pushv": true, "dictOf": true, "setindex": true, "callMethod": true},
+	"csharp":     {"S": true, "Num": true, "Truthy": true, "Print": true, "Add": true, "Sub": true, "Mul": true, "Div": true, "Mod": true, "Neg": true, "Eq": true, "Ne": true, "Lt": true, "Le": true, "Gt": true, "Ge": true, "Len": true, "Range": true, "ListOf": true, "ListLit": true, "Index": true, "Str": true, "Int": true, "Push": true, "DictOf": true, "SetIndex": true, "CallMethod": true},
+	"kotlin":     {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
+	"swift":      {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
+	"c":          {"vmake": true, "vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniJoin": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniListLen": true, "uniIndexNum": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniThrow": true, "uniCallMethod": true},
+	"php":        {"uni_str": true, "uni_add": true},
+	"cpp":        {"vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
 }
 
 // 💡 detectGenerated は generate 出力のランタイム前置部を検出する
 func detectGenerated(lang, src string) bool {
 	markers := map[string][]string{
-		"rust":   {"enum V {", "fn printv("},
-		"java":   {"static Object printv", "static String s(Object"},
-		"csharp": {"static object Print(params", "static string S(object"},
-		"kotlin": {"fun uniPrint("},
-		"swift":  {"func uniPrint(", "typealias V = Any?"},
-		"c":      {"static V uniPrint(", "typedef struct V"},
-		"cpp":    {"static V uniPrint(", "struct V {"},
-		"php":    {"function uni_str("},
+		"rust":       {"enum V {", "fn printv("},
+		"java":       {"static Object printv", "static String s(Object"},
+		"csharp":     {"static object Print(params", "static string S(object"},
+		"kotlin":     {"fun uniPrint("},
+		"swift":      {"func uniPrint(", "typealias V = Any?"},
+		"c":          {"static V uniPrint(", "typedef struct V"},
+		"cpp":        {"static V uniPrint(", "struct V {"},
+		"php":        {"function uni_str("},
+		"typescript": {"function uniCheckType("},
+		"go":         {"func uniCheckType(", "func uniPrint("},
 	}
 	for _, m := range markers[lang] {
 		if strings.Contains(src, m) {
@@ -2142,12 +2166,22 @@ func (c *revCtx) prescanWrappers(lines []string) map[int]string {
 				if i >= mainIdx {
 					break
 				}
-				isWrapper := regexp.MustCompile(`^(?:public\s+|private\s+|internal\s+|final\s+|sealed\s+|abstract\s+)*class\s+\w+`).MatchString(t) ||
+				isWrapper := regexp.MustCompile(`^(?:public\s+|private\s+|internal\s+|final\s+|sealed\s+|abstract\s+)*class\s+(?:Main|Program)\b`).MatchString(t) ||
 					regexp.MustCompile(`^namespace\s+[\w.]+\s*\{`).MatchString(t)
-				if isWrapper && strings.Contains(t, "{") {
+				isClass := regexp.MustCompile(`^(?:public\s+|private\s+|internal\s+|final\s+|sealed\s+|abstract\s+)*class\s+\w+`).MatchString(t)
+				if strings.Contains(t, "{") {
 					end := blockEnd(lines, i)
-					if end > mainIdx {
+					if end > mainIdx && isWrapper {
 						c.skipLines[i] = true
+						c.skipLines[end] = true
+					} else if end > mainIdx && isClass {
+						// 💡 通常クラス内の main はクラスを閉じて本体を外へ出す
+						if prev, ok := rewrite[mainIdx]; ok && strings.TrimSpace(prev) != "" {
+							rewrite[mainIdx] = "}\n" + prev
+						} else {
+							rewrite[mainIdx] = "}"
+						}
+						delete(c.skipLines, mainIdx)
 						c.skipLines[end] = true
 					}
 				}
@@ -2206,6 +2240,125 @@ func (c *revCtx) prescanGeneratedTry(lines []string, rewrite map[int]string) {
 		return -1
 	}
 	for i, t := range trimmed {
+		// 💡 Go: func(){ defer finally; defer recover catch; body }()
+		if c.lang == "go" && t == "func() {" {
+			end := blockEnd(lines, i)
+			var fin, catch, body []string
+			catchVar := "_e"
+			j := i + 1
+			ok := false
+			for j < end && strings.HasPrefix(trimmed[j], "defer func() {") {
+				dend := blockEnd(lines, j)
+				seg := lines[j+1 : dend]
+				if strings.Contains(strings.Join(seg, "\n"), "recover()") {
+					for _, l := range seg {
+						lt := strings.TrimSpace(l)
+						if m := regexp.MustCompile(`^var\s+(\w+)\s+any\s*=\s*_r`).FindStringSubmatch(lt); m != nil {
+							catchVar = m[1]
+							continue
+						}
+						if strings.HasPrefix(lt, "if _r :=") || lt == "}" {
+							continue
+						}
+						catch = append(catch, l)
+					}
+				} else {
+					fin = seg
+				}
+				j = dend + 1
+				ok = true
+			}
+			if ok {
+				body = lines[j:end]
+				var out []string
+				out = append(out, "try {")
+				out = append(out, body...)
+				if catch != nil {
+					out = append(out, "} catch "+catchVar+" {")
+					out = append(out, catch...)
+				}
+				if fin != nil {
+					out = append(out, "} finally {")
+					out = append(out, fin...)
+				}
+				out = append(out, "}")
+				rewrite[i] = strings.Join(out, "\n")
+				for x := i + 1; x <= end; x++ {
+					c.skipLines[x] = true
+				}
+				continue
+			}
+		}
+		// 💡 Swift: do { defer { fin } do { body } catch ... }
+		if c.lang == "swift" && t == "do {" && i+1 < len(lines) && trimmed[i+1] == "defer {" {
+			end := blockEnd(lines, i)
+			dend := blockEnd(lines, i+1)
+			fin := lines[i+2 : dend]
+			inner := dend + 1
+			if inner < end && trimmed[inner] == "do {" {
+				iend := blockEnd(lines, inner)
+				var body, catch []string
+				catchVar := "_e"
+				mode := "body"
+				for x := inner + 1; x < iend; x++ {
+					lt := trimmed[x]
+					if strings.Contains(lt, "catch let _ex as UniThrow") {
+						mode = "catch"
+						continue
+					}
+					if lt == "} catch {" {
+						mode = "skip"
+						continue
+					}
+					if m := regexp.MustCompile(`^var\s+(\w+)\s*:\s*V\s*=\s*_ex\.value`).FindStringSubmatch(lt); m != nil {
+						catchVar = m[1]
+						continue
+					}
+					if strings.HasPrefix(lt, "var ") && strings.Contains(lt, "\\(error)") {
+						continue
+					}
+					switch mode {
+					case "body":
+						body = append(body, lines[x])
+					case "catch":
+						catch = append(catch, lines[x])
+					}
+				}
+				var out []string
+				out = append(out, "try {")
+				out = append(out, body...)
+				if catch != nil {
+					out = append(out, "} catch "+catchVar+" {")
+					out = append(out, catch...)
+				}
+				out = append(out, "} finally {")
+				out = append(out, fin...)
+				out = append(out, "}")
+				rewrite[i] = strings.Join(out, "\n")
+				for x := i + 1; x <= end; x++ {
+					c.skipLines[x] = true
+				}
+				continue
+			}
+		}
+		// 💡 Rust/C/C++: try/catch 直後の { ... } ブロックは finally
+		if (c.lang == "rust" || c.lang == "c" || c.lang == "cpp") && t == "{" && i > 0 {
+			// 💡 直前の意味のある行が catch ブロックの閉じである場合のみ
+			prev := ""
+			for x := i - 1; x >= 0; x-- {
+				if trimmed[x] != "" {
+					prev = trimmed[x]
+					break
+				}
+			}
+			if prev == "}" {
+				// 💡 生成コードでは finally ブロックとして扱う（手書きの裸ブロックも同様）
+				if c.generated {
+					rewrite[i] = "finally {"
+					continue
+				}
+			}
+		}
 		// 💡 Rust: catch_unwind 形式
 		if c.lang == "rust" && strings.Contains(t, "catch_unwind") {
 			rewrite[i] = "try {"
@@ -2416,6 +2569,18 @@ func braceToUni(lang, src string) (string, error) {
 		if content == "" {
 			continue
 		}
+		if strings.Contains(content, "\n") {
+			for _, part := range strings.Split(content, "\n") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				if err := c.processLine(part); err != nil {
+					return "", err
+				}
+			}
+			continue
+		}
 		if c.skipDepth >= 0 {
 			c.depth += braceDelta(content)
 			if c.depth <= c.skipDepth {
@@ -2554,7 +2719,7 @@ var (
 		regexp.MustCompile(`^@\w+(\(.*\))?$`),
 		regexp.MustCompile(`^#\[.*\]$`),
 	}
-	unsupportedStmtRe = regexp.MustCompile(`^(switch|goto|match|when|enum|interface|trait|protocol|extension|impl|struct|union|typedef|template|defer|guard|yield|synchronized|namespace|companion|sealed|abstract\s+class|data\s+class|record|event|delegate|operator|friend|asm|volatile|register|extern)\b`)
+	unsupportedStmtRe = regexp.MustCompile(`^(goto|enum|protocol|extension|union|typedef|template|defer|guard|yield|synchronized|namespace|companion|sealed|abstract\s+class|data\s+class|record|event|delegate|operator|friend|asm|volatile|register|extern)\b`)
 )
 
 // 💡 isPreludeLine は生成コードの前置部（ヘルパー定義等）か調べる
@@ -2599,7 +2764,7 @@ func (c *revCtx) isPreludeLine(content string) bool {
 			break
 		}
 	}
-	if name != "" && helperNames[c.lang][name] {
+	if name != "" && (helperNames[c.lang][name] || name == "uniTypeParts" || name == "uniTypeNameCompatible" || name == "uniCheckType" || name == "UniTypeParts" || name == "UniTypeNameCompatible" || name == "UniCheckType" || name == "uni_type_parts" || name == "uni_type_name_compatible" || name == "uni_check_type" || name == "uniActualType" || name == "uni_actual_type" || strings.HasPrefix(name, "uni_") || strings.HasPrefix(name, "uni") || strings.HasPrefix(name, "Uni")) {
 		return true
 	}
 	return false
@@ -2639,6 +2804,19 @@ func (c *revCtx) processLine(content string) error {
 		if c.depth <= 0 {
 			return c.errf("余分な } があります")
 		}
+		if len(c.switches) > 0 {
+			sw := c.switches[len(c.switches)-1]
+			if sw.started && c.depth == sw.depthBefore+2 {
+				c.closeBlock() // arm
+				c.switches[len(c.switches)-1].started = false
+				return nil
+			}
+			if c.depth == sw.depthBefore+1 {
+				c.switches = c.switches[:len(c.switches)-1]
+				c.closeBlock() // switch
+				return nil
+			}
+		}
 		c.closeBlock()
 		return nil
 	}
@@ -2649,7 +2827,10 @@ func (c *revCtx) processLine(content string) error {
 		return c.processCatch(content)
 	}
 	if strings.Contains(content, "finally") && (strings.HasPrefix(content, "}") || strings.HasPrefix(content, "finally")) {
-		return c.errf("finally は未対応です")
+		return c.processFinally(content)
+	}
+	if ok, err := c.processSwitch(content); ok || err != nil {
+		return err
 	}
 	if strings.HasPrefix(content, "} while") {
 		return c.errf("do-while は未対応です")
@@ -2705,6 +2886,182 @@ func (c *revCtx) processLine(content string) error {
 		return err
 	}
 	return c.processStmt(content)
+}
+
+// 💡 processFinally は } finally { / finally { を UniLang finally へ変換する
+func (c *revCtx) processFinally(content string) error {
+	rest := content
+	closed := false
+	if strings.HasPrefix(rest, "}") {
+		c.depth--
+		rest = strings.TrimSpace(rest[1:])
+		closed = true
+	}
+	if !strings.HasPrefix(rest, "finally") {
+		return c.errf("finally の形式が未対応です: %s", content)
+	}
+	tail := strings.TrimSpace(rest[len("finally"):])
+	if !strings.HasPrefix(tail, "{") {
+		return c.errf("finally の形式が未対応です: %s", content)
+	}
+	if closed {
+		c.emit("} finally {")
+	} else {
+		c.emit("finally {")
+	}
+	c.depth++
+	return c.processRest(strings.TrimSpace(tail[1:]))
+}
+
+// 💡 processSwitch は switch/match/when と case/default/arm を変換する
+func (c *revCtx) processSwitch(content string) (bool, error) {
+	// 💡 arm（switch 直下）
+	if len(c.switches) > 0 && c.depth == c.switches[len(c.switches)-1].depthBefore+1 {
+		if ok, err := c.processArm(content); ok || err != nil {
+			return ok, err
+		}
+	}
+	for _, kw := range []string{"switch", "match", "when"} {
+		if content == kw || strings.HasPrefix(content, kw+" ") || strings.HasPrefix(content, kw+"(") {
+			tail := strings.TrimSpace(content[len(kw):])
+			cond, body, err := c.splitCondBody(tail)
+			if err != nil {
+				return true, err
+			}
+			condUni, err := c.expr(cond)
+			if err != nil {
+				return true, err
+			}
+			c.switches = append(c.switches, revSwitch{depthBefore: c.depth})
+			c.emit("switch " + condUni + " {")
+			c.depth++
+			if strings.HasPrefix(body, "\x01") {
+				return true, c.errf("switch 本体がありません: %s", content)
+			}
+			return true, c.processRest(body)
+		}
+	}
+	// 💡 struct/impl/trait/interface は class として変換する
+	if m := regexp.MustCompile(`^(?:pub\s+|public\s+|private\s+|internal\s+|final\s+|open\s+|abstract\s+|data\s+|sealed\s+)*(?:struct|trait|interface)\s+(\w+)(<[^>]*>)?(?:\s*:\s*([\w,\s<>]+))?\s*\{(.*)$`).FindStringSubmatch(content); m != nil {
+		name := m[1]
+		header := "class " + name + m[2]
+		if m[3] != "" {
+			first := strings.TrimSpace(strings.Split(m[3], ",")[0])
+			first = regexp.MustCompile(`<.*>$`).ReplaceAllString(first, "")
+			if identRe.MatchString(first) {
+				header += " extends " + first
+			}
+		}
+		header += " {"
+		c.classStack = append(c.classStack, revClass{name: name, depthBefore: c.depth})
+		if c.classFields[name] == nil {
+			c.classFields[name] = map[string]bool{}
+		}
+		if c.classMethods[name] == nil {
+			c.classMethods[name] = map[string]bool{}
+		}
+		c.emit(header)
+		c.depth++
+		return true, c.processRest(m[4])
+	}
+	if m := regexp.MustCompile(`^impl(?:<[^>]*>)?\s+(?:[\w<>]+\s+for\s+)?(\w+)(?:<[^>]*>)?\s*\{(.*)$`).FindStringSubmatch(content); m != nil {
+		name := m[1]
+		c.classStack = append(c.classStack, revClass{name: name, depthBefore: c.depth})
+		if c.classFields[name] == nil {
+			c.classFields[name] = map[string]bool{}
+		}
+		if c.classMethods[name] == nil {
+			c.classMethods[name] = map[string]bool{}
+		}
+		c.emit("class " + name + " {")
+		c.depth++
+		return true, c.processRest(m[2])
+	}
+	return false, nil
+}
+
+// 💡 processArm は case/default/match arm を変換する
+func (c *revCtx) processArm(content string) (bool, error) {
+	var vals []string
+	def := false
+	rest := ""
+	if m := regexp.MustCompile(`^(?:case|when)\s+(.+?)\s*(?::|=>|->)?\s*(\{.*)?$`).FindStringSubmatch(content); m != nil && !strings.Contains(m[1], "=") {
+		rest = m[2]
+		for _, v := range splitTop(m[1], ',') {
+			v = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), ":"))
+			if v == "_" || v == "else" || v == "default" {
+				def = true
+				continue
+			}
+			uv, err := c.expr(v)
+			if err != nil {
+				return true, err
+			}
+			vals = append(vals, uv)
+		}
+	} else if m := regexp.MustCompile(`^(?:default|else|_)\s*(?::|=>|->)?\s*(\{.*)?$`).FindStringSubmatch(content); m != nil {
+		def = true
+		rest = m[1]
+	} else if idx := strings.Index(content, "=>"); idx > 0 {
+		pat := strings.TrimSpace(content[:idx])
+		rest = strings.TrimSpace(content[idx+2:])
+		for _, v := range splitTop(pat, '|') {
+			v = strings.TrimSpace(v)
+			if v == "_" {
+				def = true
+				continue
+			}
+			uv, err := c.expr(v)
+			if err != nil {
+				return true, err
+			}
+			vals = append(vals, uv)
+		}
+		if !strings.HasPrefix(rest, "{") {
+			// 💡 arm 本体が単一式
+			stmt := strings.TrimSuffix(rest, ",")
+			rest = "{ " + stmt + " }"
+		}
+	} else if idx := strings.Index(content, "->"); idx > 0 && c.lang == "kotlin" {
+		pat := strings.TrimSpace(content[:idx])
+		rest = strings.TrimSpace(content[idx+2:])
+		if pat == "else" {
+			def = true
+		} else {
+			for _, v := range splitTop(pat, ',') {
+				uv, err := c.expr(strings.TrimSpace(v))
+				if err != nil {
+					return true, err
+				}
+				vals = append(vals, uv)
+			}
+		}
+		if !strings.HasPrefix(rest, "{") {
+			rest = "{ " + strings.TrimSuffix(rest, ",") + " }"
+		}
+	} else {
+		return false, nil
+	}
+	sw := &c.switches[len(c.switches)-1]
+	if sw.started {
+		c.closeBlock()
+		sw = &c.switches[len(c.switches)-1]
+	}
+	if def && len(vals) == 0 {
+		c.emit("default {")
+	} else {
+		c.emit("case " + strings.Join(vals, ", ") + " {")
+	}
+	c.depth++
+	sw.started = true
+	rest = strings.TrimSpace(rest)
+	if strings.HasPrefix(rest, "{") {
+		return true, c.processRest(strings.TrimSpace(rest[1:]))
+	}
+	if rest != "" {
+		return true, c.processLine(rest)
+	}
+	return true, nil
 }
 
 // 💡 processElse は else / else if を処理する
@@ -3027,9 +3384,7 @@ func (c *revCtx) processFn(content string) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	if h.isStatic && c.inClassDirect() {
-		return true, c.errf("静的メソッドは未対応です: %s", content)
-	}
+
 	if h.name == "_proto" {
 		return true, nil
 	}
@@ -3054,6 +3409,9 @@ func (c *revCtx) processFn(content string) (bool, error) {
 	prefix := "fn "
 	if h.async {
 		prefix = "async fn "
+	}
+	if h.isStatic && c.inClassDirect() {
+		prefix = "static " + prefix
 	}
 	header := prefix + name + h.typeParams + "(" + strings.Join(params, ", ") + ") {"
 	if h.singleExpr != "" {
@@ -3530,8 +3888,9 @@ func (c *revCtx) processField(content string) (bool, error) {
 	isField := false
 	switch c.lang {
 	case "typescript":
-		isField = regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)*\w+\??\s*:\s*[\w<>\[\]| ]+$`).MatchString(s) ||
-			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)+\w+(\s*:\s*[\w<>\[\]| ]+)?$`).MatchString(s)
+		isField = regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)*\w+[?!]?\s*:\s*[\w<>\[\]| ]+$`).MatchString(s) ||
+			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)+\w+(\s*:\s*[\w<>\[\]| ]+)?$`).MatchString(s) ||
+			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)*\w+\??\s*(?::\s*[\w<>\[\]| ]+)?\s*=\s*.+$`).MatchString(s)
 	case "php":
 		isField = regexp.MustCompile(`^(?:public|private|protected|var)(?:\s+\??[\w|]+)?\s+\$\w+$`).MatchString(s)
 	case "kotlin":
@@ -3540,6 +3899,8 @@ func (c *revCtx) processField(content string) (bool, error) {
 		isField = regexp.MustCompile(`^(?:public\s+|private\s+|internal\s+|fileprivate\s+|final\s+|lazy\s+)*(?:var|let)\s+\w+\s*:\s*[\w<>\[\], ?]+$`).MatchString(s)
 	case "java", "csharp", "cpp":
 		isField = regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|internal\s+|final\s+|const\s+|volatile\s+|transient\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s+\w+$`).MatchString(s)
+	case "rust":
+		isField = regexp.MustCompile(`^(?:pub\s+)?\w+\s*:\s*[\w<>\[\], &]+$`).MatchString(s)
 	}
 	if isField {
 		if len(c.classStack) > 0 {
@@ -3551,8 +3912,17 @@ func (c *revCtx) processField(content string) (bool, error) {
 				c.classFields[cls][fname] = true
 			}
 		}
-		if hasInit {
-			return true, c.errf("フィールド初期化子は未対応です（init へ移してください）: %s", content)
+		if fname := extractFieldName(s); fname != "" {
+			if hasInit {
+				init := strings.TrimSpace(s[strings.Index(s, "=")+1:])
+				v, err := c.expr(init)
+				if err != nil {
+					return true, err
+				}
+				c.emit("let " + fname + " = " + v)
+			} else {
+				c.emit("let " + fname)
+			}
 		}
 		return true, nil
 	}
@@ -3577,7 +3947,7 @@ func extractFieldName(s string) string {
 	if idx := strings.Index(s, ":"); idx >= 0 {
 		fields := strings.Fields(s[:idx])
 		if len(fields) > 0 {
-			return fields[len(fields)-1]
+			return strings.TrimRight(fields[len(fields)-1], "!?")
 		}
 	}
 	fields := strings.Fields(s)
@@ -3685,6 +4055,29 @@ func (c *revCtx) emitDecl(name, rhs string) error {
 	if strings.TrimSpace(rhs) == "" {
 		c.emit("let " + name + " = null")
 		return nil
+	}
+	// 💡 Rust struct リテラル Point { x: 3 } → Point() + フィールド代入
+	if c.lang == "rust" {
+		if m := regexp.MustCompile(`^(\w+)\s*\{(.*)\}$`).FindStringSubmatch(strings.TrimSpace(rhs)); m != nil && strings.Contains(m[2], ":") {
+			c.trackVarClass(name, m[1]+"()")
+			c.emit("let " + name + " = " + m[1] + "()")
+			for _, part := range splitTop(m[2], ',') {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				kv := strings.SplitN(part, ":", 2)
+				if len(kv) != 2 {
+					return c.errf("struct リテラルの形式が未対応です: %s", rhs)
+				}
+				v, err := c.expr(strings.TrimSpace(kv[1]))
+				if err != nil {
+					return err
+				}
+				c.emit(name + "." + strings.TrimSpace(kv[0]) + " = " + v)
+			}
+			return nil
+		}
 	}
 	v, err := c.declRHS(rhs)
 	if err != nil {
@@ -4042,13 +4435,16 @@ func rubyToUni(src string) (string, error) {
 		if content == "" {
 			continue
 		}
-		for _, u := range []string{"require", "require_relative", "include ", "extend ", "module ", "case ", "lambda", "proc", "yield", "attr_reader", "attr_writer", "private", "protected", "public", "alias ", "undef ", "BEGIN", "END"} {
+		for _, u := range []string{"require", "require_relative", "include ", "extend ", "module ", "lambda", "proc", "yield", "attr_reader", "attr_writer", "private", "protected", "public", "alias ", "undef ", "BEGIN", "END"} {
 			if strings.HasPrefix(content, u) {
-				if u == "attr_reader" || u == "attr_writer" {
+				if u == "attr_reader" || u == "attr_writer" || u == "private" || u == "protected" || u == "public" {
 					break
 				}
 				return "", c.errf("%s は未対応です", strings.TrimSpace(u))
 			}
+		}
+		if regexp.MustCompile(`^(?:private|protected|public)\s*:`).MatchString(content) || content == "private" || content == "protected" || content == "public" {
+			continue
 		}
 		if strings.HasPrefix(content, "attr_accessor") || strings.HasPrefix(content, "attr_reader") || strings.HasPrefix(content, "attr_writer") {
 			continue
@@ -4073,6 +4469,10 @@ func rubyToUni(src string) (string, error) {
 			if len(stack) == 0 {
 				return "", c.errf("余分な end があります")
 			}
+			if stack[len(stack)-1].kind == "when" {
+				stack = stack[:len(stack)-1]
+				c.closeBlock()
+			}
 			stack = stack[:len(stack)-1]
 			c.closeBlock()
 		case regexp.MustCompile(`^class\s+(\w+)(?:\s*<\s*(\w+))?$`).MatchString(content):
@@ -4085,13 +4485,13 @@ func rubyToUni(src string) (string, error) {
 			c.emit(header + " {")
 			c.depth++
 			stack = append(stack, frame{"class"})
-		case regexp.MustCompile(`^def\s+(\w+)(?:\((.*)\))?$`).MatchString(content):
-			m := regexp.MustCompile(`^def\s+(\w+)(?:\((.*)\))?$`).FindStringSubmatch(content)
-			name := m[1]
+		case regexp.MustCompile(`^def\s+(?:self\.)?(\w+)(?:\((.*)\))?$`).MatchString(content):
+			m := regexp.MustCompile(`^def\s+(self\.)?(\w+)(?:\((.*)\))?$`).FindStringSubmatch(content)
+			name := m[2]
 			if name == "initialize" {
 				name = "init"
 			}
-			params, err := c.parseParamsRuby(m[2])
+			params, err := c.parseParamsRuby(m[3])
 			if err != nil {
 				return "", err
 			}
@@ -4102,7 +4502,11 @@ func rubyToUni(src string) (string, error) {
 				}
 				c.classMethods[cls][name] = true
 			}
-			c.openBlock("fn "+name+"("+strings.Join(params, ", ")+") {", nil)
+			prefix := "fn "
+			if m[1] != "" && len(c.classStack) > 0 {
+				prefix = "static fn "
+			}
+			c.openBlock(prefix+name+"("+strings.Join(params, ", ")+") {", nil)
 			stack = append(stack, frame{"def"})
 		case strings.HasPrefix(content, "def "):
 			return "", c.errf("メソッド定義の形式が未対応です: %s", content)
@@ -4132,9 +4536,19 @@ func rubyToUni(src string) (string, error) {
 			c.emit("} else if " + v + " {")
 			c.depth++
 		case content == "else":
-			c.depth--
-			c.emit("} else {")
-			c.depth++
+			if len(stack) > 0 && (stack[len(stack)-1].kind == "when" || stack[len(stack)-1].kind == "case") {
+				if stack[len(stack)-1].kind == "when" {
+					c.depth--
+					c.emit("}")
+					stack = stack[:len(stack)-1]
+				}
+				c.openBlock("default {", nil)
+				stack = append(stack, frame{"when"})
+			} else {
+				c.depth--
+				c.emit("} else {")
+				c.depth++
+			}
 		case regexp.MustCompile(`^while\s+(.+)$`).MatchString(content):
 			cond := regexp.MustCompile(`^while\s+(.+)$`).FindStringSubmatch(content)[1]
 			v, err := c.expr(cond)
@@ -4191,7 +4605,34 @@ func rubyToUni(src string) (string, error) {
 			c.depth++
 			c.declared[varName] = true
 		case content == "ensure":
-			return "", c.errf("ensure は未対応です")
+			c.depth--
+			c.emit("} finally {")
+			c.depth++
+		case strings.HasPrefix(content, "case "):
+			subj := strings.TrimSpace(strings.TrimPrefix(content, "case "))
+			v, err := c.expr(subj)
+			if err != nil {
+				return "", err
+			}
+			c.openBlock("switch "+v+" {", nil)
+			stack = append(stack, frame{"case"})
+		case strings.HasPrefix(content, "when "):
+			vals := strings.TrimSpace(strings.TrimPrefix(content, "when "))
+			var out []string
+			for _, part := range splitTop(vals, ',') {
+				v, err := c.expr(strings.TrimSpace(part))
+				if err != nil {
+					return "", err
+				}
+				out = append(out, v)
+			}
+			if len(stack) > 0 && stack[len(stack)-1].kind == "when" {
+				c.depth--
+				c.emit("}")
+				stack = stack[:len(stack)-1]
+			}
+			c.openBlock("case "+strings.Join(out, ", ")+" {", nil)
+			stack = append(stack, frame{"when"})
 		case strings.HasPrefix(content, "raise"):
 			rest := strings.TrimSpace(strings.TrimPrefix(content, "raise"))
 			if rest == "" {
@@ -4260,6 +4701,11 @@ func (c *revCtx) rangeExprRuby(iter string) (string, bool, error) {
 // 💡 rubyStmt は Ruby の単文を処理する
 func (c *revCtx) rubyStmt(content string, lines []string, idx int) error {
 	s := content
+	if len(c.classStack) > 0 {
+		if m := regexp.MustCompile(`^(_uni_\w+)\((.*)\)$`).FindStringSubmatch(s); m != nil {
+			s = "this." + m[1] + "(" + m[2] + ")"
+		}
+	}
 	// 💡 生成形 e = _ex.message は catch 変数へ吸収済みとして落とす
 	if m := regexp.MustCompile(`^(\w+)\s*=\s*_ex\.message$`).FindStringSubmatch(s); m != nil {
 		// 💡 直前の catch _ex を catch e へ書き換える

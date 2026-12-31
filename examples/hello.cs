@@ -34,6 +34,137 @@ class Program {
     static object Push(object a, object b) { var o = new List<object>(ListOf(a)); o.Add(b); return o; }
     static object DictOf(params object[] kv) { var m = new Dictionary<string, object>(); for (int i = 0; i + 1 < kv.Length; i += 2) m[S(kv[i])] = kv[i + 1]; return m; }
     static void SetIndex(object a, object i, object v) { if (a is List<object>) ((List<object>)a)[(int)Num(i)] = v; else if (a is Dictionary<string, object>) ((Dictionary<string, object>)a)[S(i)] = v; }
+    static string[] UniTypeParts(string t) {
+        int i = t.IndexOf('<');
+        if (i < 0 || !t.EndsWith(">")) return new string[]{t};
+        string inner = t.Substring(i + 1, t.Length - i - 2);
+        var args = new List<string>();
+        int depth = 0;
+        int start = 0;
+        for (int j = 0; j < inner.Length; j++) {
+            char c = inner[j];
+            if (c == '<') depth++;
+            else if (c == '>') depth--;
+            else if (c == ',' && depth == 0) {
+                args.Add(inner.Substring(start, j - start).Trim());
+                start = j + 1;
+            }
+        }
+        args.Add(inner.Substring(start).Trim());
+        var outList = new List<string>();
+        outList.Add(t.Substring(0, i));
+        outList.AddRange(args);
+        return outList.ToArray();
+    }
+    static string UniActualType(object v) {
+        if (v == null) return "null";
+        if (v is bool) return "bool";
+        if (v is double) return Num(v) == Math.Floor(Num(v)) ? "int" : "float";
+        if (v is string) return "string";
+        if (v is List<object>) return "list";
+        if (v is Dictionary<string, object>) {
+            var m = (Dictionary<string, object>)v;
+            object cls;
+            if (m.TryGetValue("__class", out cls) && cls is string) {
+                object tags;
+                if (m.TryGetValue("__typeArgs", out tags) && tags is List<object> && ((List<object>)tags).Count > 0) {
+                    var parts = new List<string>();
+                    foreach (var tag in (List<object>)tags) parts.Add(S(tag));
+                    return cls + "<" + string.Join(",", parts) + ">";
+                }
+                return (string)cls;
+            }
+            return "dict";
+        }
+        return v.GetType().Name;
+    }
+    static bool UniTypeNameCompatible(string want, string got) {
+        if (want == got || want == "unknown" || got == "unknown" || want == "any" || got == "any") return true;
+        if (want == "float" && got == "int") return true;
+        string[] wp = UniTypeParts(want);
+        string[] gp = UniTypeParts(got);
+        if (wp[0] != gp[0] || wp.Length != gp.Length) return false;
+        for (int i = 1; i < wp.Length; i++) {
+            if (!UniTypeNameCompatible(wp[i], gp[i])) return false;
+        }
+        return true;
+    }
+    static object uniCheckType(object v, object wantObj, object allowedObj) {
+        string want = S(wantObj);
+        string allowed = S(allowedObj);
+        string[] parts = UniTypeParts(want);
+        string baseName = parts[0];
+        bool ok = true;
+        switch (baseName) {
+            case "any":
+            case "unknown":
+                return v;
+            case "int":
+                ok = v is double && Num(v) == Math.Floor(Num(v));
+                break;
+            case "float":
+                ok = v is double;
+                break;
+            case "string":
+                ok = v is string;
+                break;
+            case "bool":
+                ok = v is bool;
+                break;
+            case "null":
+            case "void":
+                ok = v == null;
+                break;
+            case "list":
+                ok = v is List<object>;
+                if (ok && parts.Length > 1) {
+                    foreach (var e in (List<object>)v) uniCheckType(e, parts[1], "");
+                }
+                break;
+            case "dict":
+                ok = v is Dictionary<string, object>;
+                if (ok && parts.Length > 2) {
+                    foreach (var kv in (Dictionary<string, object>)v) {
+                        if (kv.Key == "__class" || kv.Key == "__typeArgs") continue;
+                        uniCheckType(kv.Value, parts[2], "");
+                    }
+                }
+                break;
+            default: {
+                if (allowed.Length == 0) return v;
+                ok = v is Dictionary<string, object>;
+                if (ok) {
+                    var m = (Dictionary<string, object>)v;
+                    object clsObj;
+                    string cls = m.TryGetValue("__class", out clsObj) ? S(clsObj) : "";
+                    ok = false;
+                    foreach (string name in allowed.Split(',')) {
+                        if (cls == name) ok = true;
+                    }
+                    if (ok && parts.Length > 1) {
+                        object tags;
+                        if (m.TryGetValue("__typeArgs", out tags) && tags is List<object>) {
+                            var tagList = (List<object>)tags;
+                            if (tagList.Count != parts.Length - 1) {
+                                ok = false;
+                            } else {
+                                for (int i = 0; i < tagList.Count; i++) {
+                                    if (!UniTypeNameCompatible(parts[i + 1], S(tagList[i]))) ok = false;
+                                }
+                            }
+                        } else {
+                            var tagList = new List<object>();
+                            for (int i = 1; i < parts.Length; i++) tagList.Add(parts[i]);
+                            m["__typeArgs"] = tagList;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if (!ok) throw new Exception("型検査エラー: 期待 " + want + "、実際 " + UniActualType(v));
+        return v;
+    }
 static object total(object xs) {
     object sum = 0.0;
     foreach (object x in ListOf(xs)) {

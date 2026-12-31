@@ -7,7 +7,12 @@ use crate::lower::{
     native_flat_classes, private_member_name, resolve_static_field, resolve_static_method,
     FieldOrigin, MethodOrigin,
 };
+use crate::checkhelpers::{GO_CHECK_HELPER, TS_CHECK_HELPER};
+use crate::gencheck::add_runtime_checks;
+use crate::genruntime::{build_typed_info, FnSig, TypedInfo};
 use crate::prelude::GO_PRELUDE;
+use crate::runtimecheck::type_contains_param;
+use crate::typecheck::{normalize_type, type_base_args, type_param_set};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -23,6 +28,13 @@ struct Gen {
     cur_static: bool,
     // 💡 flat は生成中クラスが平坦化生成かどうか（super 直接解決用）
     flat: bool,
+    // 💡 info は型情報・検査挿入の解析結果（静的型付けターゲットのみ）
+    info: Option<TypedInfo>,
+    // 💡 vars は型付け済み変数の型（Go/TypeScript 自然型付け用）
+    vars: HashMap<String, String>,
+    qual: String,
+    type_params: Vec<String>,
+    return_type: String,
 }
 
 impl Gen {
@@ -44,6 +56,18 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
         }
         _ => {}
     }
+    // 💡 静的型付けターゲットでは型情報解析と実行時検査挿入を行う
+    let mut info: Option<TypedInfo> = None;
+    let mut owned_prog: Option<Program> = None;
+    if matches!(
+        target,
+        "go" | "typescript" | "rust" | "java" | "csharp" | "kotlin" | "swift" | "c" | "cpp"
+    ) {
+        let mut built = build_typed_info(prog);
+        owned_prog = Some(add_runtime_checks(prog, &mut built).0);
+        info = Some(built);
+    }
+    let prog: &Program = owned_prog.as_ref().unwrap_or(prog);
     let mut g = Gen {
         target: target.to_string(),
         sb: String::new(),
@@ -53,6 +77,11 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
         cur_defining: None,
         cur_static: false,
         flat: false,
+        info,
+        vars: HashMap::new(),
+        qual: String::new(),
+        type_params: Vec::new(),
+        return_type: String::new(),
     };
     match target {
         "python" | "javascript" | "typescript" | "ruby" | "php" => {
@@ -64,6 +93,9 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
             if target == "php" {
                 g.line("<?php");
                 g.sb.push_str(PHP_PRELUDE);
+            }
+            if target == "typescript" {
+                g.sb.push_str(TS_CHECK_HELPER);
             }
             // 💡 Ruby/PHP は遅延実行タスクのヘルパーを同梱する
             if has_async(prog) && target == "ruby" {
@@ -118,8 +150,9 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
             let classes = effective_classes(prog);
             let prog = lower_classes(prog);
             g.sb.push_str(GO_PRELUDE);
+            g.sb.push_str(GO_CHECK_HELPER);
             if !classes.is_empty() {
-                g.sb.push_str(&go_dispatch(&classes));
+                g.sb.push_str(&go_dispatch(&classes, g.info.as_ref()));
             }
             let mut fns: Vec<Rc<FnDecl>> = Vec::new();
             for s in &prog.stmts {
@@ -161,10 +194,10 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
             g.line("}");
         }
         "rust" | "java" | "csharp" => {
-            return crate::typed::generate_typed(prog, target);
+            return crate::typed::generate_typed(prog, target, g.info.as_ref());
         }
         "kotlin" | "swift" | "c" | "cpp" => {
-            return crate::gen2::generate_gen2(prog, target);
+            return crate::gen2::generate_gen2(prog, target, g.info.as_ref());
         }
         _ => {
             return Err(format!("未対応の変換先です: {}", target));
@@ -394,7 +427,7 @@ fn arg_suffix(args: &[String]) -> String {
 }
 
 // 💡 goDispatch は lowering したクラスのメソッドディスパッチを生成する
-fn go_dispatch(classes: &[Rc<ClassDecl>]) -> String {
+fn go_dispatch(classes: &[Rc<ClassDecl>], info: Option<&TypedInfo>) -> String {
     let mut sb = String::new();
     sb.push_str("func uniCallMethod(obj any, name string, args ...any) any {\n");
     sb.push_str("    m, _ := obj.(map[string]any)\n");
@@ -404,14 +437,30 @@ fn go_dispatch(classes: &[Rc<ClassDecl>]) -> String {
             if m.name == "init" {
                 continue;
             }
-            let mut call_args = vec!["obj".to_string()];
+            let sig = info
+                .map(|info| info.method_signature(c, m, "go"))
+                .unwrap_or_default();
+            let mut call_args = vec![cast_go_expr("obj", &sig_param(&sig, 0), &sig.type_params)];
             for i in 0..m.params.len() {
-                call_args.push(format!("args[{}]", i));
+                let typed = sig_param(&sig, i + 1);
+                let mut arg = format!("args[{}]", i);
+                if !typed.is_empty()
+                    && !type_contains_param(&typed, &type_param_set(&sig.type_params))
+                {
+                    arg = cast_go_expr(&arg, &typed, &sig.type_params);
+                }
+                call_args.push(arg);
             }
+            let instantiation = if sig.type_params.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", vec!["any"; sig.type_params.len()].join(", "))
+            };
             sb.push_str(&format!(
-                "    case {}:\n        return {}({})\n",
+                "    case {}:\n        return {}{}({})\n",
                 quote(&format!("{}.{}", c.name, m.name)),
                 format!("{}_{}", c.name, m.name),
+                instantiation,
                 call_args.join(", ")
             ));
         }
@@ -595,18 +644,54 @@ impl Gen {
     // 💡 stmt_inner は文の実体を出力する
     fn stmt_inner(&mut self, s: &Node) -> Result<(), String> {
         match s {
-            Node::Let { name, val, .. } => {
+            Node::Let {
+                name,
+                val,
+                type_: type_annot,
+                global,
+                ..
+            } => {
                 let v = self.expr(val)?;
+                let typed = self.typed_let_type(name, type_annot, *global);
+                if !typed.is_empty() {
+                    self.vars.insert(name.clone(), typed.clone());
+                } else {
+                    self.vars.remove(name);
+                }
                 match self.target.as_str() {
                     "javascript" => self.line(&format!("let {} = {};", name, v)),
-                    "typescript" => self.line(&format!("let {}: any = {};", name, v)),
-                    "go" => self.line(&format!("var {} any = {}", name, v)),
+                    "typescript" => {
+                        let ts = if typed.is_empty() {
+                            "any".to_string()
+                        } else {
+                            ts_type_name(&typed)
+                        };
+                        self.line(&format!("let {}: {} = {};", name, ts, v))
+                    }
+                    "go" => {
+                        if !typed.is_empty() {
+                            let converted = self.convert_go(val, &v, &typed);
+                            let gt = go_type_name(&typed, &self.type_params);
+                            self.line(&format!("var {} {} = {}", name, gt, converted));
+                        } else {
+                            self.line(&format!("var {} any = {}", name, v));
+                        }
+                    }
                     "php" => self.line(&format!("${} = {};", name, v)),
                     _ => self.line(&format!("{} = {}", name, v)),
                 }
             }
             Node::Assign { target, val } => {
-                let v = self.expr(val)?;
+                let mut v = self.expr(val)?;
+                if self.target == "go" {
+                    if let Node::Ident(id) = target.as_ref() {
+                        if let Some(typed) = self.vars.get(id).cloned() {
+                            if !typed.is_empty() {
+                                v = self.convert_go(val, &v, &typed);
+                            }
+                        }
+                    }
+                }
                 // 💡 静的フィールド・private フィールドへの代入は定義クラス側へつなぐ
                 if self.target != "go" {
                     if let Node::Member { obj, name } = target.as_ref() {
@@ -750,30 +835,89 @@ impl Gen {
                 }
             }
             Node::For { var, iter, body } => {
-                let iter = self.expr(iter)?;
+                let iter_expr = self.expr(iter)?;
                 match self.target.as_str() {
                     "python" => {
-                        self.line(&format!("for {} in {}:", var, iter));
+                        self.line(&format!("for {} in {}:", var, iter_expr));
                         return self.block(body);
                     }
                     "ruby" => {
-                        self.line(&format!("for {} in {}", var, iter));
+                        self.line(&format!("for {} in {}", var, iter_expr));
                         self.block(body)?;
                         self.line("end");
                     }
                     "php" => {
-                        self.line(&format!("foreach ({} as ${}) {{", iter, var));
+                        self.line(&format!("foreach ({} as ${}) {{", iter_expr, var));
                         self.block(body)?;
                         self.line("}");
                     }
                     "go" => {
-                        self.line(&format!("for _, {} := range uniList({}) {{", var, iter));
+                        let elem_typed = match &self.info {
+                            Some(info) => {
+                                info.local_type_for(&self.qual, var, "go", &self.type_params)
+                            }
+                            None => String::new(),
+                        };
+                        let old_var = self.vars.get(var).cloned();
+                        if !elem_typed.is_empty() {
+                            self.line(&format!(
+                                "for _, _item := range uniList({}) {{",
+                                iter_expr
+                            ));
+                            self.indent += 1;
+                            let converted = cast_go_expr("_item", &elem_typed, &self.type_params);
+                            let gt = go_type_name(&elem_typed, &self.type_params);
+                            self.line(&format!("var {} {} = {}", var, gt, converted));
+                            self.indent -= 1;
+                            self.vars.insert(var.clone(), elem_typed.clone());
+                            self.block(body)?;
+                            self.line("}");
+                        } else {
+                            self.vars.remove(var);
+                            self.line(&format!(
+                                "for _, {} := range uniList({}) {{",
+                                var, iter_expr
+                            ));
+                            self.block(body)?;
+                            self.line("}");
+                        }
+                        match old_var {
+                            Some(old) => {
+                                self.vars.insert(var.clone(), old);
+                            }
+                            None => {
+                                self.vars.remove(var);
+                            }
+                        }
+                    }
+                    "typescript" => {
+                        let old_var = self.vars.get(var).cloned();
+                        let elem_typed = match &self.info {
+                            Some(info) => {
+                                info.local_type_for(&self.qual, var, "typescript", &self.type_params)
+                            }
+                            None => String::new(),
+                        };
+                        if !elem_typed.is_empty() {
+                            self.vars.insert(var.clone(), elem_typed);
+                        } else {
+                            self.vars.remove(var);
+                        }
+                        self.line(&format!("for (let {} of {}) {{", var, iter_expr));
                         self.block(body)?;
                         self.line("}");
+                        match old_var {
+                            Some(old) => {
+                                self.vars.insert(var.clone(), old);
+                            }
+                            None => {
+                                self.vars.remove(var);
+                            }
+                        }
                     }
                     _ => {
                         let kw = "let";
-                        self.line(&format!("for ({} {} of {}) {{", kw, var, iter));
+                        self.line(&format!("for ({} {} of {}) {{", kw, var, iter_expr));
                         self.block(body)?;
                         self.line("}");
                     }
@@ -784,10 +928,15 @@ impl Gen {
             }
             Node::Return { val } => {
                 // 💡 値なし return は Go版で Null として扱われる
-                let v = match val {
+                let mut v = match val {
                     Some(val) => self.expr(val)?,
                     None => self.expr(&Node::Null)?,
                 };
+                if self.target == "go" && !self.return_type.is_empty() {
+                    let node = val.as_deref().cloned().unwrap_or(Node::Null);
+                    let rt = self.return_type.clone();
+                    v = self.convert_go(&node, &v, &rt);
+                }
                 let semi = if !matches!(self.target.as_str(), "python" | "ruby" | "go") {
                     ";"
                 } else {
@@ -833,8 +982,10 @@ impl Gen {
                 body,
                 catch_var,
                 catch,
+                finally,
+                has_catch,
             } => {
-                return self.try_stmt(body, catch_var, catch);
+                return self.try_stmt(body, catch_var, catch, finally, *has_catch);
             }
             _ => {
                 return Err(format!("変換未対応の構文です: {}", node_type_name(s)));
@@ -877,12 +1028,64 @@ impl Gen {
                 self.line("}");
             }
             "go" => {
-                let params: Vec<String> = n.params.iter().map(|p| format!("{} any", p)).collect();
+                let sig = match &self.info {
+                    Some(info) => info.signature_for(n, "go"),
+                    None => FnSig::default(),
+                };
+                let params: Vec<String> = n
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let typed = sig_param(&sig, i);
+                        if typed.is_empty() {
+                            format!("{} any", p)
+                        } else {
+                            format!("{} {}", p, go_type_name(&typed, &sig.type_params))
+                        }
+                    })
+                    .collect();
+                let tp = if sig.type_params.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<String> =
+                        sig.type_params.iter().map(|t| format!("{} any", t)).collect();
+                    format!("[{}]", parts.join(", "))
+                };
+                let ret_type = if sig.return_type.is_empty() {
+                    "any".to_string()
+                } else {
+                    go_type_name(&sig.return_type, &sig.type_params)
+                };
+                let saved = (
+                    self.vars.clone(),
+                    self.qual.clone(),
+                    self.type_params.clone(),
+                    self.return_type.clone(),
+                );
+                self.vars = saved.0.clone();
+                for (i, p) in n.params.iter().enumerate() {
+                    let typed = sig_param(&sig, i);
+                    if !typed.is_empty() {
+                        self.vars.insert(p.clone(), typed);
+                    } else {
+                        self.vars.remove(p);
+                    }
+                }
+                self.qual = sig.qual.clone();
+                self.type_params = sig.type_params.clone();
+                self.return_type = if n.async_ {
+                    String::new()
+                } else {
+                    sig.return_type.clone()
+                };
+                let result = (|| -> Result<(), String> {
                 if n.async_ {
                     // 💡 async は chan any を返す goroutine へ lowering する
                     self.line(&format!(
-                        "func {}({}) chan any {{",
+                        "func {}{}({}) chan any {{",
                         n.name,
+                        tp,
                         params.join(", ")
                     ));
                     self.indent += 1;
@@ -900,33 +1103,96 @@ impl Gen {
                     self.line("}");
                     return Ok(());
                 }
-                self.line(&format!("func {}({}) any {{", n.name, params.join(", ")));
+                self.line(&format!(
+                    "func {}{}({}) {} {{",
+                    n.name,
+                    tp,
+                    params.join(", "),
+                    ret_type
+                ));
                 self.block(&n.body)?;
                 if !ends_with_return(&n.body) {
                     self.line("    return nil");
                 }
                 self.line("}");
+                Ok(())
+                })();
+                self.vars = saved.0;
+                self.qual = saved.1;
+                self.type_params = saved.2;
+                self.return_type = saved.3;
+                result?;
             }
             "typescript" => {
-                let params: Vec<String> = n.params.iter().map(|p| format!("{}: any", p)).collect();
-                let tp = if n.type_params.is_empty() {
+                let sig = match &self.info {
+                    Some(info) => info.signature_for(n, "typescript"),
+                    None => FnSig::default(),
+                };
+                let params: Vec<String> = n
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let typed = sig_param(&sig, i);
+                        if typed.is_empty() {
+                            format!("{}: any", p)
+                        } else {
+                            format!("{}: {}", p, ts_type_name(&typed))
+                        }
+                    })
+                    .collect();
+                let tp = if sig.type_params.is_empty() {
                     String::new()
                 } else {
-                    format!("<{}>", n.type_params.join(", "))
+                    format!("<{}>", sig.type_params.join(", "))
                 };
                 let prefix = if n.async_ {
                     "async function "
                 } else {
                     "function "
                 };
+                let ret = if sig.return_type.is_empty() {
+                    "any".to_string()
+                } else {
+                    ts_type_name(&sig.return_type)
+                };
+                let ret = if n.async_ {
+                    format!("Promise<{}>", ret)
+                } else {
+                    ret
+                };
+                let saved = (
+                    self.vars.clone(),
+                    self.qual.clone(),
+                    self.type_params.clone(),
+                    self.return_type.clone(),
+                );
+                self.vars = saved.0.clone();
+                for (i, p) in n.params.iter().enumerate() {
+                    let typed = sig_param(&sig, i);
+                    if !typed.is_empty() {
+                        self.vars.insert(p.clone(), typed);
+                    } else {
+                        self.vars.remove(p);
+                    }
+                }
+                self.qual = sig.qual.clone();
+                self.type_params = sig.type_params.clone();
+                self.return_type = sig.return_type.clone();
                 self.line(&format!(
-                    "{}{}{}({}): any {{",
+                    "{}{}{}({}): {} {{",
                     prefix,
                     n.name,
                     tp,
-                    params.join(", ")
+                    params.join(", "),
+                    ret
                 ));
-                self.block(&n.body)?;
+                let result = self.block(&n.body);
+                self.vars = saved.0;
+                self.qual = saved.1;
+                self.type_params = saved.2;
+                self.return_type = saved.3;
+                result?;
                 self.line("}");
             }
             _ => {
@@ -1124,6 +1390,15 @@ impl Gen {
             "javascript" | "typescript" => {
                 let ext = if n.parent.is_empty() {
                     String::new()
+                } else if self.target == "typescript"
+                    && !n.parent_type_args.is_empty()
+                    && !n.parent_type_args[0].is_empty()
+                {
+                    format!(
+                        " extends {}<{}>",
+                        n.parent,
+                        n.parent_type_args[0].join(", ")
+                    )
                 } else {
                     format!(" extends {}", n.parent)
                 };
@@ -1134,24 +1409,133 @@ impl Gen {
                 };
                 self.line(&format!("class {}{}{} {{", n.name, tp, ext));
                 self.indent += 1;
+                if self.target == "typescript" {
+                    for field in &fields {
+                        let mut field_type = "any".to_string();
+                        if let Some(info) = &self.info {
+                            if let Some(t) = info.fields.get(&format!("{}.{}", n.name, field)) {
+                                if info.target_eligible(
+                                    "typescript",
+                                    t,
+                                    &n.type_params,
+                                    true,
+                                ) {
+                                    field_type = t.clone();
+                                }
+                            }
+                        }
+                        self.line(&format!("{}!: {};", field, ts_type_name(&field_type)));
+                    }
+                }
                 for m in &n.methods {
                     let name = if m.name == "init" {
                         "constructor"
                     } else {
                         &m.name
                     };
-                    let params: Vec<String> = if self.target == "typescript" {
-                        m.params.iter().map(|p| format!("{}: any", p)).collect()
+                    if self.target != "typescript" {
+                        let prefix = if m.async_ && name != "constructor" {
+                            "async "
+                        } else {
+                            ""
+                        };
+                        self.line(&format!(
+                            "{}{}({}) {{",
+                            prefix,
+                            name,
+                            m.params.join(", ")
+                        ));
+                        self.block(&m.body)?;
+                        self.line("}");
+                        continue;
+                    }
+                    let sig = match &self.info {
+                        Some(info) => {
+                            info.signature_for_qual(m, &format!("{}.{}", n.name, m.name), "typescript")
+                        }
+                        None => FnSig::default(),
+                    };
+                    let params: Vec<String> = m
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let typed = sig_param(&sig, i);
+                            if typed.is_empty() {
+                                format!("{}: any", p)
+                            } else {
+                                format!("{}: {}", p, ts_type_name(&typed))
+                            }
+                        })
+                        .collect();
+                    let mut extra_tp: Vec<String> = Vec::new();
+                    for t in &sig.type_params {
+                        if !n.type_params.contains(t) {
+                            extra_tp.push(t.clone());
+                        }
+                    }
+                    let method_tp = if extra_tp.is_empty() || name == "constructor" {
+                        String::new()
                     } else {
-                        m.params.clone()
+                        format!("<{}>", extra_tp.join(", "))
                     };
                     let prefix = if m.async_ && name != "constructor" {
                         "async "
                     } else {
                         ""
                     };
-                    self.line(&format!("{}{}({}) {{", prefix, name, params.join(", ")));
-                    self.block(&m.body)?;
+                    let ret_suffix = if name == "constructor" {
+                        String::new()
+                    } else {
+                        let ret = if sig.return_type.is_empty() {
+                            "any".to_string()
+                        } else {
+                            ts_type_name(&sig.return_type)
+                        };
+                        if m.async_ {
+                            format!(": Promise<{}>", ret)
+                        } else {
+                            format!(": {}", ret)
+                        }
+                    };
+                    let saved = (
+                        self.vars.clone(),
+                        self.qual.clone(),
+                        self.type_params.clone(),
+                        self.return_type.clone(),
+                    );
+                    self.vars = saved.0.clone();
+                    for (i, p) in m.params.iter().enumerate() {
+                        let typed = sig_param(&sig, i);
+                        if !typed.is_empty() {
+                            self.vars.insert(p.clone(), typed);
+                        } else {
+                            self.vars.remove(p);
+                        }
+                    }
+                    let this_type = if n.type_params.is_empty() {
+                        n.name.clone()
+                    } else {
+                        format!("{}<{}>", n.name, n.type_params.join(", "))
+                    };
+                    self.vars.insert("this".to_string(), this_type);
+                    self.qual = format!("{}.{}", n.name, m.name);
+                    self.type_params = sig.type_params.clone();
+                    self.return_type = sig.return_type.clone();
+                    self.line(&format!(
+                        "{}{}{}({}){} {{",
+                        prefix,
+                        name,
+                        method_tp,
+                        params.join(", "),
+                        ret_suffix
+                    ));
+                    let result = self.block(&m.body);
+                    self.vars = saved.0;
+                    self.qual = saved.1;
+                    self.type_params = saved.2;
+                    self.return_type = saved.3;
+                    result?;
                     self.line("}");
                 }
                 self.indent -= 1;
@@ -1284,9 +1668,15 @@ impl Gen {
                 }
                 Node::While { body, .. } => Self::collect_this_assigns(body, seen, out),
                 Node::For { body, .. } => Self::collect_this_assigns(body, seen, out),
-                Node::Try { body, catch, .. } => {
+                Node::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
                     Self::collect_this_assigns(body, seen, out);
                     Self::collect_this_assigns(catch, seen, out);
+                    Self::collect_this_assigns(finally, seen, out);
                 }
                 _ => {}
             }
@@ -1726,59 +2116,92 @@ impl Gen {
         Ok(())
     }
 
-    // 💡 try/catch を出力する
-    fn try_stmt(&mut self, body: &[Node], catch_var: &str, catch: &[Node]) -> Result<(), String> {
-        let catch_var = if catch_var.is_empty() {
-            "_e"
-        } else {
-            catch_var
-        };
+    // 💡 try/catch/finally を出力する
+    fn try_stmt(
+        &mut self,
+        body: &[Node],
+        catch_var: &str,
+        catch: &[Node],
+        finally: &[Node],
+        has_catch_flag: bool,
+    ) -> Result<(), String> {
+        let catch_var = if catch_var.is_empty() { "_e" } else { catch_var };
+        let has_catch = has_catch_flag || !catch.is_empty();
+        let has_finally = !finally.is_empty();
         match self.target.as_str() {
             "python" => {
                 self.line("try:");
                 self.block(body)?;
-                self.line("except Exception as _ex:");
-                self.indent += 1;
-                self.line(&format!(
-                    "{} = _ex.args[0] if _ex.args else str(_ex)",
-                    catch_var
-                ));
-                self.indent -= 1;
-                return self.block(catch);
+                if has_catch {
+                    self.line("except Exception as _ex:");
+                    self.indent += 1;
+                    self.line(&format!(
+                        "{} = _ex.args[0] if _ex.args else str(_ex)",
+                        catch_var
+                    ));
+                    self.indent -= 1;
+                    self.block(catch)?;
+                }
+                if has_finally {
+                    self.line("finally:");
+                    return self.block(finally);
+                }
+                return Ok(());
             }
             "ruby" => {
                 self.line("begin");
                 self.block(body)?;
-                self.line("rescue => _ex");
-                self.indent += 1;
-                self.line(&format!("{} = _ex.message", catch_var));
-                self.indent -= 1;
-                self.block(catch)?;
+                if has_catch {
+                    self.line("rescue => _ex");
+                    self.indent += 1;
+                    self.line(&format!("{} = _ex.message", catch_var));
+                    self.indent -= 1;
+                    self.block(catch)?;
+                }
+                if has_finally {
+                    self.line("ensure");
+                    self.block(finally)?;
+                }
                 self.line("end");
             }
             "php" => {
                 self.line("try {");
                 self.block(body)?;
-                self.line("} catch (Exception $_ex) {");
-                self.indent += 1;
-                self.line(&format!("${} = $_ex->getMessage();", catch_var));
-                self.indent -= 1;
-                self.block(catch)?;
+                if has_catch {
+                    self.line("} catch (Exception $_ex) {");
+                    self.indent += 1;
+                    self.line(&format!("${} = $_ex->getMessage();", catch_var));
+                    self.indent -= 1;
+                    self.block(catch)?;
+                }
+                if has_finally {
+                    self.line("} finally {");
+                    self.block(finally)?;
+                }
                 self.line("}");
             }
             "go" => {
                 self.line("func() {");
                 self.indent += 1;
-                self.line("defer func() {");
-                self.indent += 1;
-                self.line("if _r := recover(); _r != nil {");
-                self.indent += 1;
-                self.line(&format!("var {} any = _r", catch_var));
-                self.block(catch)?;
-                self.indent -= 1;
-                self.line("}");
-                self.indent -= 1;
-                self.line("}()");
+                if has_finally {
+                    self.line("defer func() {");
+                    self.indent += 1;
+                    self.block(finally)?;
+                    self.indent -= 1;
+                    self.line("}()");
+                }
+                if has_catch {
+                    self.line("defer func() {");
+                    self.indent += 1;
+                    self.line("if _r := recover(); _r != nil {");
+                    self.indent += 1;
+                    self.line(&format!("var {} any = _r", catch_var));
+                    self.block(catch)?;
+                    self.indent -= 1;
+                    self.line("}");
+                    self.indent -= 1;
+                    self.line("}()");
+                }
                 self.block(body)?;
                 self.indent -= 1;
                 self.line("}()");
@@ -1786,8 +2209,14 @@ impl Gen {
             _ => {
                 self.line("try {");
                 self.block(body)?;
-                self.line(&format!("}} catch ({}) {{", catch_var));
-                self.block(catch)?;
+                if has_catch {
+                    self.line(&format!("}} catch ({}) {{", catch_var));
+                    self.block(catch)?;
+                }
+                if has_finally {
+                    self.line("} finally {");
+                    self.block(finally)?;
+                }
                 self.line("}");
             }
         }
@@ -1811,7 +2240,19 @@ impl Gen {
                     )),
                 }
             }
-            Node::Num(v) => Ok(format_float_g(*v)),
+            Node::Num(v) => {
+                let s = format_float_g(*v);
+                if self.target == "go"
+                    && !s.contains('.')
+                    && !s.contains('e')
+                    && !s.contains("Inf")
+                    && !s.contains("NaN")
+                {
+                    Ok(format!("{}.0", s))
+                } else {
+                    Ok(s)
+                }
+            }
             Node::Str(v) => Ok(quote(v)),
             Node::Bool(v) => {
                 if self.target == "python" {
@@ -2059,6 +2500,42 @@ impl Gen {
         for a in args {
             parts.push(self.expr(a)?);
         }
+        // 💡 Go 生成では型付け引数へ変換する（検査ヘルパー自体は除く）
+        if self.target == "go" && name != "uniCheckType" {
+            if let Some(info) = &self.info {
+                let vars = self.vars.clone();
+                if name == "__callMethod" && args.len() >= 2 {
+                    if let Node::Str(method) = &args[1] {
+                        let param_types =
+                            info.method_param_types(&args[0], method, &vars, "go");
+                        for (i, typed) in param_types.iter().enumerate() {
+                            if i + 2 < parts.len() && !typed.is_empty() {
+                                let converted =
+                                    self.convert_go(&args[i + 2], &parts[i + 2].clone(), typed);
+                                parts[i + 2] = converted;
+                            }
+                        }
+                    }
+                } else {
+                    let param_types =
+                        info.call_param_types_for_call(name, &[], args, &vars, "go");
+                    let offset = if param_types.len() == args.len() + 1 {
+                        1
+                    } else {
+                        0
+                    };
+                    for (i, arg) in args.iter().enumerate() {
+                        if i + offset < param_types.len() {
+                            let typed = param_types[i + offset].clone();
+                            if !typed.is_empty() {
+                                let converted = self.convert_go(arg, &parts[i].clone(), &typed);
+                                parts[i] = converted;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let joined = parts.join(", ");
         if name == "__callMethod" && self.target == "go" {
             return Ok(format!("uniCallMethod({})", joined));
@@ -2141,5 +2618,148 @@ impl Gen {
             return Ok(format!("new {}({})", name, joined));
         }
         Ok(format!("{}({})", name, joined))
+    }
+}
+
+// 💡 sig_param はシグネチャの i 番目の引数型を返す（無ければ空）
+fn sig_param(sig: &FnSig, i: usize) -> String {
+    sig.param_types.get(i).cloned().unwrap_or_default()
+}
+
+// 💡 go_type_name は UniLang 型を Go の型名へ変換する
+fn go_type_name(t: &str, type_params: &[String]) -> String {
+    let t = normalize_type(t);
+    if type_params.contains(&t) {
+        return t;
+    }
+    let (base, _) = type_base_args(&t);
+    match base.as_str() {
+        "int" | "float" => "float64".to_string(),
+        "string" => "string".to_string(),
+        "bool" => "bool".to_string(),
+        "list" => "[]any".to_string(),
+        "dict" => "map[string]any".to_string(),
+        _ => "map[string]any".to_string(),
+    }
+}
+
+// 💡 ts_type_name は UniLang 型を TypeScript の型名へ変換する
+fn ts_type_name(t: &str) -> String {
+    let t = normalize_type(t);
+    if t.is_empty() || t == "unknown" || t == "any" {
+        return "any".to_string();
+    }
+    let (base, args) = type_base_args(&t);
+    match base.as_str() {
+        "int" | "float" => "number".to_string(),
+        "string" => "string".to_string(),
+        "bool" => "boolean".to_string(),
+        "null" => "null".to_string(),
+        "void" => "void".to_string(),
+        "unknown" => "unknown".to_string(),
+        "any" => "any".to_string(),
+        "list" => {
+            if args.is_empty() {
+                "any[]".to_string()
+            } else {
+                format!("{}[]", ts_type_name(&args[0]))
+            }
+        }
+        "dict" => {
+            if args.len() >= 2 {
+                format!("Record<string, {}>", ts_type_name(&args[1]))
+            } else {
+                "Record<string, any>".to_string()
+            }
+        }
+        _ => {
+            if args.is_empty() {
+                base
+            } else {
+                let parts: Vec<String> = args.iter().map(|a| ts_type_name(a)).collect();
+                format!("{}<{}>", base, parts.join(", "))
+            }
+        }
+    }
+}
+
+// 💡 cast_go_expr は式を Go の型へキャストする
+fn cast_go_expr(expr: &str, typed: &str, type_params: &[String]) -> String {
+    if typed.is_empty() {
+        return expr.to_string();
+    }
+    format!("{}.({})", expr, go_type_name(typed, type_params))
+}
+
+impl Gen {
+    // 💡 convert_go は式を型付け型の値として使える形へ変換する
+    fn convert_go(&self, node: &Node, expr: &str, want: &str) -> String {
+        let Some(info) = &self.info else {
+            return expr.to_string();
+        };
+        if want.is_empty() {
+            return expr.to_string();
+        }
+        if type_contains_param(want, &info.all_type_params())
+            && !self.type_params.contains(&normalize_type(want))
+        {
+            let (base, _) = type_base_args(want);
+            if !info.classes.contains_key(&base)
+                && !crate::genruntime::builtin_type(&base)
+            {
+                return expr.to_string();
+            }
+        }
+        match node {
+            Node::Num(_) | Node::Str(_) | Node::Bool(_) | Node::List(_) | Node::Dict { .. } => {
+                return expr.to_string();
+            }
+            Node::Ident(name) => {
+                if let Some(typed) = self.vars.get(name) {
+                    if !typed.is_empty() {
+                        return expr.to_string();
+                    }
+                }
+            }
+            Node::Call { name, .. } => {
+                if name == "uniCheckType" {
+                    return cast_go_expr(expr, want, &self.type_params);
+                }
+                if let Some(fn_decl) = info.fns.get(name) {
+                    let sig = info.signature_for(fn_decl, "go");
+                    if !sig.return_type.is_empty() && !fn_decl.async_ {
+                        return expr.to_string();
+                    }
+                }
+                if info.classes.contains_key(name) {
+                    return expr.to_string();
+                }
+            }
+            _ => {}
+        }
+        cast_go_expr(expr, want, &self.type_params)
+    }
+
+    // 💡 typed_let_type は let 変数を型付けする場合の型を返す
+    fn typed_let_type(&self, name: &str, type_annot: &str, global: bool) -> String {
+        if self.target != "go" && self.target != "typescript" {
+            return String::new();
+        }
+        let Some(info) = &self.info else {
+            return String::new();
+        };
+        if name == "_this" && self.qual.ends_with(".init") {
+            return self.qual.trim_end_matches(".init").to_string();
+        }
+        if !type_annot.is_empty() {
+            if info.target_eligible(&self.target, type_annot, &self.type_params, true) {
+                return type_annot.to_string();
+            }
+            return String::new();
+        }
+        if global {
+            return info.global_type_for(name, &self.target);
+        }
+        info.local_type_for(&self.qual, name, &self.target, &self.type_params)
     }
 }

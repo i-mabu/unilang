@@ -7,6 +7,7 @@ use std::rc::Rc;
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    temp: usize,
 }
 
 // 💡 Go の %q（文字列用）に合わせた引用形式にする
@@ -39,7 +40,7 @@ fn quote_str(s: &str) -> String {
 // 💡 ソースを解析して Program を返す
 pub fn parse(src: &str) -> Result<Program, String> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser { toks, pos: 0, temp: 0 };
     let mut prog = Program { stmts: Vec::new() };
     while p.peek().kind != "eof" {
         if p.accept(";") {
@@ -119,6 +120,9 @@ impl Parser {
                 }
                 let typ = self.opt_type_annot()?;
                 self.expect("=")?;
+                if self.peek().text == "lambda" || self.peek().text == "fn" {
+                    return self.lambda_decl(name.text);
+                }
                 let v = self.expr()?;
                 Ok(Node::Let {
                     name: name.text,
@@ -197,7 +201,7 @@ impl Parser {
                     val: Some(Box::new(v)),
                 })
             }
-            "class" => {
+            "class" | "struct" => {
                 self.next();
                 let name = self.next();
                 if name.kind != "ident" {
@@ -237,19 +241,38 @@ impl Parser {
                 }
                 Ok(Node::Class(Rc::new(cls)))
             }
+            "switch" | "match" | "when" => self.switch_stmt(),
             "try" => {
                 self.next();
                 let body = self.block()?;
-                self.expect("catch")?;
+                let mut has_catch = false;
                 let mut var_name = String::new();
-                if self.peek().kind == "ident" {
-                    var_name = self.next().text;
+                let mut catch_body: Vec<Node> = Vec::new();
+                if self.accept("catch") {
+                    has_catch = true;
+                    if self.peek().kind == "ident" {
+                        var_name = self.next().text;
+                    }
+                    catch_body = self.block()?;
                 }
-                let catch_body = self.block()?;
+                let mut finally: Vec<Node> = Vec::new();
+                let mut has_finally = false;
+                if self.accept("finally") {
+                    has_finally = true;
+                    finally = self.block()?;
+                }
+                if !has_catch && !has_finally {
+                    return Err(format!(
+                        "{}行目: try には catch か finally が必要です",
+                        t.line
+                    ));
+                }
                 Ok(Node::Try {
                     body,
                     catch_var: var_name,
                     catch: catch_body,
+                    finally,
+                    has_catch,
                 })
             }
             "throw" => {
@@ -714,6 +737,185 @@ impl Parser {
         }
         cls.methods.push(Rc::new(f));
         Ok(())
+    }
+    // 💡 switch_stmt は switch/match/when を一時変数＋if 連鎖へ展開する。
+    // 書式: switch 式 { case 値 { ... } case 値, 値 { ... } default { ... } }
+    // match/when は case の代わりに 値 => { ... } / _ => { ... } も書ける。
+    fn switch_stmt(&mut self) -> Result<Node, String> {
+        self.next();
+        let subject = self.expr()?;
+        self.expect("{")?;
+        self.temp += 1;
+        let tmp = format!("__switch{}", self.temp);
+        struct Arm {
+            vals: Vec<Node>,
+            body: Vec<Node>,
+            def: bool,
+        }
+        let mut arms: Vec<Arm> = Vec::new();
+        while !self.accept("}") {
+            if self.peek().kind == "eof" {
+                return Err("switch が閉じていません".to_string());
+            }
+            if self.accept(";") {
+                continue;
+            }
+            let mut a = Arm { vals: Vec::new(), body: Vec::new(), def: false };
+            if self.accept("case") || self.accept("when") {
+                loop {
+                    let v = self.expr()?;
+                    a.vals.push(v);
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+            } else if self.accept("default") || self.accept("_") {
+                a.def = true;
+            } else {
+                // 💡 match 形式: 値 => { ... }（カンマ区切り複数値も可）
+                loop {
+                    if self.accept("_") {
+                        a.def = true;
+                        break;
+                    }
+                    let v = self.expr()?;
+                    a.vals.push(v);
+                    if self.peek().text == "=>" {
+                        break;
+                    }
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+            }
+            self.accept(":");
+            self.accept("=>");
+            if self.peek().text == "{" {
+                a.body = self.block()?;
+            } else {
+                // 💡 ブロックなしは次の case/default/} まで文を並べる
+                while self.peek().text != "}"
+                    && self.peek().text != "case"
+                    && self.peek().text != "default"
+                    && self.peek().kind != "eof"
+                {
+                    // 💡 match 形式の次 arm（値 => / _ =>）で止まる
+                    if !a.body.is_empty() {
+                        let mut j = self.pos;
+                        while j < self.toks.len()
+                            && self.toks[j].text != "=>"
+                            && self.toks[j].text != "{"
+                            && self.toks[j].text != "}"
+                            && self.toks[j].kind != "eof"
+                        {
+                            j += 1;
+                        }
+                        if j < self.toks.len()
+                            && self.toks[j].text == "=>"
+                            && j - self.pos <= 5
+                        {
+                            break;
+                        }
+                    }
+                    if self.accept(";") {
+                        continue;
+                    }
+                    if self.peek().text == "break" {
+                        self.next();
+                        self.accept(";");
+                        break;
+                    }
+                    let st = self.stmt()?;
+                    a.body.push(st);
+                }
+            }
+            // 💡 末尾 break は switch 脱出として落とす
+            if matches!(a.body.last(), Some(Node::Break)) {
+                a.body.pop();
+            }
+            arms.push(a);
+        }
+        let mut chain: Vec<Node> = Vec::new();
+        for a in arms.into_iter().rev() {
+            if a.def {
+                chain = a.body;
+                continue;
+            }
+            let mut cond: Option<Node> = None;
+            for v in a.vals {
+                let eq = Node::Binary {
+                    op: "==".to_string(),
+                    l: Box::new(Node::Ident(tmp.clone())),
+                    r: Box::new(v),
+                };
+                cond = Some(match cond {
+                    None => eq,
+                    Some(c) => Node::Binary {
+                        op: "||".to_string(),
+                        l: Box::new(c),
+                        r: Box::new(eq),
+                    },
+                });
+            }
+            chain = vec![Node::If {
+                cond: Box::new(cond.unwrap_or(Node::Bool(false))),
+                then: a.body,
+                else_: chain,
+            }];
+        }
+        // 💡 一時変数への代入と if 連鎖を 1 文にまとめるため If(true) で包む
+        let mut stmts = vec![Node::Let {
+            name: tmp,
+            val: Box::new(subject),
+            type_: String::new(),
+            global: false,
+        }];
+        stmts.extend(chain);
+        Ok(Node::If {
+            cond: Box::new(Node::Bool(true)),
+            then: stmts,
+            else_: Vec::new(),
+        })
+    }
+
+    // 💡 lambda_decl は let f = lambda(x) 式 / let f = fn(x) => 式 /
+    // let f = lambda(x) { ... } を名前付き関数宣言へ展開する。
+    fn lambda_decl(&mut self, name: String) -> Result<Node, String> {
+        self.next(); // lambda / fn
+        self.expect("(")?;
+        let mut params: Vec<String> = Vec::new();
+        let mut param_types: Vec<String> = Vec::new();
+        if !self.accept(")") {
+            loop {
+                let pt = self.next();
+                if pt.kind != "ident" {
+                    return Err(format!("{}行目: 引数名が必要です", pt.line));
+                }
+                params.push(pt.text);
+                let typ = self.opt_type_annot()?;
+                param_types.push(typ);
+                if self.accept(")") {
+                    break;
+                }
+                self.expect(",")?;
+            }
+        }
+        let ret_type = self.opt_type_annot()?;
+        self.accept("=>");
+        let body: Vec<Node> = if self.peek().text == "{" {
+            self.block()?
+        } else {
+            let v = self.expr()?;
+            vec![Node::Return { val: Some(Box::new(v)) }]
+        };
+        Ok(Node::Fn(Rc::new(FnDecl {
+            name,
+            params,
+            param_types,
+            return_type: ret_type,
+            body,
+            ..Default::default()
+        })))
     }
 }
 

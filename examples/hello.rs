@@ -34,6 +34,157 @@ fn strv(a: V) -> V { V::Str(s(&a)) }
 fn intv(a: V) -> V { V::Num(num(&a).trunc()) }
 fn pushv(a: V, b: V) -> V { let mut xs = list(a); xs.push(b); V::List(std::rc::Rc::new(std::cell::RefCell::new(xs))) }
 
+fn uni_type_parts(t: &str) -> (String, Vec<String>) {
+    if let Some(i) = t.find('<') {
+        if t.ends_with('>') {
+            let inner = &t[i + 1..t.len() - 1];
+            let mut args = Vec::new();
+            let mut depth = 0i32;
+            let mut start = 0usize;
+            for (j, c) in inner.char_indices() {
+                match c {
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    ',' if depth == 0 => {
+                        args.push(inner[start..j].trim().to_string());
+                        start = j + 1;
+                    }
+                    _ => {}
+                }
+            }
+            args.push(inner[start..].trim().to_string());
+            return (t[..i].to_string(), args);
+        }
+    }
+    (t.to_string(), Vec::new())
+}
+fn uni_actual_type(v: &V) -> String {
+    match v {
+        V::Null => "null".to_string(),
+        V::Bool(_) => "bool".to_string(),
+        V::Num(n) => if n.fract() == 0.0 { "int".to_string() } else { "float".to_string() },
+        V::Str(_) => "string".to_string(),
+        V::List(_) => "list".to_string(),
+        V::Dict(m) => {
+            let m = m.borrow();
+            if let Some(V::Str(cls)) = m.get("__class") {
+                if let Some(V::List(tags)) = m.get("__typeArgs") {
+                    let tags = tags.borrow();
+                    if !tags.is_empty() {
+                        let parts: Vec<String> = tags.iter().map(|tag| s(tag)).collect();
+                        return format!("{}<{}>", cls, parts.join(","));
+                    }
+                }
+                return cls.clone();
+            }
+            "dict".to_string()
+        }
+    }
+}
+fn uni_type_name_compatible(want: &str, got: &str) -> bool {
+    if want == got || want == "unknown" || got == "unknown" || want == "any" || got == "any" {
+        return true;
+    }
+    if want == "float" && got == "int" {
+        return true;
+    }
+    let (wb, wa) = uni_type_parts(want);
+    let (gb, ga) = uni_type_parts(got);
+    if wb != gb || wa.len() != ga.len() {
+        return false;
+    }
+    wa.iter().zip(ga.iter()).all(|(a, b)| uni_type_name_compatible(a, b))
+}
+#[allow(non_snake_case)]
+fn uniCheckType(v: V, want: V, allowed: V) -> V {
+    let want = s(&want);
+    let allowed = s(&allowed);
+    let (base, args) = uni_type_parts(&want);
+    let mut ok = true;
+    match base.as_str() {
+        "any" | "unknown" => return v,
+        "int" => ok = matches!(&v, V::Num(n) if n.fract() == 0.0),
+        "float" => ok = matches!(&v, V::Num(_)),
+        "string" => ok = matches!(&v, V::Str(_)),
+        "bool" => ok = matches!(&v, V::Bool(_)),
+        "null" | "void" => ok = matches!(&v, V::Null),
+        "list" => {
+            if let V::List(xs) = &v {
+                if !args.is_empty() {
+                    for e in xs.borrow().iter() {
+                        uniCheckType(e.clone(), V::Str(args[0].clone()), V::Str(String::new()));
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        }
+        "dict" => {
+            if let V::Dict(m) = &v {
+                if args.len() > 1 {
+                    for (k, e) in m.borrow().iter() {
+                        if k == "__class" || k == "__typeArgs" {
+                            continue;
+                        }
+                        uniCheckType(e.clone(), V::Str(args[1].clone()), V::Str(String::new()));
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        }
+        _ => {
+            if allowed.is_empty() {
+                return v;
+            }
+            if let V::Dict(m) = &v {
+                let cls = match m.borrow().get("__class") {
+                    Some(V::Str(c)) => c.clone(),
+                    _ => String::new(),
+                };
+                ok = allowed.split(',').any(|name| name == cls);
+                if ok && !args.is_empty() {
+                    let existing = match m.borrow().get("__typeArgs") {
+                        Some(V::List(tags)) => Some(tags.borrow().iter().map(|tag| s(tag)).collect::<Vec<String>>()),
+                        _ => None,
+                    };
+                    if let Some(tags) = existing {
+                        ok = tags.len() == args.len()
+                            && args.iter().zip(tags.iter()).all(|(a, tag)| uni_type_name_compatible(a, tag));
+                    } else {
+                        let tags: Vec<V> = args.iter().map(|a| V::Str(a.clone())).collect();
+                        m.borrow_mut().insert("__typeArgs".to_string(), V::List(std::rc::Rc::new(std::cell::RefCell::new(tags))));
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        }
+    }
+    if !ok {
+        panic!("型検査エラー: 期待 {}、実際 {}", want, uni_actual_type(&v));
+    }
+    v
+}
+fn uni_as_num(v: V) -> f64 {
+    match v {
+        V::Num(n) => n,
+        other => panic!("型検査エラー: 期待 float、実際 {}", uni_actual_type(&other)),
+    }
+}
+fn uni_as_string(v: V) -> String {
+    match v {
+        V::Str(x) => x,
+        other => panic!("型検査エラー: 期待 string、実際 {}", uni_actual_type(&other)),
+    }
+}
+fn uni_as_bool(v: V) -> bool {
+    match v {
+        V::Bool(b) => b,
+        other => panic!("型検査エラー: 期待 bool、実際 {}", uni_actual_type(&other)),
+    }
+}
+
 fn total(xs: V) -> V {
     let mut sum: V = V::Num(0.0);
     for x in list(xs.clone()) {

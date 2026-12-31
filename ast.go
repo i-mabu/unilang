@@ -112,6 +112,9 @@ type Try struct {
 	Body     []Node
 	CatchVar string
 	Catch    []Node
+	// 💡 Finally は catch の有無によらず必ず実行する後処理
+	Finally  []Node
+	HasCatch bool
 }
 type Break struct{}
 type Continue struct{}

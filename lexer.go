@@ -22,6 +22,8 @@ var keywords = map[string]bool{
 	"class": true, "this": true, "try": true, "catch": true, "throw": true,
 	"async": true, "await": true, "extends": true, "super": true,
 	"static": true, "private": true, "public": true,
+	"switch": true, "case": true, "default": true, "match": true,
+	"when": true, "finally": true, "lambda": true, "struct": true,
 }
 
 func lex(src string) ([]Token, error) {
@@ -104,7 +106,7 @@ func lex(src string) ([]Token, error) {
 		if i+1 < len(r) {
 			two = string(r[i : i+2])
 		}
-		if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" {
+		if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" || two == "=>" {
 			toks = append(toks, Token{"sym", two, 0, line})
 			i += 2
 			continue

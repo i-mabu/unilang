@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `switch` / `match` / `when` statements, `try` / `finally`
+  (with or without `catch`), let-bound lambdas
+  (`let f = lambda(x) x + 1`, `let f = fn(x) => x + 1`), and `struct`
+  as a class alias, in the interpreter and all 13 generators.
+- Generics runtime checks against supplied type arguments in the
+  interpreter and generated code, plus natural typed generation with
+  runtime checks on statically typed targets
+  (TypeScript/Go/Rust/Java/C#/Kotlin/Swift/C/C++).
+- Reverse conversion expansion: Python `match`/`finally`/`lambda`,
+  JavaScript arrow functions and `switch`, Go `switch`/`struct`/
+  methods/function literals, and brace-language
+  `switch`/`match`/`when`/`finally`/`struct`/`impl`/`trait`/
+  `interface`/static methods, including same-name class reopening
+  (struct + impl) merging.
+- Execution verification of Ruby/PHP/Java async output
+  (Ruby 3.2, PHP 8.3, OpenJDK 21), matching the interpreter.
+
 - Rust standalone binary (`rust/`) covering the same scope as the
   Go binary: run/convert/targets, 13 language targets, 7 formats,
   and reverse conversion from all 13 languages. Its only dependency
@@ -61,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Regenerated stale examples (`hello.go` missing `uniSetIndex`,
+  `hello.cs` `ListOf`/`ListLit`, and other targets) with the current
+  generators.
 - C# generation: missing closing brace in `CallMethod` (class samples
   did not compile); regenerated stale `examples/hello.rs` / `hello.cs`.
 - Rust generation: suppress panic-hook noise when exceptions are caught.

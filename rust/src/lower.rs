@@ -5,13 +5,53 @@ use std::rc::Rc;
 
 // 💡 collect_classes はトップレベルのクラス定義を集める
 pub fn collect_classes(prog: &Program) -> Vec<Rc<ClassDecl>> {
-    let mut out = Vec::new();
+    let mut out: Vec<Rc<ClassDecl>> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
     for s in &prog.stmts {
         if let Node::Class(c) = s {
-            out.push(c.clone());
+            if let Some(&idx) = by_name.get(&c.name) {
+                let mut merged = (*out[idx]).clone();
+                merge_class_into(&mut merged, c);
+                out[idx] = Rc::new(merged);
+                continue;
+            }
+            by_name.insert(c.name.clone(), out.len());
+            out.push(Rc::new((**c).clone()));
         }
     }
     out
+}
+
+// 💡 merge_class_into は同名クラス再オープン（struct+impl 等）を統合する
+pub fn merge_class_into(dst: &mut ClassDecl, src: &ClassDecl) {
+    if dst.parents.is_empty() {
+        dst.parents = src.parents.clone();
+    }
+    if dst.type_params.is_empty() {
+        dst.type_params = src.type_params.clone();
+    }
+    let seen_m: HashSet<String> = dst.methods.iter().map(|m| m.name.clone()).collect();
+    for m in &src.methods {
+        if !seen_m.contains(&m.name) {
+            dst.methods.push(m.clone());
+        }
+    }
+    let seen_f: HashSet<String> = dst.fields.iter().map(|f| f.name.clone()).collect();
+    for f in &src.fields {
+        if !seen_f.contains(&f.name) {
+            dst.fields.push(f.clone());
+        }
+    }
+    let seen_s: HashSet<String> = dst
+        .static_fields
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    for f in &src.static_fields {
+        if !seen_s.contains(&f.name) {
+            dst.static_fields.push(f.clone());
+        }
+    }
 }
 
 // 💡 LowerCtx は lowering 中のクラス表（静的メンバー解決用）。
@@ -279,6 +319,7 @@ pub fn lower_classes(prog: &Program) -> Program {
             }
         }
         let mut params: Vec<String> = Vec::new();
+        let mut param_types: Vec<String> = Vec::new();
         let mut body: Vec<Node> = vec![Node::Let {
             name: "_this".to_string(),
             val: Box::new(Node::Dict {
@@ -309,6 +350,7 @@ pub fn lower_classes(prog: &Program) -> Program {
         }
         if let Some(init) = &init {
             params = init.fn_.params.clone();
+            param_types = init.fn_.param_types.clone();
             body.extend(lower_stmts_ctx(
                 &init.fn_.body,
                 &ctx.with_defining(&init.defining),
@@ -317,10 +359,17 @@ pub fn lower_classes(prog: &Program) -> Program {
         body.push(Node::Return {
             val: Some(Box::new(Node::Ident("_this".to_string()))),
         });
+        let mut ctor_return = c.name.clone();
+        if !c.type_params.is_empty() {
+            ctor_return += &format!("<{}>", c.type_params.join(","));
+        }
         out.stmts.push(Node::Fn(Rc::new(FnDecl {
             name: c.name.clone(),
             params,
             body,
+            type_params: c.type_params.clone(),
+            param_types,
+            return_type: ctor_return,
             ..Default::default()
         })));
         for mo in &methods {
@@ -328,19 +377,36 @@ pub fn lower_classes(prog: &Program) -> Program {
             if m.name == "init" {
                 continue;
             }
-            // 💡 静的メソッドも _this 付きで生成し、ClassName.m() は _this=null で呼ぶ
-            // 💡 ディスパッチ表が obj を渡してもそのまま通る後方互換形にする
             let mut method_params = vec!["_this".to_string()];
             method_params.extend(m.params.iter().cloned());
+            let mut method_param_types: Vec<String> = Vec::with_capacity(m.params.len() + 1);
+            let mut this_type = c.name.clone();
+            if !c.type_params.is_empty() {
+                this_type += &format!("<{}>", c.type_params.join(","));
+            }
+            method_param_types.push(this_type);
+            for i in 0..m.params.len() {
+                if i < m.param_types.len() {
+                    method_param_types.push(m.param_types[i].clone());
+                } else {
+                    method_param_types.push(String::new());
+                }
+            }
+            let mut method_type_params = c.type_params.clone();
+            for tp in &m.type_params {
+                if !method_type_params.contains(tp) {
+                    method_type_params.push(tp.clone());
+                }
+            }
             out.stmts.push(Node::Fn(Rc::new(FnDecl {
                 name: format!("{}_{}", c.name, m.name),
                 params: method_params,
                 body: lower_stmts_ctx(&m.body, &ctx.with_defining(&mo.defining)),
                 async_: m.async_,
-                type_params: m.type_params.clone(),
+                type_params: method_type_params,
                 static_: m.static_,
                 visibility: m.visibility.clone(),
-                param_types: m.param_types.clone(),
+                param_types: method_param_types,
                 return_type: m.return_type.clone(),
             })));
         }
@@ -456,10 +522,14 @@ pub fn lower_stmt_ctx(s: &Node, ctx: &LowerCtx) -> Node {
             body,
             catch_var,
             catch,
+            finally,
+            has_catch,
         } => Node::Try {
             body: lower_stmts_ctx(body, ctx),
             catch_var: catch_var.clone(),
             catch: lower_stmts_ctx(catch, ctx),
+            finally: lower_stmts_ctx(finally, ctx),
+            has_catch: *has_catch,
         },
         Node::Class(_) => s.clone(),
         _ => s.clone(),
@@ -587,9 +657,15 @@ pub fn check_try_body(prog: &Program, target: &str) -> Result<(), String> {
     fn walk_stmts(stmts: &[Node], in_try: bool, target: &str) -> Result<(), String> {
         for s in stmts {
             match s {
-                Node::Try { body, catch, .. } => {
+                Node::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
                     walk_stmts(body, true, target)?;
                     walk_stmts(catch, in_try, target)?;
+                    walk_stmts(finally, in_try, target)?;
                 }
                 Node::If { then, else_, .. } => {
                     walk_stmts(then, in_try, target)?;
@@ -639,9 +715,15 @@ pub fn class_fields(c: &ClassDecl) -> Vec<String> {
                 }
                 Node::While { body, .. } => walk(body, seen, fields),
                 Node::For { body, .. } => walk(body, seen, fields),
-                Node::Try { body, catch, .. } => {
+                Node::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
                     walk(body, seen, fields);
                     walk(catch, seen, fields);
+                    walk(finally, seen, fields);
                 }
                 _ => {}
             }
@@ -838,10 +920,14 @@ pub fn rewrite_super_stmt(
             body,
             catch_var,
             catch,
+            finally,
+            has_catch,
         } => Node::Try {
             body: rewrite_super_stmts(body, c, by_name),
             catch_var: catch_var.clone(),
             catch: rewrite_super_stmts(catch, c, by_name),
+            finally: rewrite_super_stmts(finally, c, by_name),
+            has_catch: *has_catch,
         },
         _ => s.clone(),
     }
@@ -969,7 +1055,12 @@ pub fn has_async(prog: &Program) -> bool {
             Node::For { iter, body, .. } => walk_expr(iter) || walk_stmts(body),
             Node::Return { val } => val.as_ref().map(|v| walk_expr(v)).unwrap_or(false),
             Node::Throw(val) => walk_expr(val),
-            Node::Try { body, catch, .. } => walk_stmts(body) || walk_stmts(catch),
+            Node::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => walk_stmts(body) || walk_stmts(catch) || walk_stmts(finally),
             _ => false,
         })
     }

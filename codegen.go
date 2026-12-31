@@ -19,6 +19,16 @@ type gen struct {
 	curStatic   bool
 	// 💡 flat は生成中クラスが平坦化生成かどうか（super 直接解決用）
 	flat bool
+	// 💡 info は型情報（静的型付けターゲットのみ）
+	info *typedInfo
+	// 💡 vars は型付け済み変数名→UniLang型
+	vars map[string]string
+	// 💡 qual は解析キー（"" / fn / Class.method）
+	qual string
+	// 💡 typeParams は現在の型パラメータ
+	typeParams []string
+	// 💡 returnType は型付けする戻り値型
+	returnType string
 }
 
 func (g *gen) line(s string) {
@@ -34,7 +44,13 @@ func generate(prog *Program, target string) (string, error) {
 			return "", err
 		}
 	}
-	g := &gen{target: target}
+	var info *typedInfo
+	if target == "go" || target == "typescript" || target == "rust" || target == "java" ||
+		target == "csharp" || target == "kotlin" || target == "swift" || target == "c" || target == "cpp" {
+		info = buildTypedInfo(prog)
+		prog, _ = addRuntimeChecks(prog, info)
+	}
+	g := &gen{target: target, info: info, vars: map[string]string{}}
 	switch target {
 	case "python", "javascript", "typescript", "ruby", "php":
 		// 💡 静的/private/多重継承/宣言フィールドは平坦化生成で対応する
@@ -46,6 +62,9 @@ func generate(prog *Program, target string) (string, error) {
 		if target == "php" {
 			g.line("<?php")
 			g.sb.WriteString(phpPrelude)
+		}
+		if target == "typescript" {
+			g.sb.WriteString(tsCheckHelper)
 		}
 		// 💡 Ruby/PHP は遅延実行タスクのヘルパーを同梱する
 		if hasAsync(prog) && target == "ruby" {
@@ -107,8 +126,9 @@ func generate(prog *Program, target string) (string, error) {
 		classes := effectiveClasses(prog)
 		prog = lowerClasses(prog)
 		g.sb.WriteString(goPrelude)
+		g.sb.WriteString(goCheckHelper)
 		if len(classes) > 0 {
-			g.sb.WriteString(goDispatch(classes))
+			g.sb.WriteString(goDispatch(classes, info))
 		}
 		var fns []*Fn
 		for _, s := range prog.Stmts {
@@ -147,9 +167,9 @@ func generate(prog *Program, target string) (string, error) {
 		g.indent--
 		g.line("}")
 	case "rust", "java", "csharp":
-		return generateTyped(prog, target)
+		return generateTyped(prog, target, info)
 	case "kotlin", "swift", "c", "cpp":
-		return generateGen2(prog, target)
+		return generateGen2(prog, target, info)
 	default:
 		return "", fmt.Errorf("未対応の変換先です: %s", target)
 	}
@@ -311,7 +331,7 @@ func (g *gen) superCall(name string, args []string) (string, error) {
 }
 
 // 💡 goDispatch は lowering したクラスのメソッドディスパッチを生成する
-func goDispatch(classes []*Class) string {
+func goDispatch(classes []*Class, info *typedInfo) string {
 	var sb strings.Builder
 	sb.WriteString("func uniCallMethod(obj any, name string, args ...any) any {\n")
 	sb.WriteString("    m, _ := obj.(map[string]any)\n")
@@ -321,12 +341,26 @@ func goDispatch(classes []*Class) string {
 			if m.Name == "init" {
 				continue
 			}
-			callArgs := []string{"obj"}
+			sig := info.methodSignature(c, m, "go")
+			callArgs := []string{castGoExpr("obj", sigParam(sig, 0))}
 			for i := range m.Params {
-				callArgs = append(callArgs, fmt.Sprintf("args[%d]", i))
+				typed := sigParam(sig, i+1)
+				arg := fmt.Sprintf("args[%d]", i)
+				if typed != "" && !typeContainsParam(typed, typeParamSet(sig.typeParams)) {
+					arg = castGoExpr(arg, typed)
+				}
+				callArgs = append(callArgs, arg)
 			}
-			sb.WriteString(fmt.Sprintf("    case %q:\n        return %s(%s)\n",
-				c.Name+"."+m.Name, c.Name+"_"+m.Name, strings.Join(callArgs, ", ")))
+			instantiation := ""
+			if len(sig.typeParams) > 0 {
+				anys := make([]string, len(sig.typeParams))
+				for i := range anys {
+					anys[i] = "any"
+				}
+				instantiation = "[" + strings.Join(anys, ", ") + "]"
+			}
+			sb.WriteString(fmt.Sprintf("    case %q:\n        return %s%s(%s)\n",
+				c.Name+"."+m.Name, c.Name+"_"+m.Name, instantiation, strings.Join(callArgs, ", ")))
 		}
 	}
 	sb.WriteString("    }\n    panic(\"未定義のメソッド: \" + name)\n}\n\n")
@@ -357,13 +391,27 @@ func (g *gen) stmt(s Node) error {
 		if err != nil {
 			return err
 		}
+		typed := g.typedLetType(n)
+		if typed != "" {
+			g.vars[n.Name] = typed
+		} else {
+			delete(g.vars, n.Name)
+		}
 		switch g.target {
 		case "javascript":
 			g.line("let " + n.Name + " = " + v + ";")
 		case "typescript":
-			g.line("let " + n.Name + ": any = " + v + ";")
+			tsType := "any"
+			if typed != "" {
+				tsType = tsTypeName(typed, g.typeParams)
+			}
+			g.line("let " + n.Name + ": " + tsType + " = " + v + ";")
 		case "go":
-			g.line("var " + n.Name + " any = " + v)
+			if typed != "" {
+				g.line("var " + n.Name + " " + goTypeName(typed, g.typeParams) + " = " + g.convertGo(n.Val, v, typed))
+			} else {
+				g.line("var " + n.Name + " any = " + v)
+			}
 		case "php":
 			g.line("$" + n.Name + " = " + v + ";")
 		default:
@@ -432,6 +480,13 @@ func (g *gen) stmt(s Node) error {
 				if id, ok := m.Obj.(*Ident); ok && id.Name == "this" {
 					g.line("@" + m.Name + " = " + v)
 					return nil
+				}
+			}
+		}
+		if g.target == "go" {
+			if id, ok := n.Target.(*Ident); ok {
+				if typed, has := g.vars[id.Name]; has && typed != "" {
+					v = g.convertGo(n.Val, v, typed)
 				}
 			}
 		}
@@ -548,18 +603,50 @@ func (g *gen) stmt(s Node) error {
 			}
 			g.line("}")
 		case "go":
-			g.line("for _, " + n.Var + " := range uniList(" + iter + ") {")
+			elemTyped := ""
+			if g.info != nil {
+				elemTyped = g.info.localTypeFor(g.qual, n.Var, "go", g.typeParams)
+			}
+			oldVar, hadVar := g.vars[n.Var]
+			if elemTyped != "" {
+				g.line("for _, _item := range uniList(" + iter + ") {")
+				g.indent++
+				g.line("var " + n.Var + " " + goTypeName(elemTyped, g.typeParams) + " = " + castGoExpr("_item", elemTyped))
+				g.indent--
+				g.vars[n.Var] = elemTyped
+			} else {
+				g.line("for _, " + n.Var + " := range uniList(" + iter + ") {")
+				delete(g.vars, n.Var)
+			}
 			if err := g.block(n.Body); err != nil {
 				return err
 			}
 			g.line("}")
+			if hadVar {
+				g.vars[n.Var] = oldVar
+			} else {
+				delete(g.vars, n.Var)
+			}
 		default:
 			kw := "let"
 			g.line("for (" + kw + " " + n.Var + " of " + iter + ") {")
+			oldVar, hadVar := g.vars[n.Var]
+			if g.info != nil && g.target == "typescript" {
+				if elemTyped := g.info.localTypeFor(g.qual, n.Var, "typescript", g.typeParams); elemTyped != "" {
+					g.vars[n.Var] = elemTyped
+				} else {
+					delete(g.vars, n.Var)
+				}
+			}
 			if err := g.block(n.Body); err != nil {
 				return err
 			}
 			g.line("}")
+			if hadVar {
+				g.vars[n.Var] = oldVar
+			} else {
+				delete(g.vars, n.Var)
+			}
 		}
 	case *Fn:
 		switch g.target {
@@ -601,13 +688,38 @@ func (g *gen) stmt(s Node) error {
 			}
 			g.line("}")
 		case "go":
+			sig := g.info.signatureFor(n, "go")
 			params := make([]string, len(n.Params))
 			for i, p := range n.Params {
-				params[i] = p + " any"
+				if typed := sigParam(sig, i); typed != "" {
+					params[i] = p + " " + goTypeName(typed, sig.typeParams)
+				} else {
+					params[i] = p + " any"
+				}
 			}
+			tp := ""
+			if len(sig.typeParams) > 0 {
+				parts := make([]string, len(sig.typeParams))
+				for i, tpName := range sig.typeParams {
+					parts[i] = tpName + " any"
+				}
+				tp = "[" + strings.Join(parts, ", ") + "]"
+			}
+			savedVars, savedQual, savedTP, savedReturn := g.vars, g.qual, g.typeParams, g.returnType
+			g.vars = g.cloneVars()
+			for i, p := range n.Params {
+				if typed := sigParam(sig, i); typed != "" {
+					g.vars[p] = typed
+				} else {
+					delete(g.vars, p)
+				}
+			}
+			g.qual = sig.qual
+			g.typeParams = sig.typeParams
 			if n.Async {
+				g.returnType = ""
 				// 💡 async は chan any を返す goroutine へ lowering する
-				g.line("func " + n.Name + "(" + strings.Join(params, ", ") + ") chan any {")
+				g.line("func " + n.Name + tp + "(" + strings.Join(params, ", ") + ") chan any {")
 				g.indent++
 				g.line("_ch := make(chan any, 1)")
 				g.line("go func() { _ch <- func() any {")
@@ -623,9 +735,15 @@ func (g *gen) stmt(s Node) error {
 				g.line("return _ch")
 				g.indent--
 				g.line("}")
+				g.vars, g.qual, g.typeParams, g.returnType = savedVars, savedQual, savedTP, savedReturn
 				return nil
 			}
-			g.line("func " + n.Name + "(" + strings.Join(params, ", ") + ") any {")
+			g.returnType = sig.returnType
+			retType := "any"
+			if sig.returnType != "" {
+				retType = goTypeName(sig.returnType, sig.typeParams)
+			}
+			g.line("func " + n.Name + tp + "(" + strings.Join(params, ", ") + ") " + retType + " {")
 			if err := g.block(n.Body); err != nil {
 				return err
 			}
@@ -633,24 +751,48 @@ func (g *gen) stmt(s Node) error {
 				g.line("    return nil")
 			}
 			g.line("}")
+			g.vars, g.qual, g.typeParams, g.returnType = savedVars, savedQual, savedTP, savedReturn
 		case "typescript":
+			sig := g.info.signatureFor(n, "typescript")
 			params := make([]string, len(n.Params))
 			for i, p := range n.Params {
-				params[i] = p + ": any"
+				if typed := sigParam(sig, i); typed != "" {
+					params[i] = p + ": " + tsTypeName(typed, sig.typeParams)
+				} else {
+					params[i] = p + ": any"
+				}
 			}
 			tp := ""
-			if len(n.TypeParams) > 0 {
-				tp = "<" + strings.Join(n.TypeParams, ", ") + ">"
+			if len(sig.typeParams) > 0 {
+				tp = "<" + strings.Join(sig.typeParams, ", ") + ">"
 			}
 			prefix := "function "
+			retType := "any"
+			if sig.returnType != "" {
+				retType = tsTypeName(sig.returnType, sig.typeParams)
+			}
 			if n.Async {
 				prefix = "async function "
+				retType = "Promise<" + retType + ">"
 			}
-			g.line(prefix + n.Name + tp + "(" + strings.Join(params, ", ") + "): any {")
+			savedVars, savedQual, savedTP, savedReturn := g.vars, g.qual, g.typeParams, g.returnType
+			g.vars = g.cloneVars()
+			for i, p := range n.Params {
+				if typed := sigParam(sig, i); typed != "" {
+					g.vars[p] = typed
+				} else {
+					delete(g.vars, p)
+				}
+			}
+			g.qual = sig.qual
+			g.typeParams = sig.typeParams
+			g.returnType = sig.returnType
+			g.line(prefix + n.Name + tp + "(" + strings.Join(params, ", ") + "): " + retType + " {")
 			if err := g.block(n.Body); err != nil {
 				return err
 			}
 			g.line("}")
+			g.vars, g.qual, g.typeParams, g.returnType = savedVars, savedQual, savedTP, savedReturn
 		default:
 			prefix := "function "
 			if n.Async {
@@ -666,6 +808,9 @@ func (g *gen) stmt(s Node) error {
 		v, err := g.expr(n.Val)
 		if err != nil {
 			return err
+		}
+		if g.target == "go" && g.returnType != "" {
+			v = g.convertGo(n.Val, v, g.returnType)
 		}
 		semi := ""
 		if g.target != "python" && g.target != "ruby" && g.target != "go" {
@@ -889,6 +1034,9 @@ func (g *gen) classStmt(n *Class) error {
 		ext := ""
 		if n.Parent != "" {
 			ext = " extends " + n.Parent
+			if g.target == "typescript" && len(n.ParentTypeArgs) > 0 && len(n.ParentTypeArgs[0]) > 0 {
+				ext += "<" + strings.Join(n.ParentTypeArgs[0], ", ") + ">"
+			}
 		}
 		tp := ""
 		if g.target == "typescript" && len(n.TypeParams) > 0 {
@@ -896,21 +1044,84 @@ func (g *gen) classStmt(n *Class) error {
 		}
 		g.line("class " + n.Name + tp + ext + " {")
 		g.indent++
+		if g.target == "typescript" {
+			for _, field := range fields {
+				fieldType := "any"
+				if t, ok := g.info.fields[n.Name+"."+field]; ok {
+					if g.info.targetEligible("typescript", t, n.TypeParams, true) {
+						fieldType = tsTypeName(t, n.TypeParams)
+					}
+				}
+				g.line(field + "!: " + fieldType + ";")
+			}
+		}
 		for _, m := range n.Methods {
 			name := m.Name
 			if name == "init" {
 				name = "constructor"
 			}
 			params := m.Params
-			if g.target == "typescript" {
-				params = make([]string, len(m.Params))
-				for i, p := range m.Params {
-					params[i] = p + ": any"
-				}
-			}
 			prefix := ""
 			if m.Async && name != "constructor" {
 				prefix = "async "
+			}
+			if g.target == "typescript" {
+				sig := g.info.signatureForQual(m, n.Name+"."+m.Name, "typescript")
+				// 💡 クラス型パラメータはクラス宣言側で受ける
+				methodTP := []string{}
+				for _, tpName := range sig.typeParams {
+					if !tpSetContains(n.TypeParams, tpName) {
+						methodTP = append(methodTP, tpName)
+					}
+				}
+				allTP := append(append([]string{}, n.TypeParams...), methodTP...)
+				params = make([]string, len(m.Params))
+				for i, p := range m.Params {
+					if typed := sigParam(sig, i); typed != "" {
+						params[i] = p + ": " + tsTypeName(typed, allTP)
+					} else {
+						params[i] = p + ": any"
+					}
+				}
+				tpStr := ""
+				if len(methodTP) > 0 && name != "constructor" {
+					tpStr = "<" + strings.Join(methodTP, ", ") + ">"
+				}
+				retStr := ""
+				if name != "constructor" {
+					retType := "any"
+					if sig.returnType != "" {
+						retType = tsTypeName(sig.returnType, allTP)
+					}
+					if m.Async {
+						retType = "Promise<" + retType + ">"
+					}
+					retStr = ": " + retType
+				}
+				savedVars, savedQual, savedTP, savedReturn := g.vars, g.qual, g.typeParams, g.returnType
+				g.vars = g.cloneVars()
+				for i, p := range m.Params {
+					if typed := sigParam(sig, i); typed != "" {
+						g.vars[p] = typed
+					} else {
+						delete(g.vars, p)
+					}
+				}
+				thisType := n.Name
+				if len(n.TypeParams) > 0 {
+					thisType += "<" + strings.Join(n.TypeParams, ",") + ">"
+				}
+				g.vars["this"] = thisType
+				g.qual = n.Name + "." + m.Name
+				g.typeParams = allTP
+				g.returnType = sig.returnType
+				g.line(prefix + name + tpStr + "(" + strings.Join(params, ", ") + ")" + retStr + " {")
+				if err := g.block(m.Body); err != nil {
+					return err
+				}
+				g.line("}")
+				g.vars, g.qual, g.typeParams, g.returnType = savedVars, savedQual, savedTP, savedReturn
+				continue
 			}
 			g.line(prefix + name + "(" + strings.Join(params, ", ") + ") {")
 			if err := g.block(m.Body); err != nil {
@@ -1030,6 +1241,7 @@ func collectThisAssigns(stmts []Node, seen map[string]bool, out *[]string) {
 		case *Try:
 			collectThisAssigns(n.Body, seen, out)
 			collectThisAssigns(n.Catch, seen, out)
+			collectThisAssigns(n.Finally, seen, out)
 		}
 	}
 }
@@ -1439,28 +1651,47 @@ func (g *gen) tryStmt(n *Try) error {
 	if catchVar == "" {
 		catchVar = "_e"
 	}
+	hasCatch := n.HasCatch || n.Catch != nil
+	hasFinally := len(n.Finally) > 0
 	switch g.target {
 	case "python":
 		g.line("try:")
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
-		g.line("except Exception as _ex:")
-		g.indent++
-		g.line(catchVar + " = _ex.args[0] if _ex.args else str(_ex)")
-		g.indent--
-		return g.block(n.Catch)
+		if hasCatch {
+			g.line("except Exception as _ex:")
+			g.indent++
+			g.line(catchVar + " = _ex.args[0] if _ex.args else str(_ex)")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+		}
+		if hasFinally {
+			g.line("finally:")
+			return g.block(n.Finally)
+		}
+		return nil
 	case "ruby":
 		g.line("begin")
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
-		g.line("rescue => _ex")
-		g.indent++
-		g.line(catchVar + " = _ex.message")
-		g.indent--
-		if err := g.block(n.Catch); err != nil {
-			return err
+		if hasCatch {
+			g.line("rescue => _ex")
+			g.indent++
+			g.line(catchVar + " = _ex.message")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+		}
+		if hasFinally {
+			g.line("ensure")
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
 		}
 		g.line("end")
 	case "php":
@@ -1468,29 +1699,48 @@ func (g *gen) tryStmt(n *Try) error {
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
-		g.line("} catch (Exception $_ex) {")
-		g.indent++
-		g.line("$" + catchVar + " = $_ex->getMessage();")
-		g.indent--
-		if err := g.block(n.Catch); err != nil {
-			return err
+		if hasCatch {
+			g.line("} catch (Exception $_ex) {")
+			g.indent++
+			g.line("$" + catchVar + " = $_ex->getMessage();")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+		}
+		if hasFinally {
+			g.line("} finally {")
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
 		}
 		g.line("}")
 	case "go":
 		g.line("func() {")
 		g.indent++
-		g.line("defer func() {")
-		g.indent++
-		g.line("if _r := recover(); _r != nil {")
-		g.indent++
-		g.line("var " + catchVar + " any = _r")
-		if err := g.block(n.Catch); err != nil {
-			return err
+		if hasFinally {
+			g.line("defer func() {")
+			g.indent++
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
+			g.indent--
+			g.line("}()")
 		}
-		g.indent--
-		g.line("}")
-		g.indent--
-		g.line("}()")
+		if hasCatch {
+			g.line("defer func() {")
+			g.indent++
+			g.line("if _r := recover(); _r != nil {")
+			g.indent++
+			g.line("var " + catchVar + " any = _r")
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+			g.indent--
+			g.line("}")
+			g.indent--
+			g.line("}()")
+		}
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
@@ -1501,9 +1751,17 @@ func (g *gen) tryStmt(n *Try) error {
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
-		g.line("} catch (" + catchVar + ") {")
-		if err := g.block(n.Catch); err != nil {
-			return err
+		if hasCatch {
+			g.line("} catch (" + catchVar + ") {")
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+		}
+		if hasFinally {
+			g.line("} finally {")
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
 		}
 		g.line("}")
 	}
@@ -1527,7 +1785,11 @@ func (g *gen) expr(n Node) (string, error) {
 		}
 		return "", fmt.Errorf("%s変換では非同期（async/await）は未対応です", g.target)
 	case *Num:
-		return strconv.FormatFloat(x.V, 'g', -1, 64), nil
+		text := strconv.FormatFloat(x.V, 'g', -1, 64)
+		if g.target == "go" && !strings.Contains(text, ".") && !strings.Contains(text, "e") {
+			text += ".0"
+		}
+		return text, nil
 	case *Str:
 		return strconv.Quote(x.V), nil
 	case *Bool:
@@ -1788,6 +2050,30 @@ func (g *gen) expr(n Node) (string, error) {
 			}
 			args = append(args, v)
 		}
+		if g.target == "go" && g.info != nil && x.Name != "uniCheckType" {
+			if x.Name == "__callMethod" && len(x.Args) >= 2 {
+				if lit, ok := x.Args[1].(*Str); ok {
+					paramTypes := g.info.methodParamTypes(x.Args[0], lit.V, g.vars, "go")
+					for i, typed := range paramTypes {
+						if typed != "" && i+2 < len(args) {
+							args[i+2] = g.convertGo(x.Args[i+2], args[i+2], typed)
+						}
+					}
+				}
+			} else {
+				paramTypes := g.info.callParamTypesForCall(x, g.vars, "go")
+				// 💡 静的メソッド直接呼び出しは先頭 _this を除く
+				offset := 0
+				if len(paramTypes) == len(args)+1 {
+					offset = 1
+				}
+				for i := range args {
+					if i+offset < len(paramTypes) && paramTypes[i+offset] != "" {
+						args[i] = g.convertGo(x.Args[i], args[i], paramTypes[i+offset])
+					}
+				}
+			}
+		}
 		joined := strings.Join(args, ", ")
 		if x.Name == "__callMethod" && g.target == "go" {
 			return "uniCallMethod(" + joined + ")", nil
@@ -1890,4 +2176,164 @@ func (g *gen) expr(n Node) (string, error) {
 		return x.Name + "(" + joined + ")", nil
 	}
 	return "", fmt.Errorf("変換未対応の式です: %T", n)
+}
+
+// 💡 sigParam はシグネチャの i 番目の型付け引数型を返す
+func sigParam(sig fnSig, i int) string {
+	if i >= 0 && i < len(sig.paramTypes) {
+		return sig.paramTypes[i]
+	}
+	return ""
+}
+
+// 💡 goTypeName は UniLang 型を Go 型名へ変換する
+func goTypeName(t string, typeParams []string) string {
+	t = normalizeType(t)
+	if tpSetContains(typeParams, t) {
+		return t
+	}
+	base, _ := typeBaseArgs(t)
+	switch base {
+	case "int", "float":
+		return "float64"
+	case "string":
+		return "string"
+	case "bool":
+		return "bool"
+	case "list":
+		return "[]any"
+	case "dict":
+		return "map[string]any"
+	default:
+		return "map[string]any"
+	}
+}
+
+// 💡 tsTypeName は UniLang 型を TypeScript 型名へ変換する
+func tsTypeName(t string, typeParams []string) string {
+	t = normalizeType(t)
+	if t == "" || t == "unknown" || t == "any" {
+		return "any"
+	}
+	if tpSetContains(typeParams, t) {
+		return t
+	}
+	base, args := typeBaseArgs(t)
+	switch base {
+	case "int", "float":
+		return "number"
+	case "string":
+		return "string"
+	case "bool":
+		return "boolean"
+	case "null":
+		return "null"
+	case "void":
+		return "void"
+	case "list":
+		if len(args) > 0 {
+			return tsTypeName(args[0], typeParams) + "[]"
+		}
+		return "any[]"
+	case "dict":
+		if len(args) > 1 {
+			return "Record<string, " + tsTypeName(args[1], typeParams) + ">"
+		}
+		return "Record<string, any>"
+	default:
+		if len(args) > 0 {
+			parts := make([]string, len(args))
+			for i, a := range args {
+				parts[i] = tsTypeName(a, typeParams)
+			}
+			return base + "<" + strings.Join(parts, ", ") + ">"
+		}
+		return base
+	}
+}
+
+// 💡 castGoExpr は汎用値式を型付け型へ変換する
+func castGoExpr(expr string, want string) string {
+	if want == "" {
+		return expr
+	}
+	return expr + ".(" + goTypeName(want, nil) + ")"
+}
+
+// 💡 convertGo は式を型付け型の値として使える形へ変換する
+func (g *gen) convertGo(node Node, expr string, want string) string {
+	if want == "" {
+		return expr
+	}
+	if typeContainsParam(want, allTypeParams(g.info.prog)) && !tpSetContains(g.typeParams, normalizeType(want)) {
+		// 💡 解決できない型パラメータへの変換はしない
+		if base, _ := typeBaseArgs(want); g.info.classes[base] == nil && !builtinTypes[base] {
+			return expr
+		}
+	}
+	switch x := node.(type) {
+	case *Num:
+		if (normalizeType(want) == "int" || normalizeType(want) == "float") &&
+			!strings.Contains(expr, ".") && !strings.Contains(expr, "e") {
+			return expr + ".0"
+		}
+		return expr
+	case *Str, *Bool:
+		return expr
+	case *Ident:
+		if typed, ok := g.vars[x.Name]; ok && typed != "" {
+			return expr
+		}
+	case *List, *Dict:
+		return expr
+	case *Call:
+		if x.Name == "uniCheckType" {
+			return castGoExpr(expr, want)
+		}
+		// 💡 型付け戻り値の呼び出しはそのまま使える
+		if g.info != nil {
+			if fn, ok := g.info.fns[x.Name]; ok {
+				if sig := g.info.signatureFor(fn, "go"); sig.returnType != "" && !fn.Async {
+					return expr
+				}
+			}
+			if _, isClass := g.info.classes[x.Name]; isClass {
+				return expr
+			}
+		}
+	}
+	if tpSetContains(g.typeParams, normalizeType(want)) {
+		return expr + ".(" + normalizeType(want) + ")"
+	}
+	return castGoExpr(expr, want)
+}
+
+// 💡 typedLetType は let 変数を型付けする場合の型を返す
+func (g *gen) typedLetType(n *Let) string {
+	if g.info == nil {
+		return ""
+	}
+	if n.Name == "_this" && strings.HasSuffix(g.qual, ".init") {
+		return clsNameOf(g.qual)
+	}
+	if n.Type != "" {
+		if g.info.targetEligible(g.target, n.Type, g.typeParams, g.target != "c") {
+			return normalizeType(n.Type)
+		}
+		return ""
+	}
+	if n.Global {
+		if t := g.info.globalTypeFor(n.Name, g.target); t != "" {
+			return t
+		}
+	}
+	return g.info.localTypeFor(g.qual, n.Name, g.target, g.typeParams)
+}
+
+func (g *gen) cloneVars() map[string]string {
+	out := map[string]string{}
+	for k, v := range g.vars {
+		out[k] = v
+	}
+	return out
 }

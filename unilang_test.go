@@ -233,8 +233,8 @@ func TestReverseLanguages(t *testing.T) {
 	if _, err := fromFormat("python", "import os\n"); err == nil {
 		t.Fatal("python importは明示エラーになるはず")
 	}
-	if _, err := fromFormat("javascript", "const f = () => 1;\n"); err == nil {
-		t.Fatal("javascriptアロー関数は明示エラーになるはず")
+	if uni, err := fromFormat("javascript", "const f = () => 1;\nprint(f())\n"); err != nil || uni == "" {
+		t.Fatalf("javascriptアロー関数変換失敗: %v", err)
 	}
 	if _, err := fromFormat("go", "package main\nfunc main() { go f() }\n"); err == nil {
 		t.Fatal("go goroutineは明示エラーになるはず")
@@ -411,5 +411,96 @@ print(S.get())
 	}
 	if _, _, err := runProgram(p); err == nil {
 		t.Fatal("private フィールド外部参照は実行時エラーになるはず")
+	}
+}
+
+func TestSwitchFinallyLambdaGenericsRuntime(t *testing.T) {
+	src := `
+class Box<T> {
+  private let v: T
+  fn init(x: T) { this.v = x }
+  fn get(): T { return this.v }
+}
+fn id<T>(x: T): T { return x }
+let b = Box<int>(42)
+print(b.get())
+print(id<string>("hi"))
+switch b.get() {
+  case 42 { print("answer") }
+  default { print("other") }
+}
+match 2 {
+  1 => { print("one") }
+  2, 3 => print("two-three")
+  _ => { print("many") }
+}
+when "a" {
+  case "a", "b" { print("ab") }
+  default { print("z") }
+}
+let dbl = lambda(x) x * 2
+let inc = fn(x) => x + 1
+print(dbl(21))
+print(inc(41))
+struct Point { let x = 3
+  fn sum() { return this.x + 4 } }
+print(Point().sum())
+try { throw "x" } catch e { print(e) } finally { print("fin") }
+try { print("body") } finally { print("fin2") }
+`
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkProgram(prog); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runProgram(prog)
+	want := "42\nhi\nanswer\ntwo-three\nab\n42\n42\n7\nx\nfin\nbody\nfin2\n"
+	if err != nil || out != want {
+		t.Fatalf("switch/finally/lambda実行不一致: %q %v", out, err)
+	}
+	for _, target := range langTargets {
+		if _, err := generate(prog, target); err != nil {
+			t.Fatalf("%s生成: %v", target, err)
+		}
+	}
+	// 💡 ジェネリクス実行時検査: 型引数と実値の不一致は実行時エラー
+	for _, bad := range []string{
+		"fn id<T>(x: T): T { return x }\nlet f = id\nprint(f<int>(\"x\"))\n",
+		"class Box<T> { private let v: T\nfn init(x: T) { this.v = x }\nfn get(): T { return this.v } }\nlet b = Box<int>(\"x\")\nprint(b.get())\n",
+	} {
+		p, err := parse(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := runProgram(p); err == nil {
+			t.Fatalf("実行時型検査エラーになるはず: %s", bad)
+		}
+	}
+	// 💡 逆変換拡大: switch/finally/lambda/struct/impl/trait
+	cases := []struct{ lang, code, want string }{
+		{"python", "x = 2\nmatch x:\n    case 2:\n        print(\"two\")\n    case _:\n        print(\"other\")\n", "two\n"},
+		{"python", "try:\n    raise Exception(\"e\")\nexcept Exception as e:\n    print(e)\nfinally:\n    print(\"fin\")\n", "e\nfin\n"},
+		{"python", "f = lambda x: x + 1\nprint(f(41))\n", "42\n"},
+		{"javascript", "let x = 2;\nswitch (x) {\ncase 2:\n  console.log(\"two\");\n  break;\ndefault:\n  console.log(\"other\");\n}\n", "two\n"},
+		{"javascript", "const f = (x) => x + 1;\nconsole.log(f(41));\n", "42\n"},
+		{"go", "package main\nimport \"fmt\"\nfunc main() {\n x := 2\n switch x {\n case 2:\n  fmt.Println(\"two\")\n default:\n  fmt.Println(\"other\")\n }\n}\n", "two\n"},
+		{"rust", "struct Point { x: i64 }\nimpl Point {\n fn sum(&self) -> i64 { return self.x + 4; }\n}\nfn main() { let p = Point { x: 3 }; println!(\"{}\", p.sum()); }\n", "7\n"},
+		{"java", "class C {\n static int twice(int x) { return x * 2; }\n public static void main(String[] args) { System.out.println(C.twice(21)); }\n}\n", "42\n"},
+	}
+	for _, c := range cases {
+		uni, err := fromFormat(c.lang, c.code)
+		if err != nil {
+			t.Fatalf("%s逆変換: %v", c.lang, err)
+		}
+		p, err := parse(uni)
+		if err != nil {
+			t.Fatalf("%s再パース: %v (%s)", c.lang, err, uni)
+		}
+		out, _, err := runProgram(p)
+		if err != nil || out != c.want {
+			t.Fatalf("%s往復不一致: %q %v (%s)", c.lang, out, err, uni)
+		}
 	}
 }

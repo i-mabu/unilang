@@ -452,8 +452,10 @@ impl Gen2 {
                 body,
                 catch_var,
                 catch,
+                finally,
+                has_catch,
             } => {
-                return self.try_stmt(body, catch_var, catch);
+                return self.try_stmt(body, catch_var, catch, finally, *has_catch);
             }
             _ => {
                 return Err(format!("変換未対応の構文です: {}", node_type_name(s)));
@@ -463,37 +465,63 @@ impl Gen2 {
     }
 
     // 💡 try 文を出す
-    fn try_stmt(&mut self, body: &[Node], catch_var: &str, catch: &[Node]) -> Result<(), String> {
-        let catch_var = if catch_var.is_empty() {
-            "_e"
-        } else {
-            catch_var
-        };
+    fn try_stmt(
+        &mut self,
+        body: &[Node],
+        catch_var: &str,
+        catch: &[Node],
+        finally: &[Node],
+        has_catch_flag: bool,
+    ) -> Result<(), String> {
+        let catch_var = if catch_var.is_empty() { "_e" } else { catch_var };
+        let has_catch = has_catch_flag || !catch.is_empty();
+        let has_finally = !finally.is_empty();
         match self.target.as_str() {
             "kotlin" => {
                 self.line("try {");
                 self.block(body)?;
-                self.line("} catch (_ex: Exception) {");
-                self.indent += 1;
-                self.line(&format!("var {}: Any? = _ex.message", catch_var));
-                self.indent -= 1;
-                self.block(catch)?;
+                if has_catch {
+                    self.line("} catch (_ex: Exception) {");
+                    self.indent += 1;
+                    self.line(&format!("var {}: Any? = _ex.message", catch_var));
+                    self.indent -= 1;
+                    self.block(catch)?;
+                }
+                if has_finally {
+                    self.line("} finally {");
+                    self.block(finally)?;
+                }
                 self.line("}");
             }
             "swift" => {
+                if has_finally {
+                    self.line("do {");
+                    self.indent += 1;
+                    self.line("defer {");
+                    self.indent += 1;
+                    self.block(finally)?;
+                    self.indent -= 1;
+                    self.line("}");
+                }
                 self.line("do {");
                 self.block(body)?;
-                self.line("} catch let _ex as UniThrow {");
-                self.indent += 1;
-                self.line(&format!("var {}: V = _ex.value", catch_var));
-                self.indent -= 1;
-                self.block(catch)?;
-                self.line("} catch {");
-                self.indent += 1;
-                self.line(&format!("var {}: V = \"\\(error)\"", catch_var));
-                self.indent -= 1;
-                self.block(catch)?;
+                if has_catch {
+                    self.line("} catch let _ex as UniThrow {");
+                    self.indent += 1;
+                    self.line(&format!("var {}: V = _ex.value", catch_var));
+                    self.indent -= 1;
+                    self.block(catch)?;
+                    self.line("} catch {");
+                    self.indent += 1;
+                    self.line(&format!("var {}: V = \"\\(error)\"", catch_var));
+                    self.indent -= 1;
+                    self.block(catch)?;
+                }
                 self.line("}");
+                if has_finally {
+                    self.indent -= 1;
+                    self.line("}");
+                }
             }
             "c" => {
                 self.line("uniJmpTop++;");
@@ -502,22 +530,43 @@ impl Gen2 {
                 self.indent += 1;
                 self.line("uniJmpTop--;");
                 self.indent -= 1;
-                self.line("} else {");
-                self.indent += 1;
-                self.line(&format!("V {} = uniThrown;", catch_var));
-                self.indent -= 1;
-                self.block(catch)?;
+                if has_catch {
+                    self.line("} else {");
+                    self.indent += 1;
+                    self.line(&format!("V {} = uniThrown;", catch_var));
+                    self.indent -= 1;
+                    self.block(catch)?;
+                }
                 self.line("}");
+                if has_finally {
+                    // 💡 C は return/break を跨ぐ finally を保証できない（通常・例外経路では実行）
+                    self.line("{");
+                    self.block(finally)?;
+                    self.line("}");
+                }
             }
             "cpp" => {
                 self.line("try {");
                 self.block(body)?;
-                self.line("} catch (V _ex) {");
-                self.indent += 1;
-                self.line(&format!("V {} = _ex;", catch_var));
-                self.indent -= 1;
-                self.block(catch)?;
+                if has_catch {
+                    self.line("} catch (V _ex) {");
+                    self.indent += 1;
+                    self.line(&format!("V {} = _ex;", catch_var));
+                    self.indent -= 1;
+                    self.block(catch)?;
+                } else if has_finally {
+                    self.line("} catch (...) {");
+                    self.indent += 1;
+                    self.block(finally)?;
+                    self.line("throw;");
+                    self.indent -= 1;
+                }
                 self.line("}");
+                if has_finally {
+                    self.line("{");
+                    self.block(finally)?;
+                    self.line("}");
+                }
             }
             _ => {}
         }
@@ -786,7 +835,11 @@ impl Gen2 {
 }
 
 // 📌 Kotlin/Swift/C/C++ 生成の入口
-pub fn generate_gen2(prog: &Program, target: &str) -> Result<String, String> {
+pub fn generate_gen2(
+    prog: &Program,
+    target: &str,
+    _info: Option<&crate::genruntime::TypedInfo>,
+) -> Result<String, String> {
     if target == "c" {
         lower::check_try_body(prog, target)?;
     }
@@ -803,24 +856,28 @@ pub fn generate_gen2(prog: &Program, target: &str) -> Result<String, String> {
     match target {
         "kotlin" => {
             g.sb.push_str(KOTLIN_PRELUDE);
+            g.sb.push_str(crate::checkhelpers::KOTLIN_CHECK_HELPER);
             if async_ {
                 g.sb.push_str(KOTLIN_ASYNC_PRELUDE);
             }
         }
         "swift" => {
             g.sb.push_str(SWIFT_PRELUDE);
+            g.sb.push_str(crate::checkhelpers::SWIFT_CHECK_HELPER);
             if async_ {
                 g.sb.push_str(SWIFT_ASYNC_PRELUDE);
             }
         }
         "c" => {
             g.sb.push_str(C_PRELUDE);
+            g.sb.push_str(crate::checkhelpers::C_CHECK_HELPER);
             if async_ {
                 g.sb.push_str(C_ASYNC_PRELUDE);
             }
         }
         "cpp" => {
             g.sb.push_str(CPP_PRELUDE);
+            g.sb.push_str(crate::checkhelpers::CPP_CHECK_HELPER);
             if async_ {
                 g.sb.push_str(CPP_ASYNC_PRELUDE);
             }

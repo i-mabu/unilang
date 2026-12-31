@@ -19,7 +19,7 @@ func (g *gen2) line(s string) {
 	g.sb.WriteString(strings.Repeat("    ", g.indent) + s + "\n")
 }
 
-func generateGen2(prog *Program, target string) (string, error) {
+func generateGen2(prog *Program, target string, info *typedInfo) (string, error) {
 	if target == "c" {
 		if err := checkTryBody(prog, target); err != nil {
 			return "", err
@@ -32,21 +32,25 @@ func generateGen2(prog *Program, target string) (string, error) {
 	switch target {
 	case "kotlin":
 		g.sb.WriteString(kotlinPrelude)
+		g.sb.WriteString(kotlinCheckHelper)
 		if async {
 			g.sb.WriteString(kotlinAsyncPrelude)
 		}
 	case "swift":
 		g.sb.WriteString(swiftPrelude)
+		g.sb.WriteString(swiftCheckHelper)
 		if async {
 			g.sb.WriteString(swiftAsyncPrelude)
 		}
 	case "c":
 		g.sb.WriteString(cPrelude)
+		g.sb.WriteString(cCheckHelper)
 		if async {
 			g.sb.WriteString(cAsyncPrelude)
 		}
 	case "cpp":
 		g.sb.WriteString(cppPrelude)
+		g.sb.WriteString(cppCheckHelper)
 		if async {
 			g.sb.WriteString(cppAsyncPrelude)
 		}
@@ -542,40 +546,67 @@ func (g *gen2) tryStmt(n *Try) error {
 	if catchVar == "" {
 		catchVar = "_e"
 	}
+	hasCatch := n.HasCatch || n.Catch != nil
+	hasFinally := len(n.Finally) > 0
 	switch g.target {
 	case "kotlin":
 		g.line("try {")
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
-		g.line("} catch (_ex: Exception) {")
-		g.indent++
-		g.line("var " + catchVar + ": Any? = _ex.message")
-		g.indent--
-		if err := g.block(n.Catch); err != nil {
-			return err
+		if hasCatch {
+			g.line("} catch (_ex: Exception) {")
+			g.indent++
+			g.line("var " + catchVar + ": Any? = _ex.message")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+		}
+		if hasFinally {
+			g.line("} finally {")
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
 		}
 		g.line("}")
 	case "swift":
+		if hasFinally {
+			g.line("do {")
+			g.indent++
+			g.line("defer {")
+			g.indent++
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
+			g.indent--
+			g.line("}")
+		}
 		g.line("do {")
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
-		g.line("} catch let _ex as UniThrow {")
-		g.indent++
-		g.line("var " + catchVar + ": V = _ex.value")
-		g.indent--
-		if err := g.block(n.Catch); err != nil {
-			return err
-		}
-		g.line("} catch {")
-		g.indent++
-		g.line("var " + catchVar + ": V = \"\\(error)\"")
-		g.indent--
-		if err := g.block(n.Catch); err != nil {
-			return err
+		if hasCatch {
+			g.line("} catch let _ex as UniThrow {")
+			g.indent++
+			g.line("var " + catchVar + ": V = _ex.value")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+			g.line("} catch {")
+			g.indent++
+			g.line("var " + catchVar + ": V = \"\\(error)\"")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
 		}
 		g.line("}")
+		if hasFinally {
+			g.indent--
+			g.line("}")
+		}
 	case "c":
 		g.line("uniJmpTop++;")
 		g.line("if (setjmp(uniJmp[uniJmpTop - 1]) == 0) {")
@@ -585,27 +616,54 @@ func (g *gen2) tryStmt(n *Try) error {
 		g.indent++
 		g.line("uniJmpTop--;")
 		g.indent--
-		g.line("} else {")
-		g.indent++
-		g.line("V " + catchVar + " = uniThrown;")
-		g.indent--
-		if err := g.block(n.Catch); err != nil {
-			return err
+		if hasCatch {
+			g.line("} else {")
+			g.indent++
+			g.line("V " + catchVar + " = uniThrown;")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
 		}
 		g.line("}")
+		if hasFinally {
+			// 💡 C は return/break を跨ぐ finally を保証できない（通常・例外経路では実行）
+			g.line("{")
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
+			g.line("}")
+		}
 	case "cpp":
 		g.line("try {")
 		if err := g.block(n.Body); err != nil {
 			return err
 		}
-		g.line("} catch (V _ex) {")
-		g.indent++
-		g.line("V " + catchVar + " = _ex;")
-		g.indent--
-		if err := g.block(n.Catch); err != nil {
-			return err
+		if hasCatch {
+			g.line("} catch (V _ex) {")
+			g.indent++
+			g.line("V " + catchVar + " = _ex;")
+			g.indent--
+			if err := g.block(n.Catch); err != nil {
+				return err
+			}
+		} else if hasFinally {
+			g.line("} catch (...) {")
+			g.indent++
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
+			g.line("throw;")
+			g.indent--
 		}
 		g.line("}")
+		if hasFinally {
+			g.line("{")
+			if err := g.block(n.Finally); err != nil {
+				return err
+			}
+			g.line("}")
+		}
 	}
 	return nil
 }

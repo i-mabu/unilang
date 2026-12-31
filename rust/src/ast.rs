@@ -144,6 +144,9 @@ pub enum Node {
         body: Vec<Node>,
         catch_var: String,
         catch: Vec<Node>,
+        // 💡 finally は catch の有無によらず必ず実行する後処理
+        finally: Vec<Node>,
+        has_catch: bool,
     },
     Member {
         obj: Box<Node>,

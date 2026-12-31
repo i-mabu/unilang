@@ -30,7 +30,11 @@ impl TypedGen {
 }
 
 // 💡 Go版 generateTyped に対応する入口
-pub fn generate_typed(prog: &Program, target: &str) -> Result<String, String> {
+pub fn generate_typed(
+    prog: &Program,
+    target: &str,
+    _info: Option<&crate::genruntime::TypedInfo>,
+) -> Result<String, String> {
     if target == "rust" {
         lower::check_try_body(prog, target)?;
     }
@@ -47,18 +51,21 @@ pub fn generate_typed(prog: &Program, target: &str) -> Result<String, String> {
     match target {
         "rust" => {
             g.sb.push_str(RUST_PRELUDE);
+            g.sb.push_str(crate::checkhelpers::RUST_CHECK_HELPER);
             if async_ {
                 g.sb.push_str(RUST_ASYNC_PRELUDE);
             }
         }
         "java" => {
             g.sb.push_str(JAVA_PRELUDE_HEAD);
+            g.sb.push_str(crate::checkhelpers::JAVA_CHECK_HELPER);
             if async_ {
                 g.sb.push_str(JAVA_ASYNC_PRELUDE);
             }
         }
         "csharp" => {
             g.sb.push_str(CSHARP_PRELUDE_HEAD);
+            g.sb.push_str(crate::checkhelpers::CSHARP_CHECK_HELPER);
             if async_ {
                 g.sb.push_str(CSHARP_ASYNC_PRELUDE);
             }
@@ -491,6 +498,8 @@ impl TypedGen {
                 body,
                 catch_var,
                 catch,
+                finally,
+                ..
             } => {
                 let catch_var = if catch_var.is_empty() {
                     "_e"
@@ -516,6 +525,11 @@ impl TypedGen {
                         self.line("}");
                         self.indent -= 1;
                         self.line("}");
+                        if !finally.is_empty() {
+                            self.line("{");
+                            self.block(finally)?;
+                            self.line("}");
+                        }
                     }
                     "java" => {
                         self.line("try {");
@@ -525,6 +539,10 @@ impl TypedGen {
                         self.line(&format!("Object {} = _ex.getMessage();", catch_var));
                         self.indent -= 1;
                         self.block(catch)?;
+                        if !finally.is_empty() {
+                            self.line("} finally {");
+                            self.block(finally)?;
+                        }
                         self.line("}");
                     }
                     "csharp" => {
@@ -535,6 +553,10 @@ impl TypedGen {
                         self.line(&format!("object {} = _ex.Message;", catch_var));
                         self.indent -= 1;
                         self.block(catch)?;
+                        if !finally.is_empty() {
+                            self.line("} finally {");
+                            self.block(finally)?;
+                        }
                         self.line("}");
                     }
                     _ => {}

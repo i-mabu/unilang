@@ -13,7 +13,8 @@ pub struct Token {
 const KEYWORDS: &[&str] = &[
     "let", "if", "else", "while", "for", "in", "fn", "return", "break", "continue", "true",
     "false", "null", "class", "this", "try", "catch", "throw", "async", "await", "extends",
-    "super", "static", "private", "public",
+    "super", "static", "private", "public", "switch", "case", "default", "match", "when",
+    "finally", "lambda", "struct",
 ];
 
 // 💡 Go の %q（rune 用）に合わせた引用形式にする
@@ -135,7 +136,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         } else {
             String::new()
         };
-        if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||"
+        if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" || two == "=>"
         {
             toks.push(Token {
                 kind: "sym".to_string(),

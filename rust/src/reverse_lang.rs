@@ -115,7 +115,6 @@ fn python_to_uni(src: &str) -> Result<String, String> {
     let unsupported = [
         "import ",
         "from ",
-        "lambda",
         "yield",
         "with ",
         "global ",
@@ -125,7 +124,7 @@ fn python_to_uni(src: &str) -> Result<String, String> {
         "@",
     ];
     let mut declared: HashSet<String> = HashSet::new();
-    let mut stack: Vec<usize> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new(); // (indent, parent)
     let mut out: Vec<String> = Vec::new();
     for (idx, raw) in src.split('\n').enumerate() {
         let line_no = idx + 1;
@@ -155,31 +154,34 @@ fn python_to_uni(src: &str) -> Result<String, String> {
         if trimmed_right[..leading_len].contains('\t') {
             indent = (trimmed_right.len() - trimmed_right.trim_start_matches('\t').len()) * 4;
         }
-        // 💡 ブロックを閉じる
-        while let Some(&top) = stack.last() {
-            if indent >= top {
-                break;
-            }
-            stack.pop();
-            out.push(format!("{}}}", " ".repeat(indent)));
-        }
-        // 💡 else/elif/except は直前ブロックを閉じてから開く
         let is_branch = content.starts_with("else:")
             || content.starts_with("elif ")
             || content.starts_with("except")
-            || content.starts_with("finally");
+            || content.starts_with("finally")
+            || content.starts_with("case ");
         if is_branch {
-            if content.starts_with("finally") {
-                return Err(format!(
-                    "python逆変換: {}行目: finally は未対応です",
-                    line_no
-                ));
+            // 💡 対応するブロックだけ閉じる（外側は残す）
+            while let Some(&(_, parent)) = stack.last() {
+                if parent <= indent {
+                    break;
+                }
+                stack.pop();
+                out.push(format!("{}}}", " ".repeat(indent)));
             }
-            if let Some(&top) = stack.last() {
-                if indent == top {
+            if let Some(&(_, parent)) = stack.last() {
+                if parent == indent {
                     stack.pop();
                     out.push(format!("{}}}", " ".repeat(indent)));
                 }
+            }
+        } else {
+            // 💡 ブロックを閉じる
+            while let Some(&(top, _)) = stack.last() {
+                if indent >= top {
+                    break;
+                }
+                stack.pop();
+                out.push(format!("{}}}", " ".repeat(indent)));
             }
         }
         let (conv, opens) = python_line(content, &mut declared, line_no)?;
@@ -189,7 +191,7 @@ fn python_to_uni(src: &str) -> Result<String, String> {
         if opens {
             // 💡 次行のインデントがこの値より大きい間ブロック内とみなすため
             // 💡 実際の子インデントで上書きする
-            stack.push(indent + 4);
+            stack.push((indent + 4, indent));
         }
     }
     while stack.pop().is_some() {
@@ -213,7 +215,7 @@ fn python_expr(s: &str) -> String {
 fn python_line(
     content: &str,
     declared: &mut HashSet<String>,
-    _line_no: usize,
+    line_no: usize,
 ) -> Result<(String, bool), String> {
     if let Some(m) = py_def_re().captures(content) {
         let mut name = cap(&m, 2);
@@ -280,6 +282,24 @@ fn python_line(
     if content == "try:" {
         return Ok(("try {".to_string(), true));
     }
+    if content == "finally:" {
+        return Ok(("finally {".to_string(), true));
+    }
+    if content.starts_with("match ") && content.ends_with(':') {
+        let inner = content[6..content.len() - 1].trim();
+        return Ok((format!("switch {} {{", python_expr(inner)), true));
+    }
+    if content.starts_with("case ") && content.ends_with(':') {
+        let pat = content[5..content.len() - 1].trim();
+        if pat == "_" {
+            return Ok(("default {".to_string(), true));
+        }
+        let vals: Vec<String> = pat
+            .split('|')
+            .map(|v| python_expr(v.trim()))
+            .collect();
+        return Ok((format!("case {} {{", vals.join(", ")), true));
+    }
     if let Some(m) = py_except_re().captures(content) {
         let mut v = cap(&m, 1);
         if v.is_empty() {
@@ -309,6 +329,26 @@ fn python_line(
         return Ok((content.to_string(), false));
     }
     if let Some(m) = py_assign_re().captures(content) {
+        if cap(&m, 3).contains(".args[0] if ") {
+            return Ok((format!("{} = _ex", cap(&m, 1)), false));
+        }
+        // 💡 lambda 代入 → 名前付き関数
+        let rhs = cap(&m, 3);
+        if rhs.trim().starts_with("lambda") {
+            let rest = rhs.trim().strip_prefix("lambda").unwrap().trim();
+            let Some(ci) = rest.find(':') else {
+                return Err(format!(
+                    "python逆変換: {}行目: lambda の形式が未対応です",
+                    line_no
+                ));
+            };
+            let params = rest[..ci].trim();
+            let body = python_expr(rest[ci + 1..].trim());
+            return Ok((
+                format!("fn {}({}) {{ return {} }}", cap(&m, 1), params, body),
+                false,
+            ));
+        }
         let target = python_expr(&cap(&m, 1));
         let op = cap(&m, 2);
         let val = python_expr(&cap(&m, 3));
@@ -344,15 +384,23 @@ static_re!(
 );
 static_re!(js_method_open_re, r"^(async\s+)?(\w+)\s*\(([^)]*)\)\s*\{$");
 
+static_re!(
+    js_arrow_re,
+    r"^(?:let|const|var)\s+(\w+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>\s*(.+)$"
+);
+static_re!(js_switch_re, r"^switch\s*\((.+)\)\s*\{$");
+static_re!(js_field_init_re, r"^(?:static\s+)?(\w+)\s*=\s*(.+);$");
+static_re!(js_field_re, r"^(?:static\s+)?(\w+);$");
+static_re!(js_case_re, r"^case\s+(.+):$");
+
 fn js_to_uni(src: &str) -> Result<String, String> {
     if src.contains('`') {
         return Err("javascript逆変換: テンプレートリテラルは未対応です".to_string());
     }
-    if src.contains("=>") {
-        return Err("javascript逆変換: アロー関数は未対応です".to_string());
-    }
     let mut out: Vec<String> = Vec::new();
     let mut in_class: i32 = 0;
+    let mut switch_depth: i32 = -1;
+    let mut arm_open = false;
     let mut class_depth: i32 = 0;
     for (idx, raw) in src.split('\n').enumerate() {
         let line_no = idx + 1;
@@ -360,7 +408,7 @@ fn js_to_uni(src: &str) -> Result<String, String> {
         if content.is_empty() || content.starts_with("//") {
             continue;
         }
-        for u in ["import ", "export ", "switch", "do {"] {
+        for u in ["import ", "export ", "do {"] {
             if content.starts_with(u) {
                 return Err(format!(
                     "javascript逆変換: {}行目: \"{}\" は未対応です",
@@ -391,6 +439,17 @@ fn js_to_uni(src: &str) -> Result<String, String> {
         }
         // 💡 catch (e) → catch e
         s = js_catch_re().replace_all(&s, "catch $1").into_owned();
+        // 💡 クラス内フィールド宣言 name = value;
+        if in_class > 0 && class_depth == 1 {
+            if let Some(m) = js_field_init_re().captures(content) {
+                out.push(format!("{}let {} = {}", indent, cap(&m, 1), cap(&m, 2)));
+                continue;
+            }
+            if let Some(m) = js_field_re().captures(content) {
+                out.push(format!("{}let {}", indent, cap(&m, 1)));
+                continue;
+            }
+        }
         // 💡 クラス内メソッド
         if in_class > 0 {
             let body_match = js_method_body_re()
@@ -427,6 +486,45 @@ fn js_to_uni(src: &str) -> Result<String, String> {
                 s = format!("{}{}({}) {{", prefix, name, cap(&m, 3));
             }
         }
+        // 💡 アロー関数代入 → 名前付き関数
+        if let Some(m) = js_arrow_re().captures(content) {
+            let body_src = cap(&m, 3);
+            let body = body_src.trim().strip_suffix(';').unwrap_or(body_src.trim());
+            let converted = if body.starts_with('{') {
+                format!("fn {}({}) {}", cap(&m, 1), cap(&m, 2), body)
+            } else {
+                format!("fn {}({}) {{ return {} }}", cap(&m, 1), cap(&m, 2), body)
+            };
+            out.push(format!("{}{}", indent, converted));
+            continue;
+        }
+        // 💡 switch/case/default
+        if let Some(m) = js_switch_re().captures(&s) {
+            switch_depth = 0;
+            s = format!("switch {} {{", cap(&m, 1));
+        } else if switch_depth >= 0 {
+            if let Some(m) = js_case_re().captures(&s) {
+                if arm_open {
+                    out.push(format!("{}}}", indent));
+                }
+                s = format!("case {} {{", cap(&m, 1));
+                arm_open = true;
+            } else if s == "default:" {
+                if arm_open {
+                    out.push(format!("{}}}", indent));
+                }
+                s = "default {".to_string();
+                arm_open = true;
+            } else if s == "}" && switch_depth == 0 {
+                if arm_open {
+                    out.push(format!("{}}}", indent));
+                    arm_open = false;
+                }
+                switch_depth = -1;
+            } else {
+                switch_depth += s.matches('{').count() as i32 - s.matches('}').count() as i32;
+            }
+        }
         if s.starts_with("class ") {
             in_class += 1;
             class_depth = 0;
@@ -451,22 +549,39 @@ static_re!(go_nil_re, r"\bnil\b");
 static_re!(go_map_re, r"map\[string\]any\{");
 static_re!(
     go_func_re,
-    r"^func\s+(\w+)\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$"
+    r"^func\s+(\w+)(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*(?:[\w\[\]<>., ]+?\s*)?\{$"
 );
 static_re!(
     go_for_range_re,
     r"^for\s+(?:_\s*,\s*)?(\w+)\s*:=\s*range\s+([^{]+)\{(.*)$"
 );
 static_re!(go_for_cond_re, r"^for\s+(.+)\s*\{$");
-static_re!(go_var_re, r"^var\s+(\w+)(?:\s+[\w\[\]]+)?\s*=\s*(.+)$");
+static_re!(go_var_re, r"^var\s+(\w+)(?:\s+[\w\[\]<>., ]+?)?\s*=\s*(.+)$");
 static_re!(go_short_decl_re, r"^(\w+)\s*:=\s*(.+)$");
 static_re!(go_compound_re, r"^([\w.\[\]]+)\s*(\+|-|\*|/)=\s*(.+)$");
 
+static_re!(go_struct_re, r"^type\s+(\w+)\s+struct\s*\{$");
+static_re!(
+    go_method_re,
+    r"^func\s*\(\s*\w+\s+\*?(\w+)\)\s+(\w+)\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$"
+);
+static_re!(go_switch_re, r"^switch\s+(.+)\s*\{$");
+static_re!(go_case_re, r"^case\s+(.+):$");
+static_re!(
+    go_funclit_re,
+    r"^(\w+)\s*:=\s*func\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$"
+);
+
 fn go_to_uni(src: &str) -> Result<String, String> {
+    let src_owned = go_prescan_generated(src);
+    let src = src_owned.as_str();
     let mut out: Vec<String> = Vec::new();
     let mut declared: HashSet<String> = HashSet::new();
     let mut in_import = false;
     let mut main_depth: i32 = -1;
+    let mut switch_depth: i32 = -1;
+    let mut arm_open = false;
+    let mut in_struct = false;
     let mut depth: i32 = 0;
     for (idx, raw) in src.split('\n').enumerate() {
         let line_no = idx + 1;
@@ -490,9 +605,7 @@ fn go_to_uni(src: &str) -> Result<String, String> {
         if content.starts_with("import ") {
             continue;
         }
-        for u in [
-            "go ", "defer ", "select", "switch", "type ", "chan ", "struct",
-        ] {
+        for u in ["go ", "defer ", "select", "chan "] {
             if content.starts_with(u) {
                 return Err(format!(
                     "go逆変換: {}行目: \"{}\" は未対応です",
@@ -516,6 +629,99 @@ fn go_to_uni(src: &str) -> Result<String, String> {
         depth += opens;
         let indent = &raw[..raw.len() - raw.trim_start_matches([' ', '\t']).len()];
         let mut s = content.to_string();
+        // 💡 type X struct { ... } → class X { let field }
+        if let Some(m) = go_struct_re().captures(&s) {
+            in_struct = true;
+            out.push(format!("{}class {} {{", indent, cap(&m, 1)));
+            continue;
+        }
+        if in_struct {
+            if s == "}" {
+                in_struct = false;
+                out.push(format!("{}}}", indent));
+                continue;
+            }
+            if let Some(first) = s.split_whitespace().next() {
+                out.push(format!("{}let {}", indent, first));
+            }
+            continue;
+        }
+        // 💡 メソッド func (p Point) M(...) → class Point { fn M(...) }
+        if let Some(m) = go_method_re().captures(&s) {
+            let mut params: Vec<String> = Vec::new();
+            let params_src = cap(&m, 3);
+            if !params_src.trim().is_empty() {
+                for pp in params_src.split(',') {
+                    if let Some(first) = pp.trim().split_whitespace().next() {
+                        params.push(first.to_string());
+                    }
+                }
+            }
+            out.push(format!("{}class {} {{", indent, cap(&m, 1)));
+            out.push(format!(
+                "{}fn {}({}) {{",
+                indent,
+                cap(&m, 2),
+                params.join(", ")
+            ));
+            // 💡 メソッド終了で class も閉じる印として depth を使う代わりに
+            // 💡 次の } 行で二重に閉じるため、ここでは開いたままにする
+            continue;
+        }
+        // 💡 switch/case/default
+        if let Some(m) = go_switch_re().captures(&s) {
+            switch_depth = 0;
+            out.push(format!("{}switch {} {{", indent, cap(&m, 1)));
+            continue;
+        }
+        if switch_depth >= 0 {
+            if let Some(m) = go_case_re().captures(&s) {
+                if arm_open {
+                    out.push(format!("{}}}", indent));
+                }
+                arm_open = true;
+                out.push(format!("{}case {} {{", indent, cap(&m, 1)));
+                continue;
+            }
+            if s == "default:" {
+                if arm_open {
+                    out.push(format!("{}}}", indent));
+                }
+                arm_open = true;
+                out.push(format!("{}default {{", indent));
+                continue;
+            }
+            if s == "}" && switch_depth == 0 {
+                if arm_open {
+                    out.push(format!("{}}}", indent));
+                    arm_open = false;
+                }
+                switch_depth = -1;
+                out.push(format!("{}}}", indent));
+                continue;
+            }
+            switch_depth += s.matches('{').count() as i32 - s.matches('}').count() as i32;
+        }
+        // 💡 関数リテラル代入 f := func(x int) int { → fn f(x) {
+        if let Some(m) = go_funclit_re().captures(&s) {
+            let mut params: Vec<String> = Vec::new();
+            let params_src = cap(&m, 2);
+            if !params_src.trim().is_empty() {
+                for pp in params_src.split(',') {
+                    if let Some(first) = pp.trim().split_whitespace().next() {
+                        params.push(first.to_string());
+                    }
+                }
+            }
+            declared.insert(cap(&m, 1));
+            out.push(format!(
+                "{}fn {}({}) {{",
+                indent,
+                cap(&m, 1),
+                params.join(", ")
+            ));
+            continue;
+        }
         s = replace_outside_strings(&s, go_println_re(), "print(");
         s = replace_outside_strings(&s, go_nil_re(), "null");
         if s.contains("[]any{") {
@@ -594,4 +800,154 @@ fn go_to_uni(src: &str) -> Result<String, String> {
         out.push(format!("{}{}", indent, s));
     }
     Ok(out.join("\n") + "\n")
+}
+
+// 💡 go_prescan_generated は生成Goコードのヘルパー除去と try 形への並べ替えを行う
+fn go_prescan_generated(src: &str) -> String {
+    let lines: Vec<&str> = src.split('\n').collect();
+    let trimmed: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
+    let mut skip: HashSet<usize> = HashSet::new();
+    let mut rewrite: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let block_end = |start: usize| -> usize {
+        let mut depth: i64 = 0;
+        let mut started = false;
+        for i in start..lines.len() {
+            let d = lines[i].matches('{').count() as i64 - lines[i].matches('}').count() as i64;
+            if d > 0 {
+                started = true;
+            }
+            depth += d;
+            if started && depth <= 0 {
+                return i;
+            }
+        }
+        lines.len() - 1
+    };
+    // 💡 uniCallMethod のディスパッチ表（case "Box.get":）を読む
+    let mut dispatch: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let case_re = Regex::new(r#"^case\s+"(\w+)\.(\w+)":"#).unwrap();
+    for t in &trimmed {
+        if let Some(m) = case_re.captures(t) {
+            dispatch.insert(cap(&m, 2), format!("{}_{}", cap(&m, 1), cap(&m, 2)));
+        }
+    }
+    let uni_fn_re = Regex::new(r"^func\s+(uni\w+)\s*\(").unwrap();
+    let catch_var_re = Regex::new(r"^var\s+(\w+)\s+any\s*=\s*_r").unwrap();
+    for (i, t) in trimmed.iter().enumerate() {
+        if uni_fn_re.is_match(t) {
+            let end = block_end(i);
+            for x in i..=end {
+                skip.insert(x);
+            }
+            continue;
+        }
+        if *t == "func() {" {
+            let end = block_end(i);
+            let mut fin: Option<Vec<&str>> = None;
+            let mut catch: Option<Vec<String>> = None;
+            let mut catch_var = "_e".to_string();
+            let mut j = i + 1;
+            let mut ok = false;
+            while j < end && trimmed[j].starts_with("defer func() {") {
+                let dend = block_end(j);
+                let seg = &lines[j + 1..dend];
+                if seg.join("\n").contains("recover()") {
+                    let mut c: Vec<String> = Vec::new();
+                    for l in seg {
+                        let lt = l.trim();
+                        if let Some(m) = catch_var_re.captures(lt) {
+                            catch_var = cap(&m, 1);
+                            continue;
+                        }
+                        if lt.starts_with("if _r :=") || lt == "}" {
+                            continue;
+                        }
+                        c.push(l.to_string());
+                    }
+                    catch = Some(c);
+                } else {
+                    fin = Some(seg.to_vec());
+                }
+                j = dend + 1;
+                ok = true;
+            }
+            if ok {
+                let body = &lines[j..end];
+                let mut out: Vec<String> = vec!["try {".to_string()];
+                out.extend(body.iter().map(|l| l.to_string()));
+                if let Some(catch) = catch.filter(|c| !c.is_empty()) {
+                    out.push(format!("}} catch {} {{", catch_var));
+                    out.extend(catch);
+                }
+                if let Some(fin) = fin {
+                    out.push("} finally {".to_string());
+                    out.extend(fin.iter().map(|l| l.to_string()));
+                }
+                out.push("}".to_string());
+                rewrite.insert(i, out.join("\n"));
+                for x in i + 1..=end {
+                    skip.insert(x);
+                }
+            }
+        }
+    }
+    // 💡 生成ヘルパー呼び出しの書き戻し（行単位・単純形）
+    let res: Vec<(Regex, &str)> = vec![
+        (
+            Regex::new(r#"uniCheckType\(([^,()]+(?:\([^)]*\))?),\s*"[^"]*",\s*"[^"]*"\)"#).unwrap(),
+            "$1",
+        ),
+        (Regex::new(r"uniTruthy\(([^()]*(?:\([^()]*\))?[^()]*)\)").unwrap(), "$1"),
+        (
+            Regex::new(r"uniEq\(([^,()]+),\s*([^()]*)\)").unwrap(),
+            "($1 == $2)",
+        ),
+        (
+            Regex::new(r#"uniSetIndex\((\w+),\s*("[^"]*"),\s*([^()]*)\)"#).unwrap(),
+            "$1[$2] = $3",
+        ),
+        (
+            Regex::new(r#"uniIndex\((\w+),\s*("[^"]*")\)"#).unwrap(),
+            "$1[$2]",
+        ),
+        (Regex::new(r"\.\([A-Z]\)").unwrap(), ""),
+        (
+            Regex::new(r"\.\((?:map\[string\]any|float64|string|bool|\[\]any)\)").unwrap(),
+            "",
+        ),
+        (Regex::new(r"(?m)^(\s*)panic\((.*)\)$").unwrap(), "${1}throw $2"),
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if skip.contains(&i) {
+            continue;
+        }
+        let mut l = rewrite.get(&i).cloned().unwrap_or_else(|| l.to_string());
+        loop {
+            let prev = l.clone();
+            // 💡 uniCallMethod はディスパッチ表で直接関数呼び出しへ戻す
+            let call_re = Regex::new(r#"uniCallMethod\((\w+),\s*"(\w+)"\)"#).unwrap();
+            l = call_re
+                .replace_all(&l, |caps: &Captures<'_>| {
+                    let obj = cap(caps, 1);
+                    let method = cap(caps, 2);
+                    match dispatch.get(&method) {
+                        Some(fn_name) => format!("{}({})", fn_name, obj),
+                        None => format!("{}.{}()", obj, method),
+                    }
+                })
+                .into_owned();
+            for (idx, (re, repl)) in res.iter().enumerate() {
+                l = re.replace_all(&l, *repl).into_owned();
+                if idx == 2 {
+                    l = l.replace("uniPrint(", "print(");
+                }
+            }
+            if l == prev {
+                break;
+            }
+        }
+        out.push(l);
+    }
+    out.join("\n")
 }

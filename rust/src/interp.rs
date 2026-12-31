@@ -1,7 +1,7 @@
 // 📌 UniLang インタプリタ（Go版 interp.go の移植）
 use crate::ast::{ClassDecl, FnDecl, InstanceField, Node, Program, StaticField};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -81,6 +81,8 @@ pub struct Instance {
     // 💡 privates は private インスタンスフィールドの値（キー "定義クラス.名前"）。
     // 公開フィールドと分けることで表示・len へ漏らさない。
     pub privates: Rc<RefCell<HashMap<String, Value>>>,
+    // 💡 type_args は生成時の型引数（束縛解決済み、実行時検査用）
+    pub type_args: RefCell<Vec<String>>,
 }
 
 impl Instance {
@@ -89,6 +91,7 @@ impl Instance {
             class,
             fields: Rc::new(RefCell::new(OrderedMap::new())),
             privates: Rc::new(RefCell::new(HashMap::new())),
+            type_args: RefCell::new(Vec::new()),
         }
     }
 }
@@ -106,13 +109,13 @@ impl fmt::Debug for Instance {
 
 // 📌 内部エラー（throwされた値と通常エラーを区別する）
 #[derive(Clone)]
-enum EvalError {
+pub(crate) enum EvalError {
     Msg(String),
     Thrown(Value),
 }
 
 impl EvalError {
-    fn msg(s: impl Into<String>) -> Self {
+    pub(crate) fn msg(s: impl Into<String>) -> Self {
         EvalError::Msg(s.into())
     }
 }
@@ -210,6 +213,14 @@ pub struct Env {
     pub out: Rc<RefCell<String>>,
     // 💡 caller_class は実行中メソッドの定義クラス（private検査用、クラス外はNone）
     pub caller_class: Option<Rc<ClassDecl>>,
+    // 💡 var_types は注釈で強制される変数型（代入時に実行時検査する）
+    pub var_types: HashMap<String, String>,
+    // 💡 known_types は推定で分かる変数型（添字代入・push の検査用、再代入で更新）
+    pub known_types: HashMap<String, String>,
+    // 💡 type_bindings は実行中ジェネリクスの型パラメータ束縛
+    pub type_bindings: HashMap<String, String>,
+    // 💡 return_type は実行中関数・メソッドの戻り値型（束縛置換済み）
+    pub return_type: String,
 }
 
 impl Env {
@@ -223,6 +234,10 @@ impl Env {
             statics: Rc::new(RefCell::new(HashMap::new())),
             out: Rc::new(RefCell::new(String::new())),
             caller_class: None,
+            var_types: HashMap::new(),
+            known_types: HashMap::new(),
+            type_bindings: HashMap::new(),
+            return_type: String::new(),
         }
     }
 
@@ -301,6 +316,10 @@ fn child_env(parent: &EnvRef) -> EnvRef {
         statics,
         out,
         caller_class: None,
+        var_types: HashMap::new(),
+        known_types: HashMap::new(),
+        type_bindings: HashMap::new(),
+        return_type: String::new(),
     }))
 }
 
@@ -413,6 +432,244 @@ fn index_of(v: &Value) -> EvalResult<usize> {
     Ok(n as usize)
 }
 
+
+// 💡 classes_map は現在のクラス表を複製して返す（実行時検査用）
+fn classes_map(env: &EnvRef) -> HashMap<String, Rc<ClassDecl>> {
+    env.borrow().classes.borrow().clone()
+}
+
+// 💡 lookup_var_type は強制型を親環境まで探す
+fn lookup_var_type(env: &EnvRef, name: &str) -> Option<String> {
+    let (found, parent) = {
+        let e = env.borrow();
+        (e.var_types.get(name).cloned(), e.parent.clone())
+    };
+    if found.is_some() {
+        return found;
+    }
+    parent.and_then(|p| lookup_var_type(&p, name))
+}
+
+fn lookup_known_type(env: &EnvRef, name: &str) -> String {
+    let (known, var, parent) = {
+        let e = env.borrow();
+        (
+            e.known_types.get(name).cloned(),
+            e.var_types.get(name).cloned(),
+            e.parent.clone(),
+        )
+    };
+    if let Some(t) = known {
+        return t;
+    }
+    if let Some(t) = var {
+        return t;
+    }
+    match parent {
+        Some(p) => lookup_known_type(&p, name),
+        None => String::new(),
+    }
+}
+
+// 💡 resolve_type は型名中の型パラメータを現在の束縛で解決する
+fn resolve_type(env: &EnvRef, t: &str) -> String {
+    crate::typecheck::subst_type(t, &env.borrow().type_bindings)
+}
+
+// 💡 check_resolved は解決済み型で値を検査する（未解決型パラメータは通す）
+fn check_resolved(env: &EnvRef, v: &Value, want: &str) -> EvalResult<()> {
+    if want.is_empty() {
+        return Ok(());
+    }
+    crate::runtimecheck::check_value_type(v, want, &classes_map(env), &all_type_param_set(env))
+}
+
+fn all_type_param_set(env: &EnvRef) -> HashSet<String> {
+    let mut out = HashSet::new();
+    {
+        let classes = env.borrow().classes.clone();
+        for cls in classes.borrow().values() {
+            for tp in &cls.type_params {
+                out.insert(tp.clone());
+            }
+            for m in &cls.methods {
+                for tp in &m.type_params {
+                    out.insert(tp.clone());
+                }
+            }
+        }
+    }
+    {
+        let fns = env.borrow().fns.clone();
+        for f in fns.borrow().values() {
+            for tp in &f.type_params {
+                out.insert(tp.clone());
+            }
+        }
+    }
+    out
+}
+
+// 💡 estimate_known_type は式の推定型を返す（添字代入・push・別名の検査用）
+fn estimate_known_type(env: &EnvRef, n: &Node) -> String {
+    use crate::runtimecheck::{enforced_field_types, infer_type_from_value, unify_type};
+    use crate::typecheck::{is_numeric, normalize_type, num_type, subst_type, type_base_args, unify_elem};
+    match n {
+        Node::Num(v) => num_type(*v),
+        Node::Str(_) => "string".to_string(),
+        Node::Bool(_) => "bool".to_string(),
+        Node::Null => "null".to_string(),
+        Node::Ident(name) => {
+            if name == "this" {
+                if let Some(Value::Instance(inst)) = env_get(env, "this") {
+                    return infer_type_from_value(&Value::Instance(inst));
+                }
+                return String::new();
+            }
+            lookup_known_type(env, name)
+        }
+        Node::List(elems) => {
+            let mut elem = String::new();
+            for el in elems {
+                elem = unify_type(&elem, &estimate_known_type(env, el));
+            }
+            if elem.is_empty() || elem == "unknown" {
+                "list".to_string()
+            } else {
+                format!("list<{}>", elem)
+            }
+        }
+        Node::Dict { .. } => {
+            // 💡 辞書リテラルは異種値を持ちうるため値型を推定しない
+            "dict".to_string()
+        }
+        Node::Index { obj, .. } => {
+            let (base, args) = type_base_args(&estimate_known_type(env, obj));
+            if base == "list" && !args.is_empty() {
+                return args[0].clone();
+            }
+            if base == "dict" && args.len() > 1 {
+                return args[1].clone();
+            }
+            if base == "string" {
+                return "string".to_string();
+            }
+            String::new()
+        }
+        Node::Member { obj, name } => {
+            if let Some(cls) = class_ref(env, obj) {
+                if let Some((f, _)) = find_static_field(env, &cls, name) {
+                    if !f.type_.is_empty() {
+                        return normalize_type(&f.type_);
+                    }
+                }
+                return String::new();
+            }
+            let obj_type = estimate_known_type(env, obj);
+            let (base, args) = type_base_args(&obj_type);
+            let classes = classes_map(env);
+            if let Some(cls) = classes.get(&base) {
+                let mut bindings: HashMap<String, String> = HashMap::new();
+                for (i, tp) in cls.type_params.iter().enumerate() {
+                    if i < args.len() {
+                        bindings.insert(tp.clone(), args[i].clone());
+                    }
+                }
+                if let Some(ft) = enforced_field_types(cls, &classes).get(name) {
+                    return subst_type(ft, &bindings);
+                }
+            }
+            if base == "dict" && args.len() > 1 {
+                return args[1].clone();
+            }
+            String::new()
+        }
+        Node::Call { name, args, type_args } => {
+            match name.as_str() {
+                "len" | "int" => return "int".to_string(),
+                "str" => return "string".to_string(),
+                "range" => return "list<int>".to_string(),
+                "push" => {
+                    if !args.is_empty() {
+                        return estimate_known_type(env, &args[0]);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(cls) = lookup_class(env, name) {
+                if cls.type_params.is_empty() {
+                    return cls.name.clone();
+                }
+                let mut targs: Vec<String> = Vec::new();
+                for i in 0..cls.type_params.len() {
+                    if i < type_args.len() {
+                        targs.push(resolve_type(env, &type_args[i]));
+                    } else {
+                        targs.push("unknown".to_string());
+                    }
+                }
+                return format!("{}<{}>", cls.name, targs.join(","));
+            }
+            if let Some(f) = lookup_fn(env, name) {
+                if !f.return_type.is_empty() {
+                    let mut bindings: HashMap<String, String> = HashMap::new();
+                    for (i, tp) in f.type_params.iter().enumerate() {
+                        if i < type_args.len() {
+                            bindings.insert(tp.clone(), resolve_type(env, &type_args[i]));
+                        }
+                    }
+                    return subst_type(&f.return_type, &bindings);
+                }
+            }
+            String::new()
+        }
+        Node::Binary { op, l, r } => {
+            let lt = estimate_known_type(env, l);
+            let rt = estimate_known_type(env, r);
+            match op.as_str() {
+                "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=" => "bool".to_string(),
+                "+" => {
+                    if lt == "string" || rt == "string" {
+                        "string".to_string()
+                    } else if is_numeric(&lt) && is_numeric(&rt) {
+                        unify_elem(&lt, &rt)
+                    } else {
+                        String::new()
+                    }
+                }
+                "-" | "*" | "%" => {
+                    if is_numeric(&lt) && is_numeric(&rt) {
+                        unify_elem(&lt, &rt)
+                    } else {
+                        String::new()
+                    }
+                }
+                "/" => {
+                    if is_numeric(&lt) && is_numeric(&rt) {
+                        "float".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+                _ => String::new(),
+            }
+        }
+        Node::Unary { op, v } => {
+            if op == "!" {
+                "bool".to_string()
+            } else {
+                estimate_known_type(env, v)
+            }
+        }
+        Node::Await(v) => estimate_known_type(env, v),
+        _ => String::new(),
+    }
+}
+
+fn has_annot(param_types: &[String]) -> bool {
+    param_types.iter().any(|pt| !pt.is_empty())
+}
+
 // 📌 文の実行
 fn exec(env: &EnvRef, stmts: &[Node]) -> EvalResult<Flow> {
     for stmt in stmts {
@@ -426,8 +683,27 @@ fn exec(env: &EnvRef, stmts: &[Node]) -> EvalResult<Flow> {
 
 fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
     match stmt {
-        Node::Let { name, val, .. } => {
+        Node::Let {
+            name,
+            val,
+            type_,
+            ..
+        } => {
             let v = eval(env, val)?;
+            if !type_.is_empty() {
+                let want = resolve_type(env, type_);
+                check_resolved(env, &v, &want)?;
+                env.borrow_mut().var_types.insert(name.clone(), want.clone());
+                env.borrow_mut().known_types.insert(name.clone(), want);
+            } else {
+                env.borrow_mut().var_types.remove(name);
+                let known = estimate_known_type(env, val);
+                if !known.is_empty() {
+                    env.borrow_mut().known_types.insert(name.clone(), known);
+                } else {
+                    env.borrow_mut().known_types.remove(name);
+                }
+            }
             env_set(env, name, v);
             Ok(Flow::Normal)
         }
@@ -436,14 +712,55 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
             let v = eval(env, val)?;
             match target.as_ref() {
                 Node::Ident(name) => {
+                    if let Some(want) = lookup_var_type(env, name) {
+                        check_resolved(env, &v, &want)?;
+                    }
                     if !env.borrow_mut().assign(name, v.clone()) {
                         env_set(env, name, v);
+                    }
+                    // 💡 推定型は代入先の環境で更新する（強制型は維持）
+                    if lookup_var_type(env, name).is_none() {
+                        fn update_known(env: &EnvRef, name: &str, known: &str) {
+                            let (has, parent) = {
+                                let e = env.borrow();
+                                (e.vars.contains_key(name), e.parent.clone())
+                            };
+                            if has {
+                                if !known.is_empty() {
+                                    env.borrow_mut()
+                                        .known_types
+                                        .insert(name.to_string(), known.to_string());
+                                } else {
+                                    env.borrow_mut().known_types.remove(name);
+                                }
+                                return;
+                            }
+                            if let Some(p) = parent {
+                                update_known(&p, name, known);
+                            }
+                        }
+                        let known = estimate_known_type(env, val);
+                        update_known(env, name, &known);
                     }
                     Ok(Flow::Normal)
                 }
                 Node::Index { obj, idx } => {
+                    let obj_node = obj.clone();
                     let obj = eval(env, obj)?;
                     let idx = eval(env, idx)?;
+                    {
+                        let obj_type = estimate_known_type(env, &obj_node);
+                        if !obj_type.is_empty() {
+                            let (base, targs) =
+                                crate::typecheck::type_base_args(&obj_type);
+                            if base == "list" && !targs.is_empty() {
+                                check_resolved(env, &v, &targs[0])?;
+                            }
+                            if base == "dict" && targs.len() > 1 {
+                                check_resolved(env, &v, &targs[1])?;
+                            }
+                        }
+                    }
                     match obj {
                         Value::List(list) => {
                             let i = index_of(&idx)?;
@@ -469,6 +786,30 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
                     let obj = eval(env, obj)?;
                     match obj {
                         Value::Instance(inst) => {
+                            {
+                                let classes = classes_map(env);
+                                if let Some(ft) =
+                                    crate::runtimecheck::enforced_field_types(&inst.class, &classes)
+                                        .get(name)
+                                        .cloned()
+                                {
+                                    // 💡 フィールド型の型パラメータは定義クラス束縛で解決する。
+                                    // 定義クラスが親の場合は親束縛も混ぜる。
+                                    let mut merged: HashMap<String, String> = HashMap::new();
+                                    for cls in class_chain(env, &inst.class) {
+                                        if let Some(b) = crate::runtimecheck::class_bindings_for(
+                                            &inst, &cls.name, &classes,
+                                        ) {
+                                            for (k, val) in b {
+                                                merged.entry(k).or_insert(val);
+                                            }
+                                        }
+                                    }
+                                    let want =
+                                        crate::typecheck::subst_type(&ft, &merged);
+                                    check_resolved(env, &v, &want)?;
+                                }
+                            }
                             if let Some((field, defining)) =
                                 find_instance_field(env, &inst.class, name)
                             {
@@ -527,6 +868,15 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
             }
         },
         Node::For { var, iter, body } => {
+            let elem_type = {
+                let iter_type = estimate_known_type(env, iter);
+                let (base, targs) = crate::typecheck::type_base_args(&iter_type);
+                if base == "list" && !targs.is_empty() {
+                    targs[0].clone()
+                } else {
+                    String::new()
+                }
+            };
             let iter = eval(env, iter)?;
             let list = match iter {
                 Value::List(list) => list,
@@ -539,6 +889,12 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
                     Some(item) => item,
                     None => break,
                 };
+                if !elem_type.is_empty() {
+                    check_resolved(env, &item, &elem_type)?;
+                    env.borrow_mut()
+                        .known_types
+                        .insert(var.clone(), elem_type.clone());
+                }
                 env_set(env, var, item);
                 match exec(env, body)? {
                     Flow::Normal | Flow::Continue => {}
@@ -555,6 +911,16 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
         }
         Node::Class(decl) => {
             let classes = env.borrow().classes.clone();
+            let prev = classes.borrow().get(&decl.name).cloned();
+            if let Some(prev) = prev {
+                let mut merged = (*prev).clone();
+                crate::lower::merge_class_into(&mut merged, decl);
+                classes
+                    .borrow_mut()
+                    .insert(decl.name.clone(), Rc::new(merged));
+                init_statics(env, decl)?;
+                return Ok(Flow::Normal);
+            }
             classes.borrow_mut().insert(decl.name.clone(), decl.clone());
             init_statics(env, decl)?;
             Ok(Flow::Normal)
@@ -564,25 +930,63 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
             body,
             catch_var,
             catch,
+            finally,
+            has_catch,
         } => {
             // 💡 関数越しのthrowはエラーとして届くため、どちらもcatchする
-            let thrown = match exec(env, body) {
-                Ok(Flow::Throw(v)) => Some(v),
-                Err(EvalError::Thrown(v)) => Some(v),
-                other => return other,
+            let mut result = match exec(env, body) {
+                Ok(Flow::Throw(v)) => {
+                    if *has_catch || !catch.is_empty() {
+                        if !catch_var.is_empty() {
+                            env.borrow_mut().var_types.remove(catch_var);
+                            env.borrow_mut().known_types.remove(catch_var);
+                            env_set(env, catch_var, v);
+                        }
+                        exec(env, catch)
+                    } else {
+                        Ok(Flow::Throw(v))
+                    }
+                }
+                Err(EvalError::Thrown(v)) => {
+                    if *has_catch || !catch.is_empty() {
+                        if !catch_var.is_empty() {
+                            env.borrow_mut().var_types.remove(catch_var);
+                            env.borrow_mut().known_types.remove(catch_var);
+                            env_set(env, catch_var, v);
+                        }
+                        exec(env, catch)
+                    } else if finally.is_empty() {
+                        Err(EvalError::Thrown(v))
+                    } else {
+                        Ok(Flow::Throw(v))
+                    }
+                }
+                Err(e) => {
+                    if finally.is_empty() {
+                        return Err(e);
+                    }
+                    Err(e)
+                }
+                other => other,
             };
-            if let Some(v) = thrown {
-                if !catch_var.is_empty() {
-                    env_set(env, catch_var, v);
+            if !finally.is_empty() {
+                match exec(env, finally) {
+                    Ok(Flow::Normal) => {}
+                    Ok(flow) => result = Ok(flow),
+                    Err(e) => result = Err(e),
                 }
             }
-            exec(env, catch)
+            result
         }
         Node::Return { val } => {
             let v = match val {
                 Some(val) => eval(env, val)?,
                 None => Value::Null,
             };
+            let return_type = env.borrow().return_type.clone();
+            if !return_type.is_empty() {
+                check_resolved(env, &v, &return_type)?;
+            }
             Ok(Flow::Return(v))
         }
         Node::Break => Ok(Flow::Break),
@@ -661,7 +1065,11 @@ fn eval(env: &EnvRef, node: &Node) -> EvalResult<Value> {
                 v => Ok(v),
             }
         }
-        Node::Call { name, args, .. } => call(env, name, args),
+        Node::Call {
+            name,
+            args,
+            type_args,
+        } => call(env, name, args, type_args),
         Node::Member { obj, name } => {
             if let Some(cls) = class_ref(env, obj) {
                 return get_static_field(env, &cls, name);
@@ -704,12 +1112,15 @@ fn eval(env: &EnvRef, node: &Node) -> EvalResult<Value> {
             }
         }
         Node::MethodCall {
-            obj, name, args, ..
+            obj,
+            name,
+            args,
+            type_args,
         } => {
             // 💡 ClassName.method() は静的メソッド呼び出し（同名変数があればそちら優先）
             if let Some(cls) = class_ref(env, obj) {
                 let args = eval_args(env, args)?;
-                return call_static(env, &cls, name, args);
+                return call_static(env, &cls, name, args, type_args);
             }
             let obj = eval(env, obj)?;
             match obj {
@@ -726,14 +1137,14 @@ fn eval(env: &EnvRef, node: &Node) -> EvalResult<Value> {
                     };
                     if is_static_super(&sup) {
                         // 💡 静的メソッド内の super.m() は親の静的メソッドを呼ぶ
-                        call_static_from(env, &parent, name, args)
+                        call_static_from(env, &parent, name, args, type_args)
                     } else {
-                        call_method_from(env, &sup.inst, &parent, name, args)
+                        call_method_from(env, &sup.inst, &parent, name, args, type_args)
                     }
                 }
                 Value::Instance(inst) => {
                     let args = eval_args(env, args)?;
-                    call_method(env, &inst, name, args)
+                    call_method(env, &inst, name, args, type_args)
                 }
                 _ => Err(EvalError::msg(format!(
                     "メソッド呼び出しできない値です: {}",
@@ -803,7 +1214,7 @@ fn builtin_arg<'a>(name: &str, args: &'a [Value], i: usize) -> EvalResult<&'a Va
 }
 
 // 📌 関数・クラス呼び出し
-fn call(env: &EnvRef, name: &str, arg_nodes: &[Node]) -> EvalResult<Value> {
+fn call(env: &EnvRef, name: &str, arg_nodes: &[Node], type_args: &[String]) -> EvalResult<Value> {
     // 💡 Go版同様に引数を先に評価してから呼び出し先を解決する
     let args = eval_args(env, arg_nodes)?;
     match name {
@@ -860,6 +1271,21 @@ fn call(env: &EnvRef, name: &str, arg_nodes: &[Node]) -> EvalResult<Value> {
             }
         }
         "push" => {
+            if args.len() != 2 {
+                return Err(EvalError::msg(format!(
+                    "push の引数が 2 件ですが、{} 件渡されています",
+                    args.len()
+                )));
+            }
+            if !arg_nodes.is_empty() {
+                let list_type = estimate_known_type(env, &arg_nodes[0]);
+                if !list_type.is_empty() {
+                    let (base, targs) = crate::typecheck::type_base_args(&list_type);
+                    if base == "list" && !targs.is_empty() {
+                        check_resolved(env, &args[1], &targs[0])?;
+                    }
+                }
+            }
             let list = match builtin_arg(name, &args, 0)? {
                 Value::List(list) => list.clone(),
                 _ => return Err(EvalError::msg("pushできるのはリストです")),
@@ -875,19 +1301,55 @@ fn call(env: &EnvRef, name: &str, arg_nodes: &[Node]) -> EvalResult<Value> {
     if let Some(cls) = lookup_class(env, name) {
         let inst = Rc::new(Instance::new(cls.clone()));
         let init = find_method_def(env, &cls, "init");
-        if init.is_none() && !args.is_empty() {
-            return Err(EvalError::msg(format!(
-                "クラス {} には init がありません",
-                name
-            )));
-        }
         if let Some((method, defining)) = &init {
             check_private(env, defining, &method.visibility, "init")?;
         }
         // 💡 宣言フィールドは継承チェーン全体分を init 本体より前に初期化する
         init_instance_fields(env, &inst)?;
+        let mut param_types: Vec<String> = Vec::new();
+        if let Some((method, _)) = &init {
+            if args.len() != method.params.len() {
+                return Err(EvalError::msg(format!(
+                    "{} の引数が {} 件ですが、{} 件渡されています",
+                    cls.name,
+                    method.params.len(),
+                    args.len()
+                )));
+            }
+            param_types = method.param_types.clone();
+        } else if !args.is_empty() {
+            return Err(EvalError::msg(format!(
+                "クラス {} には init がありません",
+                name
+            )));
+        }
+        let classes = classes_map(env);
+        let caller_bindings = env.borrow().type_bindings.clone();
+        let bindings = crate::runtimecheck::resolve_bindings(
+            &cls.name,
+            &cls.type_params,
+            type_args,
+            &param_types,
+            &args,
+            &caller_bindings,
+            &classes,
+        )?;
+        crate::runtimecheck::check_call_values(
+            &cls.type_params,
+            type_args,
+            &param_types,
+            &args,
+            &bindings,
+            &classes,
+        )?;
+        {
+            let mut inst_args = inst.type_args.borrow_mut();
+            for tp in &cls.type_params {
+                inst_args.push(bindings.get(tp).cloned().unwrap_or_default());
+            }
+        }
         if init.is_some() {
-            call_method(env, &inst, "init", args)?;
+            call_method(env, &inst, "init", args, &[])?;
         }
         return Ok(Value::Instance(inst));
     }
@@ -895,19 +1357,71 @@ fn call(env: &EnvRef, name: &str, arg_nodes: &[Node]) -> EvalResult<Value> {
         Some(decl) => decl,
         None => return Err(EvalError::msg(format!("未定義の関数: {}", name))),
     };
+    if args.len() != decl.params.len() {
+        return Err(EvalError::msg(format!(
+            "{} の引数が {} 件ですが、{} 件渡されています",
+            decl.name,
+            decl.params.len(),
+            args.len()
+        )));
+    }
+    let classes = classes_map(env);
+    let caller_bindings = env.borrow().type_bindings.clone();
+    let bindings = crate::runtimecheck::resolve_bindings(
+        &decl.name,
+        &decl.type_params,
+        type_args,
+        &decl.param_types,
+        &args,
+        &caller_bindings,
+        &classes,
+    )?;
+    // 💡 引数検査は呼び出し時点（async でもタスク生成前）に行う
+    crate::runtimecheck::check_call_values(
+        &decl.type_params,
+        type_args,
+        &decl.param_types,
+        &args,
+        &bindings,
+        &classes,
+    )?;
     let caller = env.clone();
     let is_async = decl.async_;
     let run = move || -> EvalResult<Value> {
         let child = child_env(&caller);
+        child.borrow_mut().type_bindings = bindings.clone();
+        if !decl.return_type.is_empty() {
+            child.borrow_mut().return_type =
+                crate::typecheck::subst_type(&decl.return_type, &bindings);
+        }
         for (i, param) in decl.params.iter().enumerate() {
-            if let Some(arg) = args.get(i) {
-                env_set(&child, param, arg.clone());
+            env_set(&child, param, args[i].clone());
+            if i < decl.param_types.len() && !decl.param_types[i].is_empty() {
+                let want = crate::typecheck::subst_type(&decl.param_types[i], &bindings);
+                child.borrow_mut().var_types.insert(param.clone(), want.clone());
+                child.borrow_mut().known_types.insert(param.clone(), want);
+            } else if !has_annot(&decl.param_types) && i < decl.type_params.len() {
+                if let Some(bound) = bindings.get(&decl.type_params[i]) {
+                    if !bound.is_empty() {
+                        child
+                            .borrow_mut()
+                            .known_types
+                            .insert(param.clone(), bound.clone());
+                    }
+                }
             }
         }
         match exec(&child, &decl.body)? {
             Flow::Return(v) => Ok(v),
             Flow::Throw(v) => Err(EvalError::Thrown(v)),
-            _ => Ok(Value::Null),
+            _ => {
+                let v = Value::Null;
+                let return_type = child.borrow().return_type.clone();
+                if !return_type.is_empty() {
+                    check_resolved(&child, &v, &return_type)?;
+                }
+                Ok(v)
+            }
         }
     };
     if is_async {
@@ -1134,6 +1648,9 @@ fn init_statics(env: &EnvRef, cls: &Rc<ClassDecl>) -> EvalResult<()> {
             Some(val) => eval(&child, val)?,
             None => Value::Null,
         };
+        if !field.type_.is_empty() {
+            check_resolved(&child, &v, &crate::typecheck::normalize_type(&field.type_))?;
+        }
         store.borrow_mut().set(field.name.clone(), v);
     }
     Ok(())
@@ -1192,6 +1709,9 @@ fn set_static_field(env: &EnvRef, cls: &Rc<ClassDecl>, name: &str, val: Value) -
         }
     };
     check_private(env, &defining, &field.visibility, name)?;
+    if !field.type_.is_empty() {
+        check_resolved(env, &val, &crate::typecheck::normalize_type(&field.type_))?;
+    }
     static_store(env, &defining)
         .borrow_mut()
         .set(name.to_string(), val);
@@ -1219,9 +1739,70 @@ fn call_method(
     inst: &Rc<Instance>,
     name: &str,
     args: Vec<Value>,
+    type_args: &[String],
 ) -> EvalResult<Value> {
     let start = inst.class.clone();
-    call_method_from(env, inst, &start, name, args)
+    call_method_from(env, inst, &start, name, args, type_args)
+}
+
+// 💡 method_bindings はクラス束縛とメソッド型引数・実引数から束縛を決め、
+// 引数を検査する（呼び出し時点、async でもタスク生成前）。
+fn method_bindings(
+    env: &EnvRef,
+    inst: Option<&Rc<Instance>>,
+    defining: &Rc<ClassDecl>,
+    method: &Rc<FnDecl>,
+    args: &[Value],
+    type_args: &[String],
+) -> EvalResult<HashMap<String, String>> {
+    if args.len() != method.params.len() {
+        return Err(EvalError::msg(format!(
+            "{}.{} の引数が {} 件ですが、{} 件渡されています",
+            defining.name,
+            method.name,
+            method.params.len(),
+            args.len()
+        )));
+    }
+    let classes = classes_map(env);
+    let mut bindings: HashMap<String, String> = HashMap::new();
+    if let Some(inst) = inst {
+        if let Some(class_bindings) =
+            crate::runtimecheck::class_bindings_for(inst, &defining.name, &classes)
+        {
+            for (k, v) in class_bindings {
+                bindings.insert(k, v);
+            }
+        }
+    }
+    let caller_bindings = env.borrow().type_bindings.clone();
+    let method_bindings = crate::runtimecheck::resolve_bindings(
+        &format!("{}.{}", defining.name, method.name),
+        &method.type_params,
+        type_args,
+        &method.param_types,
+        args,
+        &caller_bindings,
+        &classes,
+    )?;
+    for (k, v) in method_bindings {
+        bindings.insert(k, v);
+    }
+    // 💡 注釈中のクラス型パラメータも束縛で解決して検査する
+    let param_types: Vec<String> = method
+        .param_types
+        .iter()
+        .map(|pt| crate::typecheck::subst_type(pt, &bindings))
+        .collect();
+    crate::runtimecheck::check_call_values(
+        &method.type_params,
+        type_args,
+        &param_types,
+        args,
+        &bindings,
+        &classes,
+    )?;
+    Ok(bindings)
 }
 
 // 💡 make_super はsuper参照値を作る（静的文脈では印付きダミーインスタンスを使う）
@@ -1258,6 +1839,7 @@ fn run_method_body(
     defining: &Rc<ClassDecl>,
     method: &Rc<FnDecl>,
     args: Vec<Value>,
+    bindings: HashMap<String, String>,
 ) -> EvalResult<Value> {
     let caller = env.clone();
     let defining = defining.clone();
@@ -1266,19 +1848,47 @@ fn run_method_body(
     let run = move || -> EvalResult<Value> {
         let child = child_env(&caller);
         child.borrow_mut().caller_class = Some(defining.clone());
+        child.borrow_mut().type_bindings = bindings.clone();
+        if !method.return_type.is_empty() && method.name != "init" {
+            child.borrow_mut().return_type =
+                crate::typecheck::subst_type(&method.return_type, &bindings);
+        }
         if let Some(inst) = &inst {
             env_set(&child, "this", Value::Instance(inst.clone()));
+            child.borrow_mut().known_types.insert(
+                "this".to_string(),
+                crate::runtimecheck::infer_type_from_value(&Value::Instance(inst.clone())),
+            );
         }
         env_set(&child, "super", make_super(inst.as_ref(), &defining));
         for (i, param) in method.params.iter().enumerate() {
-            if let Some(arg) = args.get(i) {
-                env_set(&child, param, arg.clone());
+            env_set(&child, param, args[i].clone());
+            if i < method.param_types.len() && !method.param_types[i].is_empty() {
+                let want = crate::typecheck::subst_type(&method.param_types[i], &bindings);
+                child.borrow_mut().var_types.insert(param.clone(), want.clone());
+                child.borrow_mut().known_types.insert(param.clone(), want);
+            } else if !has_annot(&method.param_types) && i < method.type_params.len() {
+                if let Some(bound) = bindings.get(&method.type_params[i]) {
+                    if !bound.is_empty() {
+                        child
+                            .borrow_mut()
+                            .known_types
+                            .insert(param.clone(), bound.clone());
+                    }
+                }
             }
         }
         match exec(&child, &method.body)? {
             Flow::Return(v) => Ok(v),
             Flow::Throw(v) => Err(EvalError::Thrown(v)),
-            _ => Ok(Value::Null),
+            _ => {
+                let v = Value::Null;
+                let return_type = child.borrow().return_type.clone();
+                if !return_type.is_empty() {
+                    check_resolved(&child, &v, &return_type)?;
+                }
+                Ok(v)
+            }
         }
     };
     if is_async {
@@ -1294,6 +1904,7 @@ fn call_method_from(
     start: &Rc<ClassDecl>,
     name: &str,
     args: Vec<Value>,
+    type_args: &[String],
 ) -> EvalResult<Value> {
     let (method, defining) = match find_method_def(env, start, name) {
         Some(found) => found,
@@ -1311,7 +1922,8 @@ fn call_method_from(
         )));
     }
     check_private(env, &defining, &method.visibility, name)?;
-    run_method_body(env, Some(inst.clone()), &defining, &method, args)
+    let bindings = method_bindings(env, Some(inst), &defining, &method, &args, type_args)?;
+    run_method_body(env, Some(inst.clone()), &defining, &method, args, bindings)
 }
 
 // 💡 call_static は ClassName.method() 呼び出し
@@ -1320,8 +1932,9 @@ fn call_static(
     cls: &Rc<ClassDecl>,
     name: &str,
     args: Vec<Value>,
+    type_args: &[String],
 ) -> EvalResult<Value> {
-    call_static_from(env, cls, name, args)
+    call_static_from(env, cls, name, args, type_args)
 }
 
 fn call_static_from(
@@ -1329,6 +1942,7 @@ fn call_static_from(
     start: &Rc<ClassDecl>,
     name: &str,
     args: Vec<Value>,
+    type_args: &[String],
 ) -> EvalResult<Value> {
     let (method, defining) = match find_method_def(env, start, name) {
         Some(found) => found,
@@ -1352,7 +1966,8 @@ fn call_static_from(
         )));
     }
     check_private(env, &defining, &method.visibility, name)?;
-    run_method_body(env, None, &defining, &method, args)
+    let bindings = method_bindings(env, None, &defining, &method, &args, type_args)?;
+    run_method_body(env, None, &defining, &method, args, bindings)
 }
 
 // 📌 プログラム実行（出力・環境・エラー文字列を返す）

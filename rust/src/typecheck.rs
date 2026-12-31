@@ -27,6 +27,116 @@ pub fn infer_types(prog: &Program) -> HashMap<String, String> {
     out
 }
 
+// 💡 infer_return_types は関数・メソッド名→推定戻り値型を返す。
+// キーは "fn" / "Class.method"。注釈があれば注釈、無ければ
+// 引数の推定型（呼び出し側から集めた分を含む）で本体を再推定する。
+pub fn infer_return_types(prog: &Program) -> HashMap<String, String> {
+    let mut c = Checker::new(prog);
+    let _ = c.check(prog);
+    let mut out: HashMap<String, String> = HashMap::new();
+    for s in &prog.stmts {
+        match s {
+            Node::Fn(f) => {
+                if !f.return_type.is_empty() {
+                    out.insert(f.name.clone(), normalize_type(&f.return_type));
+                } else {
+                    let t = c.infer_return_with(f, &f.name, None);
+                    if !t.is_empty() && t != "unknown" {
+                        out.insert(f.name.clone(), t);
+                    }
+                }
+            }
+            Node::Class(cls) => {
+                for m in &cls.methods {
+                    let key = format!("{}.{}", cls.name, m.name);
+                    if !m.return_type.is_empty() {
+                        out.insert(key, normalize_type(&m.return_type));
+                    } else {
+                        let t = c.infer_return_with(m, &key, Some(cls));
+                        if !t.is_empty() && t != "unknown" {
+                            out.insert(key, t);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// 💡 infer_field_types は "Class.field"→推定フィールド型を返す
+pub fn infer_field_types(prog: &Program) -> HashMap<String, String> {
+    let mut c = Checker::new(prog);
+    let _ = c.check(prog);
+    let mut out: HashMap<String, String> = HashMap::new();
+    for s in &prog.stmts {
+        let cls = match s {
+            Node::Class(cls) => cls,
+            _ => continue,
+        };
+        for x in c.chain(cls) {
+            c.collect_field_types(&x);
+            if let Some(fields) = c.field_types.get(&x.name).cloned() {
+                for (name, t) in fields {
+                    if !t.is_empty() && t != "unknown" {
+                        out.entry(format!("{}.{}", cls.name, name)).or_insert(t);
+                    }
+                }
+            }
+        }
+        // 💡 this.field = 引数 の引数推定型（呼び出し側由来）も拾う
+        for m in &cls.methods {
+            fn walk(
+                c: &Checker,
+                stmts: &[Node],
+                cls: &Rc<ClassDecl>,
+                m: &Rc<FnDecl>,
+                out: &mut HashMap<String, String>,
+            ) {
+                for st in stmts {
+                    match st {
+                        Node::Assign { target, val } => {
+                            if let Node::Member { obj, name } = target.as_ref() {
+                                if let Node::Ident(id) = obj.as_ref() {
+                                    if id == "this" {
+                                        let key = format!("{}.{}", cls.name, name);
+                                        if !out.contains_key(&key) {
+                                            let t = c.simple_type_inferred(val, cls, m);
+                                            if !t.is_empty() && t != "unknown" {
+                                                out.insert(key, t);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Node::If { then, else_, .. } => {
+                            walk(c, then, cls, m, out);
+                            walk(c, else_, cls, m, out);
+                        }
+                        Node::While { body, .. } => walk(c, body, cls, m, out),
+                        Node::For { body, .. } => walk(c, body, cls, m, out),
+                        Node::Try {
+                            body,
+                            catch,
+                            finally,
+                            ..
+                        } => {
+                            walk(c, body, cls, m, out);
+                            walk(c, catch, cls, m, out);
+                            walk(c, finally, cls, m, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            walk(&c, &m.body, cls, m, &mut out);
+        }
+    }
+    out
+}
+
 // 💡 is_builtin_type は組み込み型名（正規化後）かどうかを返す
 fn is_builtin_type(t: &str) -> bool {
     matches!(
@@ -35,8 +145,13 @@ fn is_builtin_type(t: &str) -> bool {
     )
 }
 
+// 💡 builtin_types は組み込み型名（正規化後）かどうかを返す
+pub(crate) fn builtin_types(t: &str) -> bool {
+    is_builtin_type(t)
+}
+
 // 💡 normalize_type は型名の表記ゆれ（str/List/number 等）を正規化する
-fn normalize_type(t: &str) -> String {
+pub(crate) fn normalize_type(t: &str) -> String {
     let t = t.trim();
     if t.is_empty() {
         return String::new();
@@ -92,7 +207,7 @@ fn split_type_args(s: &str) -> Vec<String> {
 }
 
 // 💡 type_base_args は型を基底名と型引数に分ける（Box<int> → Box, [int]）
-fn type_base_args(t: &str) -> (String, Vec<String>) {
+pub(crate) fn type_base_args(t: &str) -> (String, Vec<String>) {
     let t = normalize_type(t);
     if let Some(i) = t.find('<') {
         if t.ends_with('>') {
@@ -104,12 +219,12 @@ fn type_base_args(t: &str) -> (String, Vec<String>) {
 }
 
 // 💡 type_param_set は型パラメータ名の集合を作る
-fn type_param_set(params: &[String]) -> HashSet<String> {
+pub(crate) fn type_param_set(params: &[String]) -> HashSet<String> {
     params.iter().cloned().collect()
 }
 
 // 💡 subst_type は型中の型パラメータを束縛で置き換える
-fn subst_type(t: &str, bindings: &HashMap<String, String>) -> String {
+pub(crate) fn subst_type(t: &str, bindings: &HashMap<String, String>) -> String {
     let t = normalize_type(t);
     if let Some(bound) = bindings.get(&t) {
         return bound.clone();
@@ -123,7 +238,7 @@ fn subst_type(t: &str, bindings: &HashMap<String, String>) -> String {
 }
 
 // 💡 num_type は数値リテラルが整数値なら int、そうでなければ float を返す
-fn num_type(v: f64) -> String {
+pub(crate) fn num_type(v: f64) -> String {
     if v == (v as i64) as f64 {
         "int".to_string()
     } else {
@@ -132,7 +247,7 @@ fn num_type(v: f64) -> String {
 }
 
 // 💡 unify_elem はリスト・辞書の要素型や戻り値型の単純な統合
-fn unify_elem(a: &str, b: &str) -> String {
+pub(crate) fn unify_elem(a: &str, b: &str) -> String {
     if a.is_empty() {
         return b.to_string();
     }
@@ -146,7 +261,7 @@ fn unify_elem(a: &str, b: &str) -> String {
 }
 
 // 💡 is_numeric は数値型かどうかを返す
-fn is_numeric(t: &str) -> bool {
+pub(crate) fn is_numeric(t: &str) -> bool {
     t == "int" || t == "float"
 }
 
@@ -263,7 +378,7 @@ struct CheckCtx {
 }
 
 // 📌 型検査器（クラス・関数表、推定結果、フィールド型、戻り値キャッシュ）
-struct Checker {
+pub(crate) struct Checker {
     classes: HashMap<String, Rc<ClassDecl>>,
     fns: HashMap<String, Rc<FnDecl>>,
     inferred: HashMap<String, String>,
@@ -272,11 +387,13 @@ struct Checker {
     // 💡 return_cache は関数名→推定戻り値型（再帰ガード付き）
     return_cache: HashMap<String, String>,
     return_busy: HashSet<String>,
+    // 💡 inferred_conflict は呼び出し側推定が衝突した引数キー
+    inferred_conflict: HashSet<String>,
 }
 
 impl Checker {
     // 💡 new はトップレベルのクラス・関数宣言を集めて検査器を作る
-    fn new(prog: &Program) -> Self {
+    pub(crate) fn new(prog: &Program) -> Self {
         let mut c = Checker {
             classes: HashMap::new(),
             fns: HashMap::new(),
@@ -284,11 +401,18 @@ impl Checker {
             field_types: HashMap::new(),
             return_cache: HashMap::new(),
             return_busy: HashSet::new(),
+            inferred_conflict: HashSet::new(),
         };
         for s in &prog.stmts {
             match s {
                 Node::Class(cls) => {
-                    c.classes.insert(cls.name.clone(), cls.clone());
+                    if let Some(prev) = c.classes.get(&cls.name).cloned() {
+                        let mut merged = (*prev).clone();
+                        crate::lower::merge_class_into(&mut merged, cls);
+                        c.classes.insert(cls.name.clone(), Rc::new(merged));
+                    } else {
+                        c.classes.insert(cls.name.clone(), cls.clone());
+                    }
                 }
                 Node::Fn(f) => {
                     c.fns.insert(f.name.clone(), f.clone());
@@ -300,7 +424,7 @@ impl Checker {
     }
 
     // 💡 check は宣言検査のあとトップレベル文を順に検査する
-    fn check(&mut self, prog: &Program) -> Result<(), String> {
+    pub(crate) fn check(&mut self, prog: &Program) -> Result<(), String> {
         self.check_decls()?;
         let top = new_scope(None);
         self.walk_stmts(&prog.stmts, &top, &CheckCtx::default())
@@ -410,7 +534,7 @@ impl Checker {
     }
 
     // 💡 chain は多重継承の線形化（interp/lower と同じ順序）
-    fn chain(&self, cls: &Rc<ClassDecl>) -> Vec<Rc<ClassDecl>> {
+    pub(crate) fn chain(&self, cls: &Rc<ClassDecl>) -> Vec<Rc<ClassDecl>> {
         let mut out = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         self.chain_walk(cls, &mut seen, &mut out);
@@ -436,7 +560,7 @@ impl Checker {
     }
 
     // 💡 find_method は継承チェーン上でメソッドを探し、定義クラスも返す
-    fn find_method(&self, cls: &Rc<ClassDecl>, name: &str) -> Option<(Rc<FnDecl>, Rc<ClassDecl>)> {
+    pub(crate) fn find_method(&self, cls: &Rc<ClassDecl>, name: &str) -> Option<(Rc<FnDecl>, Rc<ClassDecl>)> {
         for x in self.chain(cls) {
             for m in &x.methods {
                 if m.name == name {
@@ -464,7 +588,7 @@ impl Checker {
     }
 
     // 💡 find_static_field は継承チェーン上で静的フィールドを探し、定義クラスも返す
-    fn find_static_field(
+    pub(crate) fn find_static_field(
         &self,
         cls: &Rc<ClassDecl>,
         name: &str,
@@ -480,7 +604,7 @@ impl Checker {
     }
 
     // 💡 compatible は want へ got を代入できるか（unknown/any は常に可、int→float は可）
-    fn compatible(&self, want: &str, got: &str, type_params: &HashSet<String>) -> bool {
+    pub(crate) fn compatible(&self, want: &str, got: &str, type_params: &HashSet<String>) -> bool {
         let want = normalize_type(want);
         let got = normalize_type(got);
         if want.is_empty()
@@ -530,7 +654,7 @@ impl Checker {
 
     // 💡 unify_binding は型パラメータ束縛を1件追加し、既存束縛との不整合をエラーにする
     // 💡 param_type が T / list<T> 等のとき arg_type から T を推定する単純な単一化
-    fn unify_binding(
+    pub(crate) fn unify_binding(
         &self,
         param_type: &str,
         arg_type: &str,
@@ -757,12 +881,15 @@ impl Checker {
                 body,
                 catch_var,
                 catch,
+                finally,
+                ..
             } => {
                 self.walk_stmts(body, sc, ctx)?;
                 if !catch_var.is_empty() {
                     scope_set(sc, catch_var, "unknown", false);
                 }
-                self.walk_stmts(catch, sc, ctx)
+                self.walk_stmts(catch, sc, ctx)?;
+                self.walk_stmts(finally, sc, ctx)
             }
             _ => Ok(()),
         }
@@ -779,6 +906,46 @@ impl Checker {
             format!("{}.{}", ctx.qual_prefix, name)
         };
         self.inferred.insert(key, typ.to_string());
+    }
+
+    // 💡 record_param_inferred は呼び出し側の実引数型から未注釈引数の型を推定する。
+    // 複数呼び出しで衝突したら推定を取り消す（汎用値型へ戻す）。
+    fn record_param_inferred(&mut self, key: &str, typ: &str) {
+        let typ = normalize_type(typ);
+        if typ.is_empty() || typ == "unknown" || typ == "any" || self.inferred_conflict.contains(key) {
+            return;
+        }
+        if let Some(existing) = self.inferred.get(key).cloned() {
+            let merged = crate::runtimecheck::unify_type(&existing, &typ);
+            if merged == "unknown" {
+                self.inferred.remove(key);
+                self.inferred_conflict.insert(key.to_string());
+                return;
+            }
+            self.inferred.insert(key.to_string(), merged);
+            return;
+        }
+        self.inferred.insert(key.to_string(), typ);
+    }
+
+    // 💡 simple_type_inferred は引数推定型を根拠に単純式の型を返す
+    fn simple_type_inferred(&self, n: &Node, cls: &Rc<ClassDecl>, m: &Rc<FnDecl>) -> String {
+        let mut vars: HashMap<String, String> = HashMap::new();
+        for (i, p) in m.params.iter().enumerate() {
+            if i < m.param_types.len() && !m.param_types[i].is_empty() {
+                vars.insert(p.clone(), normalize_type(&m.param_types[i]));
+            } else if let Some(t) = self
+                .inferred
+                .get(&format!("{}.{}.{}", cls.name, m.name, p))
+            {
+                vars.insert(p.clone(), t.clone());
+            }
+        }
+        let t = crate::runtimecheck::annotated_expr_type(n, &vars);
+        if !t.is_empty() {
+            return t;
+        }
+        self.simple_type(n, &vars)
     }
 
     // 💡 check_fn は関数本体を検査する（クラス外文脈）
@@ -959,9 +1126,15 @@ impl Checker {
                 }
                 Node::While { body, .. } => self.collect_fields_from(body, params, fields),
                 Node::For { body, .. } => self.collect_fields_from(body, params, fields),
-                Node::Try { body, catch, .. } => {
+                Node::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
                     self.collect_fields_from(body, params, fields);
                     self.collect_fields_from(catch, params, fields);
+                    self.collect_fields_from(finally, params, fields);
                 }
                 _ => {}
             }
@@ -975,15 +1148,94 @@ impl Checker {
             Node::Str(_) => "string".to_string(),
             Node::Bool(_) => "bool".to_string(),
             Node::Null => "null".to_string(),
-            Node::List(_) => "list".to_string(),
-            Node::Dict { .. } => "dict".to_string(),
+            Node::List(elems) => {
+                let mut elem = String::new();
+                for e in elems {
+                    elem = crate::runtimecheck::unify_type(&elem, &self.simple_type(e, vars));
+                }
+                if !elem.is_empty() && elem != "unknown" {
+                    format!("list<{}>", elem)
+                } else {
+                    "list".to_string()
+                }
+            }
+            Node::Dict { vals, .. } => {
+                let mut elem = String::new();
+                for v in vals {
+                    elem = crate::runtimecheck::unify_type(&elem, &self.simple_type(v, vars));
+                }
+                if !elem.is_empty() && elem != "unknown" {
+                    format!("dict<string,{}>", elem)
+                } else {
+                    "dict".to_string()
+                }
+            }
             Node::Ident(name) => vars
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| "unknown".to_string()),
-            Node::Call { name, .. } => {
+            Node::Call { name, type_args, .. } => {
                 if self.classes.contains_key(name) {
-                    name.clone()
+                    if !type_args.is_empty() {
+                        format!("{}<{}>", name, type_args.join(","))
+                    } else {
+                        name.clone()
+                    }
+                } else {
+                    match name.as_str() {
+                        "len" | "int" => "int".to_string(),
+                        "str" => "string".to_string(),
+                        "range" => "list<int>".to_string(),
+                        _ => "unknown".to_string(),
+                    }
+                }
+            }
+            Node::Binary { op, l, r } => {
+                let lt = self.simple_type(l, vars);
+                let rt = self.simple_type(r, vars);
+                match op.as_str() {
+                    "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=" => "bool".to_string(),
+                    "+" => {
+                        if lt == "string" || rt == "string" {
+                            "string".to_string()
+                        } else if is_numeric(&lt) && is_numeric(&rt) {
+                            unify_elem(&lt, &rt)
+                        } else {
+                            "unknown".to_string()
+                        }
+                    }
+                    "-" | "*" | "%" => {
+                        if is_numeric(&lt) && is_numeric(&rt) {
+                            unify_elem(&lt, &rt)
+                        } else {
+                            "unknown".to_string()
+                        }
+                    }
+                    "/" => {
+                        if is_numeric(&lt) && is_numeric(&rt) {
+                            "float".to_string()
+                        } else {
+                            "unknown".to_string()
+                        }
+                    }
+                    _ => "unknown".to_string(),
+                }
+            }
+            Node::Unary { op, v } => {
+                if op == "!" {
+                    "bool".to_string()
+                } else {
+                    self.simple_type(v, vars)
+                }
+            }
+            Node::Index { obj, .. } => {
+                let (base, args) = type_base_args(&self.simple_type(obj, vars));
+                if base == "list" && !args.is_empty() {
+                    args[0].clone()
+                } else if base == "dict" && args.len() > 1 {
+                    args[1].clone()
+                } else if base == "string" {
+                    "string".to_string()
                 } else {
                     "unknown".to_string()
                 }
@@ -1348,15 +1600,29 @@ impl Checker {
         }
         if let Some(cls) = self.classes.get(name).cloned() {
             let mut param_types: Vec<String> = Vec::new();
+            let mut init_found: Option<(Rc<FnDecl>, Rc<ClassDecl>)> = None;
             match self.find_method(&cls, "init") {
                 Some((init, defining)) => {
                     check_arg_count(&cls.name, init.params.len(), args.len())?;
                     self.check_private_access(&defining, &init.visibility, "init", ctx)?;
                     param_types = init.param_types.clone();
+                    init_found = Some((init, defining));
                 }
                 None => {
                     if !args.is_empty() {
                         return Err(format!("クラス {} には init がありません", cls.name));
+                    }
+                }
+            }
+            if let Some((init, defining)) = &init_found {
+                for (i, param) in init.params.iter().enumerate() {
+                    if (i >= param_types.len() || param_types[i].is_empty())
+                        && i < arg_types.len()
+                    {
+                        self.record_param_inferred(
+                            &format!("{}.init.{}", defining.name, param),
+                            &arg_types[i].clone(),
+                        );
                     }
                 }
             }
@@ -1390,6 +1656,16 @@ impl Checker {
                 &arg_types,
                 ctx,
             )?;
+            for (i, param) in f.params.iter().enumerate() {
+                if (i >= f.param_types.len() || f.param_types[i].is_empty())
+                    && i < arg_types.len()
+                {
+                    self.record_param_inferred(
+                        &format!("{}.{}", f.name, param),
+                        &arg_types[i].clone(),
+                    );
+                }
+            }
             if !f.return_type.is_empty() {
                 return Ok(subst_type(&f.return_type, &bindings));
             }
@@ -1414,21 +1690,7 @@ impl Checker {
             return "unknown".to_string();
         }
         self.return_busy.insert(f.name.clone());
-        let sc = new_scope(None);
-        for (i, p) in f.params.iter().enumerate() {
-            let typ = if i < f.param_types.len() && !f.param_types[i].is_empty() {
-                normalize_type(&f.param_types[i])
-            } else {
-                "unknown".to_string()
-            };
-            scope_set(&sc, p, &typ, false);
-        }
-        let ctx = CheckCtx {
-            type_params: type_param_set(&f.type_params),
-            ..CheckCtx::default()
-        };
-        let mut result = String::new();
-        self.walk_returns(&f.body, &sc, &ctx, &mut result);
+        let mut result = self.infer_return_with(f, &f.name.clone(), None);
         self.return_busy.remove(&f.name);
         if result.is_empty() {
             result = "null".to_string();
@@ -1437,8 +1699,138 @@ impl Checker {
         result
     }
 
+    // 💡 infer_return_with は引数推定型とローカル型を追いながら戻り値型を推定する。
+    // qual は推定キー接頭辞（"fn" / "Class.method"）、cls はメソッドの所属クラス。
+    fn infer_return_with(
+        &mut self,
+        f: &Rc<FnDecl>,
+        qual: &str,
+        cls: Option<&Rc<ClassDecl>>,
+    ) -> String {
+        let key = qual.to_string();
+        if self.return_busy.contains(&key) && cls.is_some() {
+            return "unknown".to_string();
+        }
+        let sc = new_scope(None);
+        for (i, p) in f.params.iter().enumerate() {
+            let typ = if i < f.param_types.len() && !f.param_types[i].is_empty() {
+                normalize_type(&f.param_types[i])
+            } else if let Some(t) = self.inferred.get(&format!("{}.{}", qual, p)) {
+                t.clone()
+            } else {
+                "unknown".to_string()
+            };
+            scope_set(&sc, p, &typ, false);
+        }
+        let mut tp = type_param_set(&f.type_params);
+        if let Some(cls) = cls {
+            for p in &cls.type_params {
+                tp.insert(p.clone());
+            }
+        }
+        let ctx = CheckCtx {
+            type_params: tp,
+            caller_class: cls.cloned(),
+            ..CheckCtx::default()
+        };
+        let mut result = String::new();
+        if cls.is_some() {
+            self.return_busy.insert(key.clone());
+        }
+        self.walk_returns(&f.body, &sc, &ctx, &mut result);
+        if cls.is_some() {
+            self.return_busy.remove(&key);
+        }
+        if result.is_empty() {
+            return "null".to_string();
+        }
+        result
+    }
+
     // 💡 walk_returns は return 文を再帰的に辿って戻り値型を統合する（検査エラーは無視）
     fn walk_returns(&mut self, stmts: &[Node], sc: &ScopeRef, ctx: &CheckCtx, result: &mut String) {
+        for s in stmts {
+            match s {
+                Node::Let {
+                    name, val, type_, ..
+                } => {
+                    let mut t = self
+                        .expr_type(val, sc, ctx)
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    if !type_.is_empty() {
+                        t = normalize_type(type_);
+                    }
+                    scope_set(sc, name, &t, !type_.is_empty());
+                }
+                Node::Assign { target, val } => {
+                    let t = self
+                        .expr_type(val, sc, ctx)
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    if let Node::Ident(id) = target.as_ref() {
+                        if !scope_assign_existing(sc, id, &t) {
+                            scope_set(sc, id, &t, false);
+                        }
+                    }
+                }
+                Node::Return { val } => {
+                    let got = match val {
+                        Some(v) => self.expr_type(v, sc, ctx),
+                        None => Ok("unknown".to_string()),
+                    };
+                    if let Ok(t) = got {
+                        *result = crate::runtimecheck::unify_type(result, &t);
+                    }
+                }
+                Node::If { cond, then, else_ } => {
+                    let _ = self.expr_type(cond, sc, ctx);
+                    self.walk_returns(then, sc, ctx, result);
+                    self.walk_returns(else_, sc, ctx, result);
+                }
+                Node::While { cond, body } => {
+                    let _ = self.expr_type(cond, sc, ctx);
+                    self.walk_returns(body, sc, ctx, result);
+                }
+                Node::For { var, iter, body } => {
+                    let iter_type = self.expr_type(iter, sc, ctx).unwrap_or_default();
+                    let (base, args) = type_base_args(&iter_type);
+                    let elem = if base == "list" && !args.is_empty() {
+                        args[0].clone()
+                    } else {
+                        "unknown".to_string()
+                    };
+                    scope_set(sc, var, &elem, false);
+                    self.walk_returns(body, sc, ctx, result);
+                }
+                Node::Try {
+                    body,
+                    catch,
+                    catch_var,
+                    finally,
+                    ..
+                } => {
+                    self.walk_returns(body, sc, ctx, result);
+                    if !catch_var.is_empty() {
+                        scope_set(sc, catch_var, "unknown", false);
+                    }
+                    self.walk_returns(catch, sc, ctx, result);
+                    self.walk_returns(finally, sc, ctx, result);
+                }
+                Node::ExprStmt { val } => {
+                    let _ = self.expr_type(val, sc, ctx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 💡 walk_returns_simple はメソッド戻り値推定用の単純走査（Go版 checkMethodArgsBound と同じ）
+    fn walk_returns_simple(
+        &mut self,
+        stmts: &[Node],
+        sc: &ScopeRef,
+        ctx: &CheckCtx,
+        result: &mut String,
+    ) {
         for s in stmts {
             match s {
                 Node::Return { val } => {
@@ -1451,14 +1843,20 @@ impl Checker {
                     }
                 }
                 Node::If { then, else_, .. } => {
-                    self.walk_returns(then, sc, ctx, result);
-                    self.walk_returns(else_, sc, ctx, result);
+                    self.walk_returns_simple(then, sc, ctx, result);
+                    self.walk_returns_simple(else_, sc, ctx, result);
                 }
-                Node::While { body, .. } => self.walk_returns(body, sc, ctx, result),
-                Node::For { body, .. } => self.walk_returns(body, sc, ctx, result),
-                Node::Try { body, catch, .. } => {
-                    self.walk_returns(body, sc, ctx, result);
-                    self.walk_returns(catch, sc, ctx, result);
+                Node::While { body, .. } => self.walk_returns_simple(body, sc, ctx, result),
+                Node::For { body, .. } => self.walk_returns_simple(body, sc, ctx, result),
+                Node::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    self.walk_returns_simple(body, sc, ctx, result);
+                    self.walk_returns_simple(catch, sc, ctx, result);
+                    self.walk_returns_simple(finally, sc, ctx, result);
                 }
                 _ => {}
             }
@@ -1695,6 +2093,16 @@ impl Checker {
             arg_types,
             ctx,
         )?;
+        for (i, param) in m.params.iter().enumerate() {
+            if (i >= m.param_types.len() || m.param_types[i].is_empty())
+                && i < arg_types.len()
+            {
+                self.record_param_inferred(
+                    &format!("{}.{}", what, param),
+                    &arg_types[i].clone(),
+                );
+            }
+        }
         for (k, v) in recv_bindings {
             bindings.entry(k.clone()).or_insert_with(|| v.clone());
         }
@@ -1726,7 +2134,7 @@ impl Checker {
         }
         self.return_busy.insert(key.clone());
         let mut result = String::new();
-        self.walk_returns(&m.body, &sc, &mctx, &mut result);
+        self.walk_returns_simple(&m.body, &sc, &mctx, &mut result);
         self.return_busy.remove(&key);
         if result.is_empty() {
             result = "null".to_string();

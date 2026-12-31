@@ -37,6 +37,107 @@ func inferTypes(prog *Program) map[string]string {
 	return out
 }
 
+// 💡 inferReturnTypes は関数・メソッド名→推定戻り値型を返す。
+// キーは "fn" / "Class.method"。注釈があれば注釈、無ければ
+// 引数の推定型（呼び出し側から集めた分を含む）で本体を再推定する。
+func inferReturnTypes(prog *Program) map[string]string {
+	c := newChecker(prog)
+	_ = c.check()
+	out := map[string]string{}
+	for _, s := range prog.Stmts {
+		switch n := s.(type) {
+		case *Fn:
+			if n.ReturnType != "" {
+				out[n.Name] = normalizeType(n.ReturnType)
+			} else if t := c.inferReturnWith(n, n.Name, nil); t != "" && t != "unknown" {
+				out[n.Name] = t
+			}
+		case *Class:
+			for _, m := range n.Methods {
+				key := n.Name + "." + m.Name
+				if m.ReturnType != "" {
+					out[key] = normalizeType(m.ReturnType)
+				} else if t := c.inferReturnWith(m, key, n); t != "" && t != "unknown" {
+					out[key] = t
+				}
+			}
+		}
+	}
+	return out
+}
+
+// 💡 inferFieldTypes は "Class.field"→推定フィールド型を返す
+func inferFieldTypes(prog *Program) map[string]string {
+	c := newChecker(prog)
+	_ = c.check()
+	out := map[string]string{}
+	for _, s := range prog.Stmts {
+		cls, ok := s.(*Class)
+		if !ok {
+			continue
+		}
+		for _, x := range c.chain(cls) {
+			c.collectFieldTypes(x)
+			for name, t := range c.fieldTypes[x.Name] {
+				if t != "" && t != "unknown" {
+					if _, exists := out[cls.Name+"."+name]; !exists {
+						out[cls.Name+"."+name] = t
+					}
+				}
+			}
+		}
+		// 💡 this.field = 引数 の引数推定型（呼び出し側由来）も拾う
+		for _, m := range cls.Methods {
+			var walk func(stmts []Node)
+			walk = func(stmts []Node) {
+				for _, st := range stmts {
+					switch n := st.(type) {
+					case *Assign:
+						if mem, ok := n.Target.(*Member); ok {
+							if id, ok := mem.Obj.(*Ident); ok && id.Name == "this" {
+								if _, exists := out[cls.Name+"."+mem.Name]; !exists {
+									if t := c.simpleTypeInferred(n.Val, cls, m); t != "" && t != "unknown" {
+										out[cls.Name+"."+mem.Name] = t
+									}
+								}
+							}
+						}
+					case *If:
+						walk(n.Then)
+						walk(n.Else)
+					case *While:
+						walk(n.Body)
+					case *For:
+						walk(n.Body)
+					case *Try:
+						walk(n.Body)
+						walk(n.Catch)
+						walk(n.Finally)
+					}
+				}
+			}
+			walk(m.Body)
+		}
+	}
+	return out
+}
+
+// 💡 simpleTypeInferred は引数推定型を根拠に単純式の型を返す
+func (c *checker) simpleTypeInferred(n Node, cls *Class, m *Fn) string {
+	vars := map[string]string{}
+	for i, p := range m.Params {
+		if i < len(m.ParamTypes) && m.ParamTypes[i] != "" {
+			vars[p] = normalizeType(m.ParamTypes[i])
+		} else if t, ok := c.inferred[cls.Name+"."+m.Name+"."+p]; ok {
+			vars[p] = t
+		}
+	}
+	if t := annotatedExprType(n, vars); t != "" {
+		return t
+	}
+	return c.simpleType(n, vars)
+}
+
 // 💡 builtinTypes は組み込み型名（正規化後）
 var builtinTypes = map[string]bool{
 	"int": true, "float": true, "string": true, "bool": true,
@@ -121,21 +222,30 @@ type checker struct {
 	// 💡 returnCache は関数名→推定戻り値型（再帰ガード付き）
 	returnCache map[string]string
 	returnBusy  map[string]bool
+	// 💡 inferredConflict は呼び出し側推定が衝突した引数キー
+	inferredConflict map[string]bool
 }
 
 func newChecker(prog *Program) *checker {
 	c := &checker{
-		classes:     map[string]*Class{},
-		fns:         map[string]*Fn{},
-		inferred:    map[string]string{},
-		fieldTypes:  map[string]map[string]string{},
-		returnCache: map[string]string{},
-		returnBusy:  map[string]bool{},
+		classes:          map[string]*Class{},
+		fns:              map[string]*Fn{},
+		inferred:         map[string]string{},
+		fieldTypes:       map[string]map[string]string{},
+		returnCache:      map[string]string{},
+		returnBusy:       map[string]bool{},
+		inferredConflict: map[string]bool{},
 	}
 	for _, s := range prog.Stmts {
 		switch n := s.(type) {
 		case *Class:
-			c.classes[n.Name] = n
+			if prev, dup := c.classes[n.Name]; dup {
+				cp := *prev
+				mergeClassInto(&cp, n)
+				c.classes[n.Name] = &cp
+			} else {
+				c.classes[n.Name] = n
+			}
 		case *Fn:
 			c.fns[n.Name] = n
 		}
@@ -598,7 +708,10 @@ func (c *checker) walkStmt(s Node, sc *scope, ctx checkCtx) error {
 		if n.CatchVar != "" {
 			sc.set(n.CatchVar, "unknown", false)
 		}
-		return c.walkStmts(n.Catch, sc, ctx)
+		if err := c.walkStmts(n.Catch, sc, ctx); err != nil {
+			return err
+		}
+		return c.walkStmts(n.Finally, sc, ctx)
 	case *Break, *Continue:
 	}
 	return nil
@@ -611,6 +724,26 @@ func (c *checker) recordInferred(ctx checkCtx, name, typ string) {
 	key := name
 	if ctx.qualPrefix != "" {
 		key = ctx.qualPrefix + "." + name
+	}
+	c.inferred[key] = typ
+}
+
+// 💡 recordParamInferred は呼び出し側の実引数型から未注釈引数の型を推定する。
+// 複数呼び出しで衝突したら推定を取り消す（汎用値型へ戻す）。
+func (c *checker) recordParamInferred(key, typ string) {
+	typ = normalizeType(typ)
+	if typ == "" || typ == "unknown" || typ == "any" || c.inferredConflict[key] {
+		return
+	}
+	if existing, ok := c.inferred[key]; ok {
+		merged := unifyType(existing, typ)
+		if merged == "unknown" {
+			delete(c.inferred, key)
+			c.inferredConflict[key] = true
+			return
+		}
+		c.inferred[key] = merged
+		return
 	}
 	c.inferred[key] = typ
 }
@@ -766,6 +899,7 @@ func (c *checker) collectFieldTypes(cls *Class) {
 				case *Try:
 					walk(n.Body)
 					walk(n.Catch)
+					walk(n.Finally)
 				}
 			}
 		}
@@ -785,8 +919,22 @@ func (c *checker) simpleType(n Node, vars map[string]string) string {
 	case *Null:
 		return "null"
 	case *List:
+		elem := ""
+		for _, e := range x.Elems {
+			elem = unifyType(elem, c.simpleType(e, vars))
+		}
+		if elem != "" && elem != "unknown" {
+			return "list<" + elem + ">"
+		}
 		return "list"
 	case *Dict:
+		elem := ""
+		for _, v := range x.Vals {
+			elem = unifyType(elem, c.simpleType(v, vars))
+		}
+		if elem != "" && elem != "unknown" {
+			return "dict<string," + elem + ">"
+		}
 		return "dict"
 	case *Ident:
 		if t, ok := vars[x.Name]; ok {
@@ -794,7 +942,56 @@ func (c *checker) simpleType(n Node, vars map[string]string) string {
 		}
 	case *Call:
 		if _, ok := c.classes[x.Name]; ok {
+			if len(x.TypeArgs) > 0 {
+				return x.Name + "<" + strings.Join(x.TypeArgs, ",") + ">"
+			}
 			return x.Name
+		}
+		switch x.Name {
+		case "len", "int":
+			return "int"
+		case "str":
+			return "string"
+		case "range":
+			return "list<int>"
+		}
+	case *Binary:
+		lt := c.simpleType(x.L, vars)
+		rt := c.simpleType(x.R, vars)
+		switch x.Op {
+		case "&&", "||", "==", "!=", "<", "<=", ">", ">=":
+			return "bool"
+		case "+":
+			if lt == "string" || rt == "string" {
+				return "string"
+			}
+			if isNumeric(lt) && isNumeric(rt) {
+				return unifyElem(lt, rt)
+			}
+		case "-", "*", "%":
+			if isNumeric(lt) && isNumeric(rt) {
+				return unifyElem(lt, rt)
+			}
+		case "/":
+			if isNumeric(lt) && isNumeric(rt) {
+				return "float"
+			}
+		}
+	case *Unary:
+		if x.Op == "!" {
+			return "bool"
+		}
+		return c.simpleType(x.V, vars)
+	case *Index:
+		base, args := typeBaseArgs(c.simpleType(x.Obj, vars))
+		if base == "list" && len(args) > 0 {
+			return args[0]
+		}
+		if base == "dict" && len(args) > 1 {
+			return args[1]
+		}
+		if base == "string" {
+			return "string"
 		}
 	}
 	return "unknown"
@@ -1154,6 +1351,13 @@ func (c *checker) callType(x *Call, sc *scope, ctx checkCtx) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if hasInit {
+			for i, param := range init.Params {
+				if (i >= len(paramTypes) || paramTypes[i] == "") && i < len(argTypes) {
+					c.recordParamInferred(defining.Name+".init."+param, argTypes[i])
+				}
+			}
+		}
 		if len(cls.TypeParams) == 0 {
 			return cls.Name, nil
 		}
@@ -1174,6 +1378,11 @@ func (c *checker) callType(x *Call, sc *scope, ctx checkCtx) (string, error) {
 		bindings, err := c.checkCallArgs(fn.Name, fn.TypeParams, x.TypeArgs, fn.ParamTypes, argTypes, ctx)
 		if err != nil {
 			return "", err
+		}
+		for i, param := range fn.Params {
+			if (i >= len(fn.ParamTypes) || fn.ParamTypes[i] == "") && i < len(argTypes) {
+				c.recordParamInferred(fn.Name+"."+param, argTypes[i])
+			}
 		}
 		if fn.ReturnType != "" {
 			return substType(fn.ReturnType, bindings), nil
@@ -1196,42 +1405,101 @@ func (c *checker) inferReturn(fn *Fn) string {
 	}
 	c.returnBusy[fn.Name] = true
 	defer delete(c.returnBusy, fn.Name)
+	result := c.inferReturnWith(fn, fn.Name, nil)
+	if result == "" {
+		result = "null"
+	}
+	c.returnCache[fn.Name] = result
+	return result
+}
+
+// 💡 inferReturnWith は引数推定型とローカル型を追いながら戻り値型を推定する。
+// qual は推定キー接頭辞（"fn" / "Class.method"）、cls はメソッドの所属クラス。
+func (c *checker) inferReturnWith(fn *Fn, qual string, cls *Class) string {
+	key := qual
+	if c.returnBusy[key] && cls != nil {
+		return "unknown"
+	}
 	sc := newScope(nil)
 	for i, p := range fn.Params {
 		typ := "unknown"
 		if i < len(fn.ParamTypes) && fn.ParamTypes[i] != "" {
 			typ = normalizeType(fn.ParamTypes[i])
+		} else if t, ok := c.inferred[qual+"."+p]; ok {
+			typ = t
 		}
 		sc.set(p, typ, false)
 	}
-	ctx := checkCtx{typeParams: typeParamSet(fn.TypeParams)}
+	tp := typeParamSet(fn.TypeParams)
+	if cls != nil {
+		for _, p := range cls.TypeParams {
+			tp[p] = true
+		}
+	}
+	ctx := checkCtx{typeParams: tp, callerClass: cls}
 	result := ""
 	var walk func(stmts []Node)
 	walk = func(stmts []Node) {
 		for _, s := range stmts {
 			switch n := s.(type) {
+			case *Let:
+				t, err := c.exprType(n.Val, sc, ctx)
+				if err != nil {
+					t = "unknown"
+				}
+				if n.Type != "" {
+					t = normalizeType(n.Type)
+				}
+				sc.set(n.Name, t, n.Type != "")
+			case *Assign:
+				t, err := c.exprType(n.Val, sc, ctx)
+				if err != nil {
+					t = "unknown"
+				}
+				if id, ok := n.Target.(*Ident); ok {
+					if !sc.assignExisting(id.Name, t) {
+						sc.set(id.Name, t, false)
+					}
+				}
 			case *Return:
 				if t, err := c.exprType(n.Val, sc, ctx); err == nil {
-					result = unifyElem(result, t)
+					result = unifyType(result, t)
 				}
 			case *If:
+				_, _ = c.exprType(n.Cond, sc, ctx)
 				walk(n.Then)
 				walk(n.Else)
 			case *While:
+				_, _ = c.exprType(n.Cond, sc, ctx)
 				walk(n.Body)
 			case *For:
+				iterType, _ := c.exprType(n.Iter, sc, ctx)
+				elem := "unknown"
+				if base, args := typeBaseArgs(iterType); base == "list" && len(args) > 0 {
+					elem = args[0]
+				}
+				sc.set(n.Var, elem, false)
 				walk(n.Body)
 			case *Try:
 				walk(n.Body)
+				if n.CatchVar != "" {
+					sc.set(n.CatchVar, "unknown", false)
+				}
 				walk(n.Catch)
+				walk(n.Finally)
+			case *ExprStmt:
+				_, _ = c.exprType(n.Val, sc, ctx)
 			}
 		}
 	}
+	if cls != nil {
+		c.returnBusy[key] = true
+		defer delete(c.returnBusy, key)
+	}
 	walk(fn.Body)
 	if result == "" {
-		result = "null"
+		return "null"
 	}
-	c.returnCache[fn.Name] = result
 	return result
 }
 
@@ -1407,6 +1675,11 @@ func (c *checker) checkMethodArgsBound(
 	if err != nil {
 		return "", err
 	}
+	for i, param := range m.Params {
+		if (i >= len(m.ParamTypes) || m.ParamTypes[i] == "") && i < len(argTypes) {
+			c.recordParamInferred(what+"."+param, argTypes[i])
+		}
+	}
 	for k, v := range recvBindings {
 		if _, ok := bindings[k]; !ok {
 			bindings[k] = v
@@ -1447,6 +1720,7 @@ func (c *checker) checkMethodArgsBound(
 			case *Try:
 				walk(n.Body)
 				walk(n.Catch)
+				walk(n.Finally)
 			}
 		}
 	}

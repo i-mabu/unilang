@@ -1,17 +1,66 @@
 // 📌 クラス lowering（辞書＋メソッドディスパッチ）と構文チェック
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+func joinComma(parts []string) string { return strings.Join(parts, ",") }
 
 // 💡 collectClasses はトップレベルのクラス定義を集める
 func collectClasses(prog *Program) []*Class {
 	var out []*Class
+	byName := map[string]*Class{}
 	for _, s := range prog.Stmts {
 		if c, ok := s.(*Class); ok {
-			out = append(out, c)
+			if prev, dup := byName[c.Name]; dup {
+				mergeClassInto(prev, c)
+				continue
+			}
+			cp := *c
+			byName[c.Name] = &cp
+			out = append(out, &cp)
 		}
 	}
 	return out
+}
+
+// 💡 mergeClassInto は同名クラス再オープン（struct+impl 等）を統合する
+func mergeClassInto(dst, src *Class) {
+	if len(dst.Parents) == 0 {
+		dst.Parents = src.Parents
+	}
+	if len(dst.TypeParams) == 0 {
+		dst.TypeParams = src.TypeParams
+	}
+	seenM := map[string]bool{}
+	for _, m := range dst.Methods {
+		seenM[m.Name] = true
+	}
+	for _, m := range src.Methods {
+		if !seenM[m.Name] {
+			dst.Methods = append(dst.Methods, m)
+		}
+	}
+	seenF := map[string]bool{}
+	for _, f := range dst.Fields {
+		seenF[f.Name] = true
+	}
+	for _, f := range src.Fields {
+		if !seenF[f.Name] {
+			dst.Fields = append(dst.Fields, f)
+		}
+	}
+	seenS := map[string]bool{}
+	for _, f := range dst.StaticFields {
+		seenS[f.Name] = true
+	}
+	for _, f := range src.StaticFields {
+		if !seenS[f.Name] {
+			dst.StaticFields = append(dst.StaticFields, f)
+		}
+	}
 }
 
 // 💡 lowerCtx は lowering 中のクラス表（静的メンバー解決用）。
@@ -247,6 +296,7 @@ func lowerClasses(prog *Program) *Program {
 			}
 		}
 		params := []string{}
+		var paramTypes []string
 		body := []Node{
 			&Let{Name: "_this", Val: &Dict{Keys: []string{"__class"}, Vals: []Node{&Str{c.Name}}}},
 		}
@@ -270,21 +320,52 @@ func lowerClasses(prog *Program) *Program {
 		}
 		if init != nil {
 			params = init.Fn.Params
+			paramTypes = init.Fn.ParamTypes
 			ictx := ctx
 			ictx.defining = init.Defining
 			body = append(body, lowerStmtsCtx(init.Fn.Body, ictx)...)
 		}
 		body = append(body, &Return{&Ident{"_this"}})
-		out.Stmts = append(out.Stmts, &Fn{Name: c.Name, Params: params, Body: body})
+		ctorReturn := c.Name
+		if len(c.TypeParams) > 0 {
+			ctorReturn += "<" + joinComma(c.TypeParams) + ">"
+		}
+		out.Stmts = append(out.Stmts, &Fn{
+			Name: c.Name, Params: params, Body: body,
+			TypeParams: c.TypeParams, ParamTypes: paramTypes, ReturnType: ctorReturn,
+		})
 		for _, mo := range methods {
 			m := mo.Fn
 			if m.Name == "init" {
 				continue
 			}
-			// 💡 静的メソッドも _this 付きで生成する。ClassName.m() は _this=null で呼び、
-			// ディスパッチ表（生成側）が obj を渡してもそのまま通る後方互換形。
 			mctx := ctx
 			mctx.defining = mo.Defining
+			methodParamTypes := make([]string, 0, len(m.Params)+1)
+			thisType := c.Name
+			if len(c.TypeParams) > 0 {
+				thisType += "<" + joinComma(c.TypeParams) + ">"
+			}
+			methodParamTypes = append(methodParamTypes, thisType)
+			for i := range m.Params {
+				if i < len(m.ParamTypes) {
+					methodParamTypes = append(methodParamTypes, m.ParamTypes[i])
+				} else {
+					methodParamTypes = append(methodParamTypes, "")
+				}
+			}
+			methodTypeParams := append([]string{}, c.TypeParams...)
+			for _, tp := range m.TypeParams {
+				found := false
+				for _, existing := range methodTypeParams {
+					if existing == tp {
+						found = true
+					}
+				}
+				if !found {
+					methodTypeParams = append(methodTypeParams, tp)
+				}
+			}
 			out.Stmts = append(out.Stmts, &Fn{
 				Name:       c.Name + "_" + m.Name,
 				Params:     append([]string{"_this"}, m.Params...),
@@ -292,9 +373,9 @@ func lowerClasses(prog *Program) *Program {
 				Async:      m.Async,
 				Static:     m.Static,
 				Visibility: m.Visibility,
-				ParamTypes: m.ParamTypes,
+				ParamTypes: methodParamTypes,
 				ReturnType: m.ReturnType,
-				TypeParams: m.TypeParams,
+				TypeParams: methodTypeParams,
 			})
 		}
 	}
@@ -363,7 +444,7 @@ func lowerStmtCtx(s Node, ctx lowerCtx) Node {
 	case *Throw:
 		return &Throw{lowerExprCtx(n.Val, ctx)}
 	case *Try:
-		return &Try{lowerStmtsCtx(n.Body, ctx), n.CatchVar, lowerStmtsCtx(n.Catch, ctx)}
+		return &Try{Body: lowerStmtsCtx(n.Body, ctx), CatchVar: n.CatchVar, Catch: lowerStmtsCtx(n.Catch, ctx), Finally: lowerStmtsCtx(n.Finally, ctx), HasCatch: n.HasCatch}
 	case *Class:
 		return n
 	}
@@ -470,6 +551,9 @@ func checkTryBody(prog *Program, target string) error {
 				if err := walkStmts(n.Catch, inTry); err != nil {
 					return err
 				}
+				if err := walkStmts(n.Finally, inTry); err != nil {
+					return err
+				}
 			case *If:
 				if err := walkStmts(n.Then, inTry); err != nil {
 					return err
@@ -538,6 +622,7 @@ func classFields(c *Class) []string {
 			case *Try:
 				walk(n.Body)
 				walk(n.Catch)
+				walk(n.Finally)
 			}
 		}
 	}
@@ -673,7 +758,7 @@ func rewriteSuperStmt(s Node, c *Class, byName map[string]*Class) Node {
 	case *Throw:
 		return &Throw{rewriteSuperExpr(n.Val, c, byName)}
 	case *Try:
-		return &Try{rewriteSuperStmts(n.Body, c, byName), n.CatchVar, rewriteSuperStmts(n.Catch, c, byName)}
+		return &Try{Body: rewriteSuperStmts(n.Body, c, byName), CatchVar: n.CatchVar, Catch: rewriteSuperStmts(n.Catch, c, byName), Finally: rewriteSuperStmts(n.Finally, c, byName), HasCatch: n.HasCatch}
 	}
 	return s
 }
@@ -811,6 +896,7 @@ func hasAsync(prog *Program) bool {
 			case *Try:
 				walkStmts(n.Body)
 				walkStmts(n.Catch)
+				walkStmts(n.Finally)
 			}
 		}
 	}

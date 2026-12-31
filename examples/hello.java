@@ -32,6 +32,136 @@ public class Main {
     static Object pushv(Object a, Object b) { List<Object> o = new ArrayList<>(list(a)); o.add(b); return o; }
     static Object dictOf(Object... kv) { Map<String, Object> m = new LinkedHashMap<>(); for (int i = 0; i + 1 < kv.length; i += 2) m.put(s(kv[i]), kv[i + 1]); return m; }
     static void setindex(Object a, Object i, Object v) { if (a instanceof List) ((List<Object>) a).set((int) num(i), v); else if (a instanceof Map) ((Map<String, Object>) a).put(s(i), v); }
+    static String[] uniTypeParts(String t) {
+        int i = t.indexOf('<');
+        if (i < 0 || !t.endsWith(">")) return new String[]{t};
+        String inner = t.substring(i + 1, t.length() - 1);
+        List<String> args = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int j = 0; j < inner.length(); j++) {
+            char c = inner.charAt(j);
+            if (c == '<') depth++;
+            else if (c == '>') depth--;
+            else if (c == ',' && depth == 0) {
+                args.add(inner.substring(start, j).trim());
+                start = j + 1;
+            }
+        }
+        args.add(inner.substring(start).trim());
+        List<String> out = new ArrayList<>();
+        out.add(t.substring(0, i));
+        out.addAll(args);
+        return out.toArray(new String[0]);
+    }
+    static String uniActualType(Object v) {
+        if (v == null) return "null";
+        if (v instanceof Boolean) return "bool";
+        if (v instanceof Number) return num(v) == Math.floor(num(v)) ? "int" : "float";
+        if (v instanceof String) return "string";
+        if (v instanceof List) return "list";
+        if (v instanceof Map) {
+            Map<?, ?> m = (Map<?, ?>) v;
+            Object cls = m.get("__class");
+            if (cls instanceof String) {
+                Object tags = m.get("__typeArgs");
+                if (tags instanceof List && !((List<?>) tags).isEmpty()) {
+                    List<String> parts = new ArrayList<>();
+                    for (Object tag : (List<?>) tags) parts.add(s(tag));
+                    return cls + "<" + String.join(",", parts) + ">";
+                }
+                return (String) cls;
+            }
+            return "dict";
+        }
+        return v.getClass().getSimpleName();
+    }
+    static boolean uniTypeNameCompatible(String want, String got) {
+        if (want.equals(got) || want.equals("unknown") || got.equals("unknown") || want.equals("any") || got.equals("any")) return true;
+        if (want.equals("float") && got.equals("int")) return true;
+        String[] wp = uniTypeParts(want);
+        String[] gp = uniTypeParts(got);
+        if (!wp[0].equals(gp[0]) || wp.length != gp.length) return false;
+        for (int i = 1; i < wp.length; i++) {
+            if (!uniTypeNameCompatible(wp[i], gp[i])) return false;
+        }
+        return true;
+    }
+    static Object uniCheckType(Object v, Object wantObj, Object allowedObj) {
+        String want = s(wantObj);
+        String allowed = s(allowedObj);
+        String[] parts = uniTypeParts(want);
+        String base = parts[0];
+        boolean ok = true;
+        switch (base) {
+            case "any":
+            case "unknown":
+                return v;
+            case "int":
+                ok = v instanceof Number && num(v) == Math.floor(num(v));
+                break;
+            case "float":
+                ok = v instanceof Number;
+                break;
+            case "string":
+                ok = v instanceof String;
+                break;
+            case "bool":
+                ok = v instanceof Boolean;
+                break;
+            case "null":
+            case "void":
+                ok = v == null;
+                break;
+            case "list":
+                ok = v instanceof List;
+                if (ok && parts.length > 1) {
+                    for (Object e : (List<?>) v) uniCheckType(e, parts[1], "");
+                }
+                break;
+            case "dict":
+                ok = v instanceof Map;
+                if (ok && parts.length > 2) {
+                    for (Map.Entry<?, ?> e : ((Map<?, ?>) v).entrySet()) {
+                        String k = s(e.getKey());
+                        if (k.equals("__class") || k.equals("__typeArgs")) continue;
+                        uniCheckType(e.getValue(), parts[2], "");
+                    }
+                }
+                break;
+            default: {
+                if (allowed.isEmpty()) return v;
+                ok = v instanceof Map;
+                if (ok) {
+                    Map<String, Object> m = (Map<String, Object>) v;
+                    String cls = s(m.get("__class"));
+                    ok = false;
+                    for (String name : allowed.split(",")) {
+                        if (cls.equals(name)) ok = true;
+                    }
+                    if (ok && parts.length > 1) {
+                        Object tags = m.get("__typeArgs");
+                        if (tags instanceof List) {
+                            List<?> tagList = (List<?>) tags;
+                            if (tagList.size() != parts.length - 1) {
+                                ok = false;
+                            } else {
+                                for (int i = 0; i < tagList.size(); i++) {
+                                    if (!uniTypeNameCompatible(parts[i + 1], s(tagList.get(i)))) ok = false;
+                                }
+                            }
+                        } else {
+                            List<Object> tagList = new ArrayList<>();
+                            for (int i = 1; i < parts.length; i++) tagList.add(parts[i]);
+                            m.put("__typeArgs", tagList);
+                        }
+                    }
+                }
+            }
+        }
+        if (!ok) throw new RuntimeException("型検査エラー: 期待 " + want + "、実際 " + uniActualType(v));
+        return v;
+    }
 static Object total(Object xs) {
     Object sum = 0.0;
     for (Object x : list(xs)) {
