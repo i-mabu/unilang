@@ -31,6 +31,8 @@ type gen struct {
 	returnType string
 	// 💡 hasDisplay はラムダ表示ヘルパー使用時（表示統一用）
 	hasDisplay bool
+	// 💡 topVars は関数から参照されるトップレベル変数（PHP global 宣言用）
+	topVars []string
 }
 
 func (g *gen) line(s string) {
@@ -51,6 +53,9 @@ func generate(prog *Program, target string) (string, error) {
 			return "", err
 		}
 	}
+	// 💡 生成先の予約語と衝突する識別子は複製上で改名する（元ASTは保つ）
+	prog = renameReservedIdents(cloneProgram(prog), target)
+	markCapturedGlobals(prog, target)
 	var info *typedInfo
 	if target == "go" || target == "typescript" || target == "rust" || target == "java" ||
 		target == "csharp" || target == "kotlin" || target == "swift" || target == "c" || target == "cpp" {
@@ -66,6 +71,9 @@ func generate(prog *Program, target string) (string, error) {
 			g.classes[c.Name] = c
 		}
 		g.flatClasses = nativeFlatClasses(prog)
+		if target == "php" {
+			g.topVars = capturedTopVars(prog)
+		}
 		if target == "php" {
 			g.line("<?php")
 			g.sb.WriteString(phpPrelude)
@@ -739,7 +747,10 @@ func (g *gen) stmt(s Node) error {
 				if err := g.phpAsyncBody(n.Params, n.Body); err != nil {
 					return err
 				}
-			} else if err := g.block(n.Body); err != nil {
+			} else if err := func() error {
+				g.emitPhpGlobals(n.Params, n.Body)
+				return g.block(n.Body)
+			}(); err != nil {
 				return err
 			}
 			g.line("}")
@@ -950,6 +961,13 @@ func (g *gen) phpAsyncBody(params []string, body []Node) error {
 	g.indent++
 	g.line("return new UniTask(function()" + use + " {")
 	g.indent++
+	if names := g.phpGlobalNames(params, body); len(names) > 0 {
+		parts := make([]string, len(names))
+		for i, name := range names {
+			parts[i] = "$" + name
+		}
+		g.line("global " + strings.Join(parts, ", ") + ";")
+	}
 	for _, s := range body {
 		if err := g.stmt(s); err != nil {
 			return err
@@ -1294,7 +1312,10 @@ func (g *gen) classStmt(n *Class) error {
 				if err := g.phpAsyncBody(m.Params, m.Body); err != nil {
 					return err
 				}
-			} else if err := g.block(m.Body); err != nil {
+			} else if err := func() error {
+				g.emitPhpGlobals(m.Params, m.Body)
+				return g.block(m.Body)
+			}(); err != nil {
 				return err
 			}
 			g.line("}")
@@ -1644,6 +1665,21 @@ func (g *gen) flatClassStmt(n *Class) error {
 		if init != nil || len(fields) > 0 {
 			g.line("public function __construct(" + phpParams(initParams) + ") {")
 			g.indent++
+			{
+				var initExprs []Node
+				for _, fo := range fields {
+					if fo.Field.Val != nil {
+						initExprs = append(initExprs, &ExprStmt{fo.Field.Val})
+					}
+				}
+				if names := g.phpGlobalNames(initParams, initExprs); len(names) > 0 {
+					parts := make([]string, len(names))
+					for i, name := range names {
+						parts[i] = "$" + name
+					}
+					g.line("global " + strings.Join(parts, ", ") + ";")
+				}
+			}
 			for _, fo := range fields {
 				v, err := g.ctxExpr(fo.Defining, false, fo.Field.Val)
 				if err != nil {
@@ -1659,6 +1695,7 @@ func (g *gen) flatClassStmt(n *Class) error {
 		}
 		if init != nil {
 			g.line("public function _uni_init(" + phpParams(initParams) + ") {")
+			g.emitPhpGlobals(initParams, init.Fn.Body)
 			if err := g.ctxBlock(init.Defining, false, init.Fn.Body); err != nil {
 				return err
 			}
@@ -1748,6 +1785,7 @@ func (g *gen) phpMethodBody(defining *Class, static bool, m *Fn) error {
 	if m.Async {
 		err = g.phpAsyncBody(m.Params, m.Body)
 	} else {
+		g.emitPhpGlobals(m.Params, m.Body)
 		err = g.block(m.Body)
 	}
 	g.curDefining, g.curStatic, g.flat = savedDef, savedStatic, savedFlat
@@ -2405,6 +2443,9 @@ func (g *gen) convertGo(node Node, expr string, want string) string {
 		}
 	}
 	switch x := node.(type) {
+	case *Null:
+		// 💡 nil.(map[string]any) は不正なため型付き nil にする（静的メソッドの _this 等）
+		return goTypeName(want, nil) + "(nil)"
 	case *Num:
 		if (normalizeType(want) == "int" || normalizeType(want) == "float") &&
 			!strings.Contains(expr, ".") && !strings.Contains(expr, "e") {
@@ -2469,4 +2510,113 @@ func (g *gen) cloneVars() map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// 💡 phpGlobalNames は関数本体で参照されるトップレベル変数のうち、
+// 引数・ローカルで束縛されていないものを定義順に返す
+func (g *gen) phpGlobalNames(params []string, body []Node) []string {
+	if len(g.topVars) == 0 {
+		return nil
+	}
+	bound := map[string]bool{}
+	for _, p := range params {
+		bound[p] = true
+	}
+	refs := map[string]bool{}
+	var walk func(n Node)
+	var walkAll func(stmts []Node)
+	walkAll = func(stmts []Node) {
+		for _, s := range stmts {
+			walk(s)
+		}
+	}
+	walk = func(n Node) {
+		switch x := n.(type) {
+		case *Ident:
+			refs[x.Name] = true
+		case *Let:
+			bound[x.Name] = true
+			walk(x.Val)
+		case *Assign:
+			walk(x.Target)
+			walk(x.Val)
+		case *ExprStmt:
+			walk(x.Val)
+		case *If:
+			walk(x.Cond)
+			walkAll(x.Then)
+			walkAll(x.Else)
+		case *While:
+			walk(x.Cond)
+			walkAll(x.Body)
+		case *For:
+			bound[x.Var] = true
+			walk(x.Iter)
+			walkAll(x.Body)
+		case *Return:
+			walk(x.Val)
+		case *Throw:
+			walk(x.Val)
+		case *Try:
+			if x.CatchVar != "" {
+				bound[x.CatchVar] = true
+			}
+			walkAll(x.Body)
+			walkAll(x.Catch)
+			walkAll(x.Finally)
+		case *List:
+			for _, e := range x.Elems {
+				walk(e)
+			}
+		case *Dict:
+			for _, v := range x.Vals {
+				walk(v)
+			}
+		case *Index:
+			walk(x.Obj)
+			walk(x.Idx)
+		case *Call:
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *Binary:
+			walk(x.L)
+			walk(x.R)
+		case *Member:
+			walk(x.Obj)
+		case *MethodCall:
+			walk(x.Obj)
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *Await:
+			walk(x.Val)
+		case *Unary:
+			walk(x.V)
+		}
+	}
+	walkAll(body)
+	var out []string
+	for _, name := range g.topVars {
+		if refs[name] && !bound[name] {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// 💡 emitPhpGlobals は関数・メソッド本体の先頭に global 宣言を出す
+// （block の直前に呼ぶ。インデントは block と同じ深さに合わせる）
+func (g *gen) emitPhpGlobals(params []string, body []Node) {
+	names := g.phpGlobalNames(params, body)
+	if len(names) == 0 {
+		return
+	}
+	parts := make([]string, len(names))
+	for i, name := range names {
+		parts[i] = "$" + name
+	}
+	g.indent++
+	g.line("global " + strings.Join(parts, ", ") + ";")
+	g.indent--
 }

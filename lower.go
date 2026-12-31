@@ -992,3 +992,391 @@ func effectiveClasses(prog *Program) []*Class {
 	}
 	return out
 }
+
+// 💡 markCapturedGlobals は関数・メソッド・フィールド初期化子から参照される
+// トップレベル変数を Global にする。lowering 系ターゲットではトップレベル
+// 文が main 内ローカルになるため、そのままでは関数から参照できない
+// （静的フィールドと同じグローバル宣言＋定義位置代入へ寄せる）。
+// ネイティブ系（Python/JS/TS）はトップレベルスコープで参照できるため対象外。
+func markCapturedGlobals(prog *Program, target string) {
+	switch target {
+	case "go", "rust", "java", "csharp", "kotlin", "swift", "c", "cpp":
+	case "ruby":
+		renameRubyGlobals(prog)
+		return
+	default:
+		return
+	}
+	refs := map[string]bool{}
+	var walk func(n Node)
+	var walkAll func(stmts []Node)
+	walkAll = func(stmts []Node) {
+		for _, s := range stmts {
+			walk(s)
+		}
+	}
+	walk = func(n Node) {
+		switch x := n.(type) {
+		case *Ident:
+			refs[x.Name] = true
+		case *Let:
+			walk(x.Val)
+		case *Assign:
+			walk(x.Target)
+			walk(x.Val)
+		case *ExprStmt:
+			walk(x.Val)
+		case *If:
+			walk(x.Cond)
+			walkAll(x.Then)
+			walkAll(x.Else)
+		case *While:
+			walk(x.Cond)
+			walkAll(x.Body)
+		case *For:
+			walk(x.Iter)
+			walkAll(x.Body)
+		case *Fn:
+			walkAll(x.Body)
+		case *Class:
+			for _, f := range x.Fields {
+				if f.Val != nil {
+					walk(f.Val)
+				}
+			}
+			for _, m := range x.Methods {
+				walkAll(m.Body)
+			}
+		case *Return:
+			walk(x.Val)
+		case *Throw:
+			walk(x.Val)
+		case *Try:
+			walkAll(x.Body)
+			walkAll(x.Catch)
+			walkAll(x.Finally)
+		case *List:
+			for _, e := range x.Elems {
+				walk(e)
+			}
+		case *Dict:
+			for _, v := range x.Vals {
+				walk(v)
+			}
+		case *Index:
+			walk(x.Obj)
+			walk(x.Idx)
+		case *Call:
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *Binary:
+			walk(x.L)
+			walk(x.R)
+		case *Member:
+			walk(x.Obj)
+		case *MethodCall:
+			walk(x.Obj)
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *Await:
+			walk(x.Val)
+		case *Unary:
+			walk(x.V)
+		}
+	}
+	for _, s := range prog.Stmts {
+		switch s.(type) {
+		case *Fn, *Class:
+			walk(s)
+		}
+	}
+	for _, s := range prog.Stmts {
+		if l, ok := s.(*Let); ok && refs[l.Name] {
+			l.Global = true
+		}
+	}
+}
+
+// 💡 capturedTopVars は関数・メソッド・フィールド初期化子から参照される
+// トップレベル let 変数名を定義順に返す（PHP の global 宣言用）
+func capturedTopVars(prog *Program) []string {
+	refs := map[string]bool{}
+	var walk func(n Node)
+	var walkAll func(stmts []Node)
+	walkAll = func(stmts []Node) {
+		for _, s := range stmts {
+			walk(s)
+		}
+	}
+	walk = func(n Node) {
+		switch x := n.(type) {
+		case *Ident:
+			refs[x.Name] = true
+		case *Let:
+			walk(x.Val)
+		case *Assign:
+			walk(x.Target)
+			walk(x.Val)
+		case *ExprStmt:
+			walk(x.Val)
+		case *If:
+			walk(x.Cond)
+			walkAll(x.Then)
+			walkAll(x.Else)
+		case *While:
+			walk(x.Cond)
+			walkAll(x.Body)
+		case *For:
+			walk(x.Iter)
+			walkAll(x.Body)
+		case *Fn:
+			walkAll(x.Body)
+		case *Class:
+			for _, f := range x.Fields {
+				if f.Val != nil {
+					walk(f.Val)
+				}
+			}
+			for _, m := range x.Methods {
+				walkAll(m.Body)
+			}
+		case *Return:
+			walk(x.Val)
+		case *Throw:
+			walk(x.Val)
+		case *Try:
+			walkAll(x.Body)
+			walkAll(x.Catch)
+			walkAll(x.Finally)
+		case *List:
+			for _, e := range x.Elems {
+				walk(e)
+			}
+		case *Dict:
+			for _, v := range x.Vals {
+				walk(v)
+			}
+		case *Index:
+			walk(x.Obj)
+			walk(x.Idx)
+		case *Call:
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *Binary:
+			walk(x.L)
+			walk(x.R)
+		case *Member:
+			walk(x.Obj)
+		case *MethodCall:
+			walk(x.Obj)
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *Await:
+			walk(x.Val)
+		case *Unary:
+			walk(x.V)
+		}
+	}
+	for _, s := range prog.Stmts {
+		switch s.(type) {
+		case *Fn, *Class:
+			walk(s)
+		}
+	}
+	var out []string
+	for _, s := range prog.Stmts {
+		if l, ok := s.(*Let); ok && refs[l.Name] {
+			out = append(out, l.Name)
+		}
+	}
+	return out
+}
+
+// 💡 renameRubyGlobals は Ruby で def の外のトップレベル変数を参照できるよう
+// 捕捉変数を $name（グローバル変数）へ改名する。同名の引数・ローカルが
+// ある関数内では改名しない。
+func renameRubyGlobals(prog *Program) {
+	captured := map[string]bool{}
+	for _, name := range capturedTopVars(prog) {
+		captured[name] = true
+	}
+	if len(captured) == 0 {
+		return
+	}
+	// 💡 boundNames は関数内で束縛される名前（引数・let・for・catch）
+	boundNames := func(params []string, body []Node) map[string]bool {
+		bound := map[string]bool{}
+		for _, p := range params {
+			bound[p] = true
+		}
+		var walk func(n Node)
+		var walkAll func(stmts []Node)
+		walkAll = func(stmts []Node) {
+			for _, s := range stmts {
+				walk(s)
+			}
+		}
+		walk = func(n Node) {
+			switch x := n.(type) {
+			case *Let:
+				bound[x.Name] = true
+				walk(x.Val)
+			case *Assign:
+				walk(x.Target)
+				walk(x.Val)
+			case *ExprStmt:
+				walk(x.Val)
+			case *If:
+				walk(x.Cond)
+				walkAll(x.Then)
+				walkAll(x.Else)
+			case *While:
+				walk(x.Cond)
+				walkAll(x.Body)
+			case *For:
+				bound[x.Var] = true
+				walk(x.Iter)
+				walkAll(x.Body)
+			case *Return:
+				walk(x.Val)
+			case *Throw:
+				walk(x.Val)
+			case *Try:
+				if x.CatchVar != "" {
+					bound[x.CatchVar] = true
+				}
+				walkAll(x.Body)
+				walkAll(x.Catch)
+				walkAll(x.Finally)
+			case *List:
+				for _, e := range x.Elems {
+					walk(e)
+				}
+			case *Dict:
+				for _, v := range x.Vals {
+					walk(v)
+				}
+			case *Index:
+				walk(x.Obj)
+				walk(x.Idx)
+			case *Call:
+				for _, a := range x.Args {
+					walk(a)
+				}
+			case *Binary:
+				walk(x.L)
+				walk(x.R)
+			case *Member:
+				walk(x.Obj)
+			case *MethodCall:
+				walk(x.Obj)
+				for _, a := range x.Args {
+					walk(a)
+				}
+			case *Await:
+				walk(x.Val)
+			case *Unary:
+				walk(x.V)
+			}
+		}
+		walkAll(body)
+		return bound
+	}
+	var rename func(n Node, bound map[string]bool)
+	var renameAll func(stmts []Node, bound map[string]bool)
+	renameAll = func(stmts []Node, bound map[string]bool) {
+		for _, s := range stmts {
+			rename(s, bound)
+		}
+	}
+	rename = func(n Node, bound map[string]bool) {
+		switch x := n.(type) {
+		case *Ident:
+			if captured[x.Name] && !bound[x.Name] {
+				x.Name = "$" + x.Name
+			}
+		case *Let:
+			rename(x.Val, bound)
+			if captured[x.Name] && !bound[x.Name] {
+				x.Name = "$" + x.Name
+			}
+		case *Assign:
+			rename(x.Target, bound)
+			rename(x.Val, bound)
+		case *ExprStmt:
+			rename(x.Val, bound)
+		case *If:
+			rename(x.Cond, bound)
+			renameAll(x.Then, bound)
+			renameAll(x.Else, bound)
+		case *While:
+			rename(x.Cond, bound)
+			renameAll(x.Body, bound)
+		case *For:
+			rename(x.Iter, bound)
+			renameAll(x.Body, bound)
+		case *Fn:
+			inner := boundNames(x.Params, x.Body)
+			for k := range bound {
+				inner[k] = true
+			}
+			renameAll(x.Body, inner)
+		case *Class:
+			for _, f := range x.Fields {
+				if f.Val != nil {
+					rename(f.Val, map[string]bool{})
+				}
+			}
+			for _, f := range x.StaticFields {
+				if f.Val != nil {
+					rename(f.Val, map[string]bool{})
+				}
+			}
+			for _, m := range x.Methods {
+				renameAll(m.Body, boundNames(m.Params, m.Body))
+			}
+		case *Return:
+			rename(x.Val, bound)
+		case *Throw:
+			rename(x.Val, bound)
+		case *Try:
+			renameAll(x.Body, bound)
+			renameAll(x.Catch, bound)
+			renameAll(x.Finally, bound)
+		case *List:
+			for _, e := range x.Elems {
+				rename(e, bound)
+			}
+		case *Dict:
+			for _, v := range x.Vals {
+				rename(v, bound)
+			}
+		case *Index:
+			rename(x.Obj, bound)
+			rename(x.Idx, bound)
+		case *Call:
+			for _, a := range x.Args {
+				rename(a, bound)
+			}
+		case *Binary:
+			rename(x.L, bound)
+			rename(x.R, bound)
+		case *Member:
+			rename(x.Obj, bound)
+		case *MethodCall:
+			rename(x.Obj, bound)
+			for _, a := range x.Args {
+				rename(a, bound)
+			}
+		case *Await:
+			rename(x.Val, bound)
+		case *Unary:
+			rename(x.V, bound)
+		}
+	}
+	renameAll(prog.Stmts, map[string]bool{})
+}

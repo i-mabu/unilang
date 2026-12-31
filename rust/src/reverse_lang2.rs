@@ -6901,8 +6901,13 @@ impl RevCtx {
                     let init = s[s.find('=').unwrap() + 1..].trim().to_string();
                     let v = self.expr(init)?;
                     self.emit(&format!("{}{} = {}", prefix, fname, v));
-                } else {
+                } else if prefix == "static let " {
+                    // 💡 static let は初期化子必須のため null を補う
                     self.emit(&format!("{}{} = null", prefix, fname));
+                } else {
+                    // 💡 初期化子なし宣言は bare let（= null だと型が null に
+                    // 固定され、init 代入後の演算が型検査で弾かれる）
+                    self.emit(&format!("{}{}", prefix, fname));
                 }
             }
             return Ok(true);

@@ -874,23 +874,31 @@ func (t *checkTransform) classNode(cls *Class) Node {
 			Name: f.Name, Val: val, Visibility: f.Visibility, Type: f.Type,
 		})
 	}
+	// 💡 宣言フィールドも引き継ぐ（落とすと lowering/平坦化で初期化子と
+	// private 修飾キーが消え、静的型付けターゲットだけ値が null になる）
 	for _, f := range cls.Fields {
-		nf := &InstanceField{Name: f.Name, Visibility: f.Visibility, Type: f.Type}
+		child := t.cloneState()
+		child.qual = cls.Name
+		child.cls = cls
+		child.typeParams = typeParamSet(cls.TypeParams)
+		// 💡 初期化子は this.他フィールド を参照できる
+		thisType := cls.Name
+		if len(cls.TypeParams) > 0 {
+			thisType += "<" + strings.Join(cls.TypeParams, ",") + ">"
+		}
+		child.vars["this"] = thisType
+		var val Node
 		if f.Val != nil {
-			child := t.cloneState()
-			child.qual = cls.Name
-			child.cls = cls
-			child.typeParams = typeParamSet(cls.TypeParams)
-			child.vars["this"] = cls.Name
 			estimate := t.info.estimateExprType(f.Val, child.vars, child.typeParams)
-			val := child.expr(f.Val)
+			val = child.expr(f.Val)
 			if f.Type != "" {
 				val = child.wrap(val, f.Type, estimate)
 			}
-			t.hasChecks = t.hasChecks || child.hasChecks
-			nf.Val = val
 		}
-		out.Fields = append(out.Fields, nf)
+		t.hasChecks = t.hasChecks || child.hasChecks
+		out.Fields = append(out.Fields, &InstanceField{
+			Name: f.Name, Val: val, Visibility: f.Visibility, Type: f.Type,
+		})
 	}
 	for _, m := range cls.Methods {
 		node := t.fnNode(m, cls.Name+"."+m.Name, cls)

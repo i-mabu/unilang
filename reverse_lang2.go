@@ -4107,8 +4107,13 @@ func (c *revCtx) processField(content string) (bool, error) {
 					return true, err
 				}
 				c.emit(prefix + fname + " = " + v)
-			} else {
+			} else if prefix == "static let " {
+				// 💡 static let は初期化子必須のため null を補う
 				c.emit(prefix + fname + " = null")
+			} else {
+				// 💡 初期化子なし宣言は bare let（= null だと型が null に
+				// 固定され、init 代入後の演算が型検査で弾かれる）
+				c.emit(prefix + fname)
 			}
 		}
 		return true, nil

@@ -688,5 +688,10 @@ func (info *typedInfo) methodSignature(cls *Class, m *Fn, target string) fnSig {
 		ParamTypes: append([]string{cls.Name}, m.ParamTypes...),
 		ReturnType: m.ReturnType, TypeParams: m.TypeParams, Body: m.Body,
 	}
-	return info.signatureForQual(fake, cls.Name+"."+m.Name, target)
+	// 💡 継承メソッドの推定型は定義クラス側 qual にあるためそちらで引く
+	qual := cls.Name + "." + m.Name
+	if _, defining := info.sourceFn(qual); defining != nil {
+		qual = defining.Name + "." + m.Name
+	}
+	return info.signatureForQual(fake, qual, target)
 }

@@ -734,3 +734,161 @@ fin-break
 		}
 	}
 }
+
+func TestDeclaredFieldsAndReservedIdentsAllTargets(t *testing.T) {
+	// 💡 宣言フィールド初期化子が静的型付けターゲットでも落ちないこと、
+	// 生成先予約語（base/object/type/event等）が改名されることを確認する
+	src := `
+let base = 5
+let object = 1
+class A {
+  private let secret: int = 40
+  let x = base
+  fn reveal() { return this.secret + this.x + object }
+}
+class B extends A { let y = this.x + 1 }
+print(B().reveal())
+print(B().y)
+`
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkProgram(prog); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runProgram(prog)
+	if err != nil || out != "46\n6\n" {
+		t.Fatalf("実行不一致: %q %v", out, err)
+	}
+	for _, target := range langTargets {
+		code, err := generate(prog, target)
+		if err != nil {
+			t.Fatalf("%s生成: %v", target, err)
+		}
+		// 💡 private フィールド初期値40と公開フィールド初期化が生成物に残る
+		if !strings.Contains(code, "40") {
+			t.Fatalf("%s: 宣言フィールド初期化子が生成物に無い", target)
+		}
+	}
+	// 💡 C# の base / Kotlin の object はそのままではコンパイルできない
+	cs, err := generate(prog, "csharp")
+	if err != nil || !strings.Contains(cs, "base_uni") {
+		t.Fatalf("csharp: base が改名されていない: %v", err)
+	}
+	kt, err := generate(prog, "kotlin")
+	if err != nil || !strings.Contains(kt, "object_uni") {
+		t.Fatalf("kotlin: object が改名されていない: %v", err)
+	}
+	// 💡 元ASTは改名で壊れない（他ターゲット生成へ影響しない）
+	py, err := generate(prog, "python")
+	if err != nil || !strings.Contains(py, "base = 5") {
+		t.Fatalf("python: 元ASTが改名で壊れている: %v", err)
+	}
+}
+
+func TestTOMLNestedTables(t *testing.T) {
+	// 💡 2段以上の入れ子辞書は [a.b] 形式で出し、逆変換で戻る
+	src := "let cfg = {\"server\": {\"host\": \"localhost\", \"tls\": {\"enabled\": true, \"port\": 443}}, \"name\": \"x\"}\n"
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, env, err := runProgram(prog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := convertFormat(env, "toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"name = \"x\"", "[cfg]", "[cfg.server]", "[cfg.server.tls]", "enabled = true"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("TOML出力に %q が無い:\n%s", want, out)
+		}
+	}
+	uni, err := fromFormat("toml", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := parse(uni + "print(cfg.server.tls.port)\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := runProgram(p)
+	if err != nil || got != "443\n" {
+		t.Fatalf("TOML往復不一致: %q %v (%s)", got, err, uni)
+	}
+}
+
+func TestCapturedGlobalsAllTargets(t *testing.T) {
+	// 💡 関数・メソッド・フィールド初期化子からトップレベル変数を参照・
+	// 代入できること（lowering系はグローバル化、Rubyは$name、PHPはglobal宣言）
+	src := `
+let g = 5
+let counter = 0
+fn bump() { counter = counter + 1; return counter + g }
+class C {
+  let x = g + 1
+  fn get() { return this.x + g }
+}
+print(bump())
+g = 10
+print(bump())
+print(C().get())
+`
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runProgram(prog)
+	if err != nil || out != "6\n12\n21\n" {
+		t.Fatalf("実行不一致: %q %v", out, err)
+	}
+	for _, target := range langTargets {
+		code, err := generate(prog, target)
+		if err != nil {
+			t.Fatalf("%s生成: %v", target, err)
+		}
+		switch target {
+		case "ruby":
+			if !strings.Contains(code, "$g = 5") || !strings.Contains(code, "$counter") {
+				t.Fatalf("ruby: 捕捉変数が$name化されていない:\n%s", code)
+			}
+		case "php":
+			if !strings.Contains(code, "global $counter, $g;") && !strings.Contains(code, "global $g;") {
+				t.Fatalf("php: global宣言が無い:\n%s", code)
+			}
+		}
+	}
+}
+
+func TestGoDispatchAndStaticNil(t *testing.T) {
+	// 💡 継承メソッドのディスパッチ引数キャストと静的メソッドの
+	// 型付き nil _this が生成されること（生成Goがコンパイルできる形）
+	src := `
+class A {
+  static let count: int = 0
+  private let secret: int = 40
+  static fn make() { A.count = A.count + 1; return A.count }
+  fn same(other) { return other.secret }
+}
+class B extends A {}
+print(B.make())
+print(B().same(A()))
+`
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := generate(prog, "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(code, "args[0].(map[string]any)") {
+		t.Fatalf("go: ディスパッチ引数キャストが無い:\n%s", code)
+	}
+	if !strings.Contains(code, "map[string]any(nil)") || strings.Contains(code, "nil.(map[string]any)") {
+		t.Fatalf("go: 静的メソッドの _this が型付き nil でない:\n%s", code)
+	}
+}

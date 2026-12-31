@@ -410,27 +410,31 @@ fn write_yaml(sb: &mut String, v: &Value, indent: &str) {
 
 // 📌 TOML 出力
 fn write_toml(sb: &mut String, data: &Value) -> Result<(), String> {
+    write_toml_table(sb, data, "");
+    Ok(())
+}
+
+// 💡 write_toml_table は入れ子テーブルを [a.b.c] 形式で再帰的に出す。
+// 各階層で通常キーをテーブルより先に出す（後続キーが配下になるのを防ぐ）。
+fn write_toml_table(sb: &mut String, data: &Value, prefix: &str) {
     let mut entries = map_entries(data).unwrap_or_default();
-    // 💡 テーブルより先に通常キーを出す（後続キーがテーブル配下になるのを防ぐ）
     entries.sort_by_key(|(_, v)| matches!(v, Value::Map(_)));
     for (k, v) in &entries {
-        match v {
-            Value::Map(_) => {
-                sb.push_str(&format!("\n[{}]\n", k));
-                for (kk, vv) in map_entries(v).unwrap() {
-                    if matches!(vv, Value::Map(_)) {
-                        return Err(format!(
-                            "TOML変換では2段以上の入れ子は未対応です: {}.{}",
-                            k, kk
-                        ));
-                    }
-                    sb.push_str(&format!("{} = {}\n", kk, toml_value(&vv)));
-                }
-            }
-            _ => sb.push_str(&format!("{} = {}\n", k, toml_value(v))),
+        if !matches!(v, Value::Map(_)) {
+            sb.push_str(&format!("{} = {}\n", k, toml_value(v)));
         }
     }
-    Ok(())
+    for (k, v) in &entries {
+        if matches!(v, Value::Map(_)) {
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{}.{}", prefix, k)
+            };
+            sb.push_str(&format!("\n[{}]\n", path));
+            write_toml_table(sb, v, &path);
+        }
+    }
 }
 
 // 💡 TOML の値表記

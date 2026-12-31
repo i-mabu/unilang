@@ -886,7 +886,12 @@ impl TypedInfo {
             body: m.body.clone(),
             ..Default::default()
         };
-        self.signature_for_qual(&fake, &format!("{}.{}", cls.name, m.name), target)
+        // 💡 継承メソッドの推定型は定義クラス側 qual にあるためそちらで引く
+        let mut qual = format!("{}.{}", cls.name, m.name);
+        if let (_, Some(defining)) = self.source_fn(&qual) {
+            qual = format!("{}.{}", defining.name, m.name);
+        }
+        self.signature_for_qual(&fake, &qual, target)
     }
 }
 
