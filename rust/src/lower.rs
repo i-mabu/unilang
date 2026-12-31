@@ -42,11 +42,7 @@ pub fn merge_class_into(dst: &mut ClassDecl, src: &ClassDecl) {
             dst.fields.push(f.clone());
         }
     }
-    let seen_s: HashSet<String> = dst
-        .static_fields
-        .iter()
-        .map(|f| f.name.clone())
-        .collect();
+    let seen_s: HashSet<String> = dst.static_fields.iter().map(|f| f.name.clone()).collect();
     for f in &src.static_fields {
         if !seen_s.contains(&f.name) {
             dst.static_fields.push(f.clone());
@@ -1125,4 +1121,372 @@ pub fn effective_classes(prog: &Program) -> Vec<Rc<ClassDecl>> {
             Rc::new(flat)
         })
         .collect()
+}
+
+// 💡 collect_refs はノード内の識別子参照名を集める
+pub fn collect_refs(n: &Node, refs: &mut HashSet<String>) {
+    match n {
+        Node::Ident(name) => {
+            refs.insert(name.clone());
+        }
+        Node::Let { val, .. } => collect_refs(val, refs),
+        Node::Assign { target, val } => {
+            collect_refs(target, refs);
+            collect_refs(val, refs);
+        }
+        Node::ExprStmt { val } => collect_refs(val, refs),
+        Node::If { cond, then, else_ } => {
+            collect_refs(cond, refs);
+            for s in then.iter().chain(else_.iter()) {
+                collect_refs(s, refs);
+            }
+        }
+        Node::While { cond, body } => {
+            collect_refs(cond, refs);
+            for s in body {
+                collect_refs(s, refs);
+            }
+        }
+        Node::For { iter, body, .. } => {
+            collect_refs(iter, refs);
+            for s in body {
+                collect_refs(s, refs);
+            }
+        }
+        Node::Fn(f) => {
+            for s in &f.body {
+                collect_refs(s, refs);
+            }
+        }
+        Node::Class(c) => {
+            for f in &c.fields {
+                if let Some(v) = &f.val {
+                    collect_refs(v, refs);
+                }
+            }
+            for m in &c.methods {
+                for s in &m.body {
+                    collect_refs(s, refs);
+                }
+            }
+        }
+        Node::Return { val } => {
+            if let Some(v) = val {
+                collect_refs(v, refs);
+            }
+        }
+        Node::Throw(v) => collect_refs(v, refs),
+        Node::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            for s in body.iter().chain(catch.iter()).chain(finally.iter()) {
+                collect_refs(s, refs);
+            }
+        }
+        Node::List(elems) => {
+            for e in elems {
+                collect_refs(e, refs);
+            }
+        }
+        Node::Dict { vals, .. } => {
+            for v in vals {
+                collect_refs(v, refs);
+            }
+        }
+        Node::Index { obj, idx } => {
+            collect_refs(obj, refs);
+            collect_refs(idx, refs);
+        }
+        Node::Call { args, .. } => {
+            for a in args {
+                collect_refs(a, refs);
+            }
+        }
+        Node::Binary { l, r, .. } => {
+            collect_refs(l, refs);
+            collect_refs(r, refs);
+        }
+        Node::Member { obj, .. } => collect_refs(obj, refs),
+        Node::MethodCall { obj, args, .. } => {
+            collect_refs(obj, refs);
+            for a in args {
+                collect_refs(a, refs);
+            }
+        }
+        Node::Await(v) => collect_refs(v, refs),
+        Node::Unary { v, .. } => collect_refs(v, refs),
+        _ => {}
+    }
+}
+
+// 💡 captured_top_vars は関数・メソッド・フィールド初期化子から参照される
+// トップレベル let 変数名を定義順に返す（PHP の global 宣言用）
+pub fn captured_top_vars(prog: &Program) -> Vec<String> {
+    let mut refs = HashSet::new();
+    for s in &prog.stmts {
+        if matches!(s, Node::Fn(_) | Node::Class(_)) {
+            collect_refs(s, &mut refs);
+        }
+    }
+    let mut out = Vec::new();
+    for s in &prog.stmts {
+        if let Node::Let { name, .. } = s {
+            if refs.contains(name) {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
+// 💡 mark_captured_globals は関数等から参照されるトップレベル変数を
+// Global にする（Go版 markCapturedGlobals と同範囲）。Ruby は $name 化する。
+pub fn mark_captured_globals(prog: &mut Program, target: &str) {
+    match target {
+        "go" | "rust" | "java" | "csharp" | "kotlin" | "swift" | "c" | "cpp" => {}
+        "ruby" => {
+            rename_ruby_globals(prog);
+            return;
+        }
+        _ => return,
+    }
+    let captured: HashSet<String> = captured_top_vars(prog).into_iter().collect();
+    for s in prog.stmts.iter_mut() {
+        if let Node::Let { name, global, .. } = s {
+            if captured.contains(name) {
+                *global = true;
+            }
+        }
+    }
+}
+
+// 💡 bound_names は関数内で束縛される名前（引数・let・for・catch）
+pub fn bound_names(params: &[String], body: &[Node]) -> HashSet<String> {
+    let mut bound: HashSet<String> = params.iter().cloned().collect();
+    fn walk(n: &Node, bound: &mut HashSet<String>) {
+        match n {
+            Node::Let { name, val, .. } => {
+                bound.insert(name.clone());
+                walk(val, bound);
+            }
+            Node::Assign { target, val } => {
+                walk(target, bound);
+                walk(val, bound);
+            }
+            Node::ExprStmt { val } => walk(val, bound),
+            Node::If { cond, then, else_ } => {
+                walk(cond, bound);
+                for s in then.iter().chain(else_.iter()) {
+                    walk(s, bound);
+                }
+            }
+            Node::While { cond, body } => {
+                walk(cond, bound);
+                for s in body {
+                    walk(s, bound);
+                }
+            }
+            Node::For { var, iter, body } => {
+                bound.insert(var.clone());
+                walk(iter, bound);
+                for s in body {
+                    walk(s, bound);
+                }
+            }
+            Node::Return { val } => {
+                if let Some(v) = val {
+                    walk(v, bound);
+                }
+            }
+            Node::Throw(v) => walk(v, bound),
+            Node::Try {
+                body,
+                catch_var,
+                catch,
+                finally,
+                ..
+            } => {
+                if !catch_var.is_empty() {
+                    bound.insert(catch_var.clone());
+                }
+                for s in body.iter().chain(catch.iter()).chain(finally.iter()) {
+                    walk(s, bound);
+                }
+            }
+            Node::List(elems) => {
+                for e in elems {
+                    walk(e, bound);
+                }
+            }
+            Node::Dict { vals, .. } => {
+                for v in vals {
+                    walk(v, bound);
+                }
+            }
+            Node::Index { obj, idx } => {
+                walk(obj, bound);
+                walk(idx, bound);
+            }
+            Node::Call { args, .. } => {
+                for a in args {
+                    walk(a, bound);
+                }
+            }
+            Node::Binary { l, r, .. } => {
+                walk(l, bound);
+                walk(r, bound);
+            }
+            Node::Member { obj, .. } => walk(obj, bound),
+            Node::MethodCall { obj, args, .. } => {
+                walk(obj, bound);
+                for a in args {
+                    walk(a, bound);
+                }
+            }
+            Node::Await(v) => walk(v, bound),
+            Node::Unary { v, .. } => walk(v, bound),
+            _ => {}
+        }
+    }
+    for s in body {
+        walk(s, &mut bound);
+    }
+    bound
+}
+
+// 💡 rename_ruby_globals は Ruby で def の外のトップレベル変数を参照できるよう
+// 捕捉変数を $name（グローバル変数）へ改名する
+fn rename_ruby_globals(prog: &mut Program) {
+    let captured: HashSet<String> = captured_top_vars(prog).into_iter().collect();
+    if captured.is_empty() {
+        return;
+    }
+    fn rename(n: &mut Node, captured: &HashSet<String>, bound: &HashSet<String>) {
+        match n {
+            Node::Ident(name) => {
+                if captured.contains(name) && !bound.contains(name) {
+                    *name = format!("${}", name);
+                }
+            }
+            Node::Let { name, val, .. } => {
+                rename(val, captured, bound);
+                if captured.contains(name) && !bound.contains(name) {
+                    *name = format!("${}", name);
+                }
+            }
+            Node::Assign { target, val } => {
+                rename(target, captured, bound);
+                rename(val, captured, bound);
+            }
+            Node::ExprStmt { val } => rename(val, captured, bound),
+            Node::If { cond, then, else_ } => {
+                rename(cond, captured, bound);
+                for s in then.iter_mut().chain(else_.iter_mut()) {
+                    rename(s, captured, bound);
+                }
+            }
+            Node::While { cond, body } => {
+                rename(cond, captured, bound);
+                for s in body {
+                    rename(s, captured, bound);
+                }
+            }
+            Node::For { iter, body, .. } => {
+                rename(iter, captured, bound);
+                for s in body {
+                    rename(s, captured, bound);
+                }
+            }
+            Node::Fn(f) => {
+                let f = Rc::make_mut(f);
+                let mut inner = bound_names(&f.params, &f.body);
+                inner.extend(bound.iter().cloned());
+                for s in f.body.iter_mut() {
+                    rename(s, captured, &inner);
+                }
+            }
+            Node::Class(c) => {
+                let c = Rc::make_mut(c);
+                for f in c.fields.iter_mut() {
+                    let f = Rc::make_mut(f);
+                    if let Some(v) = &mut f.val {
+                        rename(v, captured, &HashSet::new());
+                    }
+                }
+                for f in c.static_fields.iter_mut() {
+                    let f = Rc::make_mut(f);
+                    if let Some(v) = &mut f.val {
+                        rename(v, captured, &HashSet::new());
+                    }
+                }
+                for m in c.methods.iter_mut() {
+                    let m = Rc::make_mut(m);
+                    let inner = bound_names(&m.params, &m.body);
+                    for s in m.body.iter_mut() {
+                        rename(s, captured, &inner);
+                    }
+                }
+            }
+            Node::Return { val } => {
+                if let Some(v) = val {
+                    rename(v, captured, bound);
+                }
+            }
+            Node::Throw(v) => rename(v, captured, bound),
+            Node::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                for s in body
+                    .iter_mut()
+                    .chain(catch.iter_mut())
+                    .chain(finally.iter_mut())
+                {
+                    rename(s, captured, bound);
+                }
+            }
+            Node::List(elems) => {
+                for e in elems {
+                    rename(e, captured, bound);
+                }
+            }
+            Node::Dict { vals, .. } => {
+                for v in vals {
+                    rename(v, captured, bound);
+                }
+            }
+            Node::Index { obj, idx } => {
+                rename(obj, captured, bound);
+                rename(idx, captured, bound);
+            }
+            Node::Call { args, .. } => {
+                for a in args {
+                    rename(a, captured, bound);
+                }
+            }
+            Node::Binary { l, r, .. } => {
+                rename(l, captured, bound);
+                rename(r, captured, bound);
+            }
+            Node::Member { obj, .. } => rename(obj, captured, bound),
+            Node::MethodCall { obj, args, .. } => {
+                rename(obj, captured, bound);
+                for a in args {
+                    rename(a, captured, bound);
+                }
+            }
+            Node::Await(v) => rename(v, captured, bound),
+            Node::Unary { v, .. } => rename(v, captured, bound),
+            _ => {}
+        }
+    }
+    let empty = HashSet::new();
+    for s in prog.stmts.iter_mut() {
+        rename(s, &captured, &empty);
+    }
 }

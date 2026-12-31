@@ -2,7 +2,9 @@
 use crate::ast::{ClassDecl, FnDecl, InstanceField, Node, Program, StaticField};
 use crate::genruntime::{merge_deps, GuaranteedType, TypedInfo};
 use crate::interp::Instance;
-use crate::runtimecheck::{class_bindings_for, enforced_field_types, type_contains_param, unify_type};
+use crate::runtimecheck::{
+    class_bindings_for, enforced_field_types, type_contains_param, unify_type,
+};
 use crate::typecheck::{
     is_numeric, normalize_type, num_type, subst_type, type_base_args, type_param_set,
 };
@@ -56,8 +58,7 @@ impl TypedInfo {
                 }
             }
             Node::Index { obj, .. } => {
-                let (base, args) =
-                    type_base_args(&self.estimate_expr_type(obj, vars, type_params));
+                let (base, args) = type_base_args(&self.estimate_expr_type(obj, vars, type_params));
                 if base == "list" && !args.is_empty() {
                     return args[0].clone();
                 }
@@ -73,8 +74,7 @@ impl TypedInfo {
                 if let Node::Ident(id) = obj.as_ref() {
                     if let Some(cls) = self.classes.get(id) {
                         if !vars.contains_key(id) {
-                            if let Some(t) = self.inferred.get(&format!("{}.{}", cls.name, name))
-                            {
+                            if let Some(t) = self.inferred.get(&format!("{}.{}", cls.name, name)) {
                                 return t.clone();
                             }
                             for f in &cls.static_fields {
@@ -206,9 +206,7 @@ impl TypedInfo {
                 let lt = self.estimate_expr_type(l, vars, type_params);
                 let rt = self.estimate_expr_type(r, vars, type_params);
                 match op.as_str() {
-                    "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-                        "bool".to_string()
-                    }
+                    "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=" => "bool".to_string(),
                     "+" => {
                         if lt == "string" || rt == "string" {
                             "string".to_string()
@@ -270,9 +268,9 @@ impl TypedInfo {
         for (i, arg) in args.iter().enumerate() {
             if i < param_types.len() && !param_types[i].is_empty() {
                 let arg_type = self.estimate_expr_type(arg, vars, ctx_type_params);
-                let _ = self
-                    .checker
-                    .unify_binding(&param_types[i], &arg_type, &mut bindings, &tp_set);
+                let _ =
+                    self.checker
+                        .unify_binding(&param_types[i], &arg_type, &mut bindings, &tp_set);
             }
         }
         bindings
@@ -352,9 +350,7 @@ impl TypedInfo {
             let (_, recv_args) = type_base_args(recv_type);
             let inst = Instance::new(cls.clone());
             *inst.type_args.borrow_mut() = recv_args;
-            if let Some(class_bindings) =
-                class_bindings_for(&inst, &defining.name, &self.classes)
-            {
+            if let Some(class_bindings) = class_bindings_for(&inst, &defining.name, &self.classes) {
                 for (k, v) in class_bindings {
                     bindings.insert(k, v);
                 }
@@ -365,9 +361,14 @@ impl TypedInfo {
             .iter()
             .map(|pt| subst_type(pt, &bindings))
             .collect();
-        for (k, v) in
-            self.static_bindings(&m.type_params, type_args, &param_types, args, vars, type_params)
-        {
+        for (k, v) in self.static_bindings(
+            &m.type_params,
+            type_args,
+            &param_types,
+            args,
+            vars,
+            type_params,
+        ) {
             bindings.insert(k, v);
         }
         bindings
@@ -613,7 +614,10 @@ impl TypedInfo {
                         return Some(GuaranteedType { typ: est, deps });
                     }
                 }
-                if matches!(op.as_str(), "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                if matches!(
+                    op.as_str(),
+                    "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">="
+                ) {
                     return Some(GuaranteedType {
                         typ: "bool".to_string(),
                         deps: HashSet::new(),
@@ -745,7 +749,8 @@ impl CheckTransform {
     fn record_call(&self, info: &mut TypedInfo, qual: &str, args: &[Node]) {
         let mut call: HashMap<usize, GuaranteedType> = HashMap::new();
         for (i, arg) in args.iter().enumerate() {
-            if let Some(g) = info.guaranteed_expr_type(arg, &self.gvars, &self.vars, &self.type_params)
+            if let Some(g) =
+                info.guaranteed_expr_type(arg, &self.gvars, &self.vars, &self.type_params)
             {
                 call.insert(i, g);
             }
@@ -874,9 +879,11 @@ impl CheckTransform {
                             );
                             match g {
                                 Some(g)
-                                    if info
-                                        .checker
-                                        .compatible(&candidate, &g.typ, &self.type_params) =>
+                                    if info.checker.compatible(
+                                        &candidate,
+                                        &g.typ,
+                                        &self.type_params,
+                                    ) =>
                                 {
                                     self.note_local_candidate(
                                         info,
@@ -926,8 +933,7 @@ impl CheckTransform {
                         }
                     }
                     Node::Index { obj, idx } => {
-                        let obj_type =
-                            info.estimate_expr_type(obj, &self.vars, &self.type_params);
+                        let obj_type = info.estimate_expr_type(obj, &self.vars, &self.type_params);
                         let (base, args) = type_base_args(&obj_type);
                         if base == "list" && !args.is_empty() {
                             val = self.wrap(info, val, &args[0].clone(), &estimate);
@@ -949,16 +955,10 @@ impl CheckTransform {
                             if let Some(cls) = info.classes.get(id).cloned() {
                                 if !self.vars.contains_key(id) {
                                     // 💡 静的フィールド代入
-                                    if let Some((f, _)) =
-                                        info.checker.find_static_field(&cls, name)
+                                    if let Some((f, _)) = info.checker.find_static_field(&cls, name)
                                     {
                                         if !f.type_.is_empty() {
-                                            val = self.wrap(
-                                                info,
-                                                val,
-                                                &f.type_.clone(),
-                                                &estimate,
-                                            );
+                                            val = self.wrap(info, val, &f.type_.clone(), &estimate);
                                         }
                                     }
                                     return Node::Assign {
@@ -971,8 +971,7 @@ impl CheckTransform {
                                 }
                             }
                         }
-                        let obj_type =
-                            info.estimate_expr_type(obj, &self.vars, &self.type_params);
+                        let obj_type = info.estimate_expr_type(obj, &self.vars, &self.type_params);
                         let (base, args) = type_base_args(&obj_type);
                         if let Some(cls) = info.classes.get(&base).cloned() {
                             let mut bindings: HashMap<String, String> = HashMap::new();
@@ -984,12 +983,7 @@ impl CheckTransform {
                             if let Some(ft) =
                                 enforced_field_types(&cls, &info.classes).get(name).cloned()
                             {
-                                val = self.wrap(
-                                    info,
-                                    val,
-                                    &subst_type(&ft, &bindings),
-                                    &estimate,
-                                );
+                                val = self.wrap(info, val, &subst_type(&ft, &bindings), &estimate);
                             }
                         }
                         let obj = self.expr(info, obj);
@@ -1249,7 +1243,7 @@ impl CheckTransform {
     }
 
     fn class_node(&mut self, info: &mut TypedInfo, cls: &Rc<ClassDecl>) -> Node {
-        // 💡 Go版と同じく宣言フィールドは引き継がない（init 代入で生成される）
+        // 💡 宣言フィールドも引き継ぐ（落とすと初期化子と private 修飾キーが消える）
         let mut out = ClassDecl {
             name: cls.name.clone(),
             methods: Vec::new(),
@@ -1267,8 +1261,7 @@ impl CheckTransform {
             child.type_params = type_param_set(&cls.type_params);
             let (estimate, val) = match &f.val {
                 Some(v) => {
-                    let estimate =
-                        info.estimate_expr_type(v, &child.vars, &child.type_params);
+                    let estimate = info.estimate_expr_type(v, &child.vars, &child.type_params);
                     let mut val = child.expr(info, v);
                     if !f.type_.is_empty() {
                         val = child.wrap(info, val, &f.type_.clone(), &estimate);
@@ -1286,13 +1279,48 @@ impl CheckTransform {
                 type_: f.type_.clone(),
             }));
         }
+        for f in &cls.fields {
+            let mut child = self.clone();
+            child.qual = cls.name.clone();
+            child.cls = Some(cls.clone());
+            child.type_params = type_param_set(&cls.type_params);
+            // 💡 初期化子は this.他フィールド を参照できる
+            let this_type = if cls.type_params.is_empty() {
+                cls.name.clone()
+            } else {
+                format!("{}<{}>", cls.name, cls.type_params.join(","))
+            };
+            child.vars.insert("this".to_string(), this_type);
+            let val = match &f.val {
+                Some(v) => {
+                    let estimate = info.estimate_expr_type(v, &child.vars, &child.type_params);
+                    let mut val = child.expr(info, v);
+                    if !f.type_.is_empty() {
+                        val = child.wrap(info, val, &f.type_.clone(), &estimate);
+                    }
+                    Some(Box::new(val))
+                }
+                None => None,
+            };
+            self.has_checks = self.has_checks || child.has_checks;
+            out.fields.push(Rc::new(InstanceField {
+                name: f.name.clone(),
+                val,
+                visibility: f.visibility.clone(),
+                type_: f.type_.clone(),
+            }));
+        }
         for m in &cls.methods {
-            let node = self.fn_node(info, m, &format!("{}.{}", cls.name, m.name), Some(cls.clone()));
+            let node = self.fn_node(
+                info,
+                m,
+                &format!("{}.{}", cls.name, m.name),
+                Some(cls.clone()),
+            );
             if let Node::Fn(f) = node {
                 out.methods.push(f);
             }
         }
-        let _ = InstanceField::default();
         Node::Class(Rc::new(out))
     }
 
@@ -1330,12 +1358,8 @@ impl CheckTransform {
 
     fn expr(&mut self, info: &mut TypedInfo, n: &Node) -> Node {
         match n {
-            Node::Num(_) | Node::Str(_) | Node::Bool(_) | Node::Null | Node::Ident(_) => {
-                n.clone()
-            }
-            Node::List(elems) => {
-                Node::List(elems.iter().map(|e| self.expr(info, e)).collect())
-            }
+            Node::Num(_) | Node::Str(_) | Node::Bool(_) | Node::Null | Node::Ident(_) => n.clone(),
+            Node::List(elems) => Node::List(elems.iter().map(|e| self.expr(info, e)).collect()),
             Node::Dict { keys, vals } => Node::Dict {
                 keys: keys.clone(),
                 vals: vals.iter().map(|v| self.expr(info, v)).collect(),
@@ -1575,8 +1599,7 @@ impl CheckTransform {
             } => (obj.clone(), name.clone(), args.clone(), type_args.clone()),
             _ => return x.clone(),
         };
-        let (cls, recv_type, defining, m) =
-            info.resolve_method(x, &self.vars, &self.type_params);
+        let (cls, recv_type, defining, m) = info.resolve_method(x, &self.vars, &self.type_params);
         let obj = self.expr(info, &obj);
         let mut targs: Vec<Node> = args.iter().map(|a| self.expr(info, a)).collect();
         let (m, defining) = match (m, defining) {
@@ -1695,11 +1718,7 @@ impl TypedInfo {
                     for call in &calls {
                         match call.get(&i) {
                             Some(g)
-                                if self.checker.compatible(
-                                    &inferred,
-                                    &g.typ,
-                                    &HashSet::new(),
-                                ) => {}
+                                if self.checker.compatible(&inferred, &g.typ, &HashSet::new()) => {}
                             _ => {
                                 ok = false;
                                 break;
@@ -1784,8 +1803,11 @@ impl TypedInfo {
             }
         }
         // 💡 戻り値型付け: 全 return が保証型で推定型と一致する場合
-        let returns: Vec<(String, String)> =
-            self.returns.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let returns: Vec<(String, String)> = self
+            .returns
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         for (qual, ret) in returns {
             let (src, _) = self.source_fn(&qual);
             let src = match src {

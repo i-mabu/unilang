@@ -118,7 +118,13 @@ func writeYAML(sb *strings.Builder, v interface{}, indent string) {
 }
 
 func writeTOML(sb *strings.Builder, m *OrderedMap) error {
-	// 💡 テーブルより先に通常キーを出す（後続キーがテーブル配下になるのを防ぐ）
+	writeTOMLTable(sb, m, "")
+	return nil
+}
+
+// 💡 writeTOMLTable は入れ子テーブルを [a.b.c] 形式で再帰的に出す。
+// 各階層で通常キーをテーブルより先に出す（後続キーが配下になるのを防ぐ）。
+func writeTOMLTable(sb *strings.Builder, m *OrderedMap, prefix string) {
 	keys := append([]string{}, m.Keys...)
 	sort.SliceStable(keys, func(i, j int) bool {
 		_, iTable := m.Vals[keys[i]].(*OrderedMap)
@@ -126,21 +132,20 @@ func writeTOML(sb *strings.Builder, m *OrderedMap) error {
 		return !iTable && jTable
 	})
 	for _, k := range keys {
-		v := m.Vals[k]
-		switch x := v.(type) {
-		case *OrderedMap:
-			sb.WriteString("\n[" + k + "]\n")
-			for _, kk := range x.Keys {
-				if _, nested := x.Vals[kk].(*OrderedMap); nested {
-					return fmt.Errorf("TOML変換では2段以上の入れ子は未対応です: %s.%s", k, kk)
-				}
-				sb.WriteString(kk + " = " + tomlValue(x.Vals[kk]) + "\n")
-			}
-		default:
-			sb.WriteString(k + " = " + tomlValue(v) + "\n")
+		if _, isTable := m.Vals[k].(*OrderedMap); !isTable {
+			sb.WriteString(k + " = " + tomlValue(m.Vals[k]) + "\n")
 		}
 	}
-	return nil
+	for _, k := range keys {
+		if x, isTable := m.Vals[k].(*OrderedMap); isTable {
+			path := k
+			if prefix != "" {
+				path = prefix + "." + k
+			}
+			sb.WriteString("\n[" + path + "]\n")
+			writeTOMLTable(sb, x, path)
+		}
+	}
 }
 
 func tomlValue(v interface{}) string {

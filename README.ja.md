@@ -108,7 +108,11 @@ print(total(scores))
 - Rust、Java、C#、Kotlin、Swift、C、C++の生成物には汎用値型
   ランタイムを同梱します。全13言語の生成物はhello/class/継承
   サンプルで実行一致を検証済みです（Kotlin、Swift、Rust、C#は
-  2026-12-31に公式ツールチェーンで検証）。
+  2026-12-31に公式ツールチェーンで検証。Kotlin/Swift/C#は
+  静的/private/多重継承/宣言フィールドのクラスでも実行一致を確認）。
+- 生成先言語の予約語と衝突する識別子（C#の `base`、Kotlinの
+  `object` 等）は、そのターゲットの生成物でのみ `_uni` を付けて
+  改名します。
 
 設計と段階計画は [design.md](design.md) を参照してください。
 

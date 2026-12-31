@@ -116,7 +116,12 @@ source and every conversion result.
 - Rust, Java, C#, Kotlin, Swift, C, and C++ output includes a small
   generic value runtime. All 13 language outputs are verified by
   execution for the hello/class/inheritance samples (Kotlin, Swift,
-  Rust, and C# verified with official toolchains on 2026-12-31).
+  Rust, and C# verified with official toolchains on 2026-12-31,
+  including static/private/multiple-inheritance/declared-field
+  classes for Kotlin, Swift, and C#).
+- Identifiers that collide with a target language's reserved words
+  (for example `base` in C# or `object` in Kotlin) are renamed with a
+  `_uni` suffix in that target's output only.
 
 See [design.md](design.md) for the design and the staged plan.
 

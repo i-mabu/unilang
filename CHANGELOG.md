@@ -78,6 +78,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Declared instance fields (`let` / `private let` in a class body) were
+  dropped by the runtime-check transform, so statically typed targets
+  (TypeScript/Go/Rust/Java/C#/Kotlin/Swift/C/C++) generated constructors
+  without field initializers and private-field keys; values silently
+  became null. Verified by executing the static/private/multiple-
+  inheritance/declared-field class sample with the official Kotlin,
+  Swift, and C# toolchains.
+- Top-level variables referenced from functions, methods, or field
+  initializers were unreachable in generated code for the lowering
+  targets (Go/Rust/Java/C#/Kotlin/Swift/C/C++ emitted them as
+  main-local variables), Ruby, and PHP. They are now emitted as
+  globals (Ruby `$name`, PHP `global` declarations), preserving
+  definition-position initialization and later assignment.
+- TOML output now emits nested dictionaries as `[a.b.c]` tables
+  instead of stopping with an explicit error at two levels.
+- Identifiers colliding with a target language's reserved words
+  (for example `base` in C#, `object` in Kotlin, `type` in Go/Swift,
+  `yield` in Python) are now renamed with a `_uni` suffix in that
+  target's output, in both the Go and Rust binaries.
 - Regenerated stale examples (`hello.go` missing `uniSetIndex`,
   `hello.cs` `ListOf`/`ListLit`, and other targets) with the current
   generators.

@@ -1,16 +1,17 @@
 // 📌 各言語へのコード生成
 use crate::ast::{ClassDecl, FnDecl, Node, Program, StaticField};
-use crate::lower::{
-    check_async_init, check_try_body, class_chain_of, class_fields, collect_classes,
-    effective_classes, effective_methods_origin, ends_with_exit, ends_with_return,
-    field_init_order_of, has_async, is_private_field_of, is_private_method_of, lower_classes,
-    native_flat_classes, private_member_name, resolve_static_field, resolve_static_method,
-    FieldOrigin, MethodOrigin,
-};
 use crate::checkhelpers::{GO_CHECK_HELPER, TS_CHECK_HELPER};
 use crate::gencheck::add_runtime_checks;
 use crate::genruntime::{build_typed_info, FnSig, TypedInfo};
+use crate::lower::{
+    bound_names, captured_top_vars, check_async_init, check_try_body, class_chain_of, class_fields,
+    collect_classes, collect_refs, effective_classes, effective_methods_origin, ends_with_exit,
+    ends_with_return, field_init_order_of, has_async, is_private_field_of, is_private_method_of,
+    lower_classes, mark_captured_globals, native_flat_classes, private_member_name,
+    resolve_static_field, resolve_static_method, FieldOrigin, MethodOrigin,
+};
 use crate::prelude::GO_PRELUDE;
+use crate::reserved::rename_reserved_idents;
 use crate::runtimecheck::type_contains_param;
 use crate::typecheck::{normalize_type, type_base_args, type_param_set};
 use std::collections::{HashMap, HashSet};
@@ -35,6 +36,8 @@ struct Gen {
     qual: String,
     type_params: Vec<String>,
     return_type: String,
+    // 💡 top_vars は関数から参照されるトップレベル変数（PHP global 宣言用）
+    top_vars: Vec<String>,
 }
 
 impl Gen {
@@ -56,6 +59,11 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
         }
         _ => {}
     }
+    // 💡 生成先の予約語と衝突する識別子は複製上で改名する（元ASTは保つ）
+    let mut renamed = prog.clone();
+    rename_reserved_idents(&mut renamed, target);
+    mark_captured_globals(&mut renamed, target);
+    let prog = &renamed;
     // 💡 静的型付けターゲットでは型情報解析と実行時検査挿入を行う
     let mut info: Option<TypedInfo> = None;
     let mut owned_prog: Option<Program> = None;
@@ -82,6 +90,7 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
         qual: String::new(),
         type_params: Vec::new(),
         return_type: String::new(),
+        top_vars: Vec::new(),
     };
     match target {
         "python" | "javascript" | "typescript" | "ruby" | "php" => {
@@ -90,6 +99,9 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
                 g.classes.insert(c.name.clone(), c);
             }
             g.flat_classes = native_flat_classes(prog);
+            if target == "php" {
+                g.top_vars = captured_top_vars(prog);
+            }
             if target == "php" {
                 g.line("<?php");
                 g.sb.push_str(PHP_PRELUDE);
@@ -860,10 +872,7 @@ impl Gen {
                         };
                         let old_var = self.vars.get(var).cloned();
                         if !elem_typed.is_empty() {
-                            self.line(&format!(
-                                "for _, _item := range uniList({}) {{",
-                                iter_expr
-                            ));
+                            self.line(&format!("for _, _item := range uniList({}) {{", iter_expr));
                             self.indent += 1;
                             let converted = cast_go_expr("_item", &elem_typed, &self.type_params);
                             let gt = go_type_name(&elem_typed, &self.type_params);
@@ -893,9 +902,12 @@ impl Gen {
                     "typescript" => {
                         let old_var = self.vars.get(var).cloned();
                         let elem_typed = match &self.info {
-                            Some(info) => {
-                                info.local_type_for(&self.qual, var, "typescript", &self.type_params)
-                            }
+                            Some(info) => info.local_type_for(
+                                &self.qual,
+                                var,
+                                "typescript",
+                                &self.type_params,
+                            ),
                             None => String::new(),
                         };
                         if !elem_typed.is_empty() {
@@ -1023,6 +1035,7 @@ impl Gen {
                 if n.async_ {
                     self.php_async_body(&n.params, &n.body)?;
                 } else {
+                    self.emit_php_globals(&n.params, &n.body);
                     self.block(&n.body)?;
                 }
                 self.line("}");
@@ -1048,8 +1061,11 @@ impl Gen {
                 let tp = if sig.type_params.is_empty() {
                     String::new()
                 } else {
-                    let parts: Vec<String> =
-                        sig.type_params.iter().map(|t| format!("{} any", t)).collect();
+                    let parts: Vec<String> = sig
+                        .type_params
+                        .iter()
+                        .map(|t| format!("{} any", t))
+                        .collect();
                     format!("[{}]", parts.join(", "))
                 };
                 let ret_type = if sig.return_type.is_empty() {
@@ -1080,42 +1096,42 @@ impl Gen {
                     sig.return_type.clone()
                 };
                 let result = (|| -> Result<(), String> {
-                if n.async_ {
-                    // 💡 async は chan any を返す goroutine へ lowering する
+                    if n.async_ {
+                        // 💡 async は chan any を返す goroutine へ lowering する
+                        self.line(&format!(
+                            "func {}{}({}) chan any {{",
+                            n.name,
+                            tp,
+                            params.join(", ")
+                        ));
+                        self.indent += 1;
+                        self.line("_ch := make(chan any, 1)");
+                        self.line("go func() { _ch <- func() any {");
+                        self.indent += 1;
+                        self.block(&n.body)?;
+                        if !ends_with_return(&n.body) {
+                            self.line("return nil");
+                        }
+                        self.indent -= 1;
+                        self.line("}() }()");
+                        self.line("return _ch");
+                        self.indent -= 1;
+                        self.line("}");
+                        return Ok(());
+                    }
                     self.line(&format!(
-                        "func {}{}({}) chan any {{",
+                        "func {}{}({}) {} {{",
                         n.name,
                         tp,
-                        params.join(", ")
+                        params.join(", "),
+                        ret_type
                     ));
-                    self.indent += 1;
-                    self.line("_ch := make(chan any, 1)");
-                    self.line("go func() { _ch <- func() any {");
-                    self.indent += 1;
                     self.block(&n.body)?;
                     if !ends_with_return(&n.body) {
-                        self.line("return nil");
+                        self.line("    return nil");
                     }
-                    self.indent -= 1;
-                    self.line("}() }()");
-                    self.line("return _ch");
-                    self.indent -= 1;
                     self.line("}");
-                    return Ok(());
-                }
-                self.line(&format!(
-                    "func {}{}({}) {} {{",
-                    n.name,
-                    tp,
-                    params.join(", "),
-                    ret_type
-                ));
-                self.block(&n.body)?;
-                if !ends_with_return(&n.body) {
-                    self.line("    return nil");
-                }
-                self.line("}");
-                Ok(())
+                    Ok(())
                 })();
                 self.vars = saved.0;
                 self.qual = saved.1;
@@ -1227,6 +1243,36 @@ impl Gen {
         Ok(())
     }
 
+    // 💡 php_global_names は関数本体で参照されるトップレベル変数のうち、
+    // 引数・ローカルで束縛されていないものを定義順に返す
+    fn php_global_names(&self, params: &[String], body: &[Node]) -> Vec<String> {
+        if self.top_vars.is_empty() {
+            return Vec::new();
+        }
+        let bound = bound_names(params, body);
+        let mut refs = HashSet::new();
+        for s in body {
+            collect_refs(s, &mut refs);
+        }
+        self.top_vars
+            .iter()
+            .filter(|name| refs.contains(*name) && !bound.contains(*name))
+            .cloned()
+            .collect()
+    }
+
+    // 💡 emit_php_globals は関数・メソッド本体の先頭に global 宣言を出す
+    fn emit_php_globals(&mut self, params: &[String], body: &[Node]) {
+        let names = self.php_global_names(params, body);
+        if names.is_empty() {
+            return;
+        }
+        let parts: Vec<String> = names.iter().map(|n| format!("${}", n)).collect();
+        self.indent += 1;
+        self.line(&format!("global {};", parts.join(", ")));
+        self.indent -= 1;
+    }
+
     // 💡 phpAsyncBody は async 本体を遅延実行クロージャに包んでタスクを返す。
     // 💡 引数は use で取り込み、メソッドでは $this が自動で束縛される。
     fn php_async_body(&mut self, params: &[String], body: &[Node]) -> Result<(), String> {
@@ -1239,6 +1285,11 @@ impl Gen {
         self.indent += 1;
         self.line(&format!("return new UniTask(function(){} {{", use_clause));
         self.indent += 1;
+        let names = self.php_global_names(params, body);
+        if !names.is_empty() {
+            let parts: Vec<String> = names.iter().map(|n| format!("${}", n)).collect();
+            self.line(&format!("global {};", parts.join(", ")));
+        }
         for s in body {
             self.stmt(s)?;
         }
@@ -1414,12 +1465,7 @@ impl Gen {
                         let mut field_type = "any".to_string();
                         if let Some(info) = &self.info {
                             if let Some(t) = info.fields.get(&format!("{}.{}", n.name, field)) {
-                                if info.target_eligible(
-                                    "typescript",
-                                    t,
-                                    &n.type_params,
-                                    true,
-                                ) {
+                                if info.target_eligible("typescript", t, &n.type_params, true) {
                                     field_type = t.clone();
                                 }
                             }
@@ -1439,20 +1485,17 @@ impl Gen {
                         } else {
                             ""
                         };
-                        self.line(&format!(
-                            "{}{}({}) {{",
-                            prefix,
-                            name,
-                            m.params.join(", ")
-                        ));
+                        self.line(&format!("{}{}({}) {{", prefix, name, m.params.join(", ")));
                         self.block(&m.body)?;
                         self.line("}");
                         continue;
                     }
                     let sig = match &self.info {
-                        Some(info) => {
-                            info.signature_for_qual(m, &format!("{}.{}", n.name, m.name), "typescript")
-                        }
+                        Some(info) => info.signature_for_qual(
+                            m,
+                            &format!("{}.{}", n.name, m.name),
+                            "typescript",
+                        ),
                         None => FnSig::default(),
                     };
                     let params: Vec<String> = m
@@ -1596,6 +1639,7 @@ impl Gen {
                     if m.async_ {
                         self.php_async_body(&m.params, &m.body)?;
                     } else {
+                        self.emit_php_globals(&m.params, &m.body);
                         self.block(&m.body)?;
                     }
                     self.line("}");
@@ -1736,6 +1780,7 @@ impl Gen {
         let result = if m.async_ {
             self.php_async_body(&m.params, &m.body)
         } else {
+            self.emit_php_globals(&m.params, &m.body);
             self.block(&m.body)
         };
         self.cur_defining = saved.0;
@@ -2037,6 +2082,23 @@ impl Gen {
                         php_params(&init_params)
                     ));
                     self.indent += 1;
+                    {
+                        let init_exprs: Vec<Node> = fields
+                            .iter()
+                            .filter_map(|fo| {
+                                fo.field
+                                    .val
+                                    .as_ref()
+                                    .map(|v| Node::ExprStmt { val: v.clone() })
+                            })
+                            .collect();
+                        let names = self.php_global_names(&init_params, &init_exprs);
+                        if !names.is_empty() {
+                            let parts: Vec<String> =
+                                names.iter().map(|n| format!("${}", n)).collect();
+                            self.line(&format!("global {};", parts.join(", ")));
+                        }
+                    }
                     for fo in &fields {
                         let v = self.ctx_expr(&fo.defining, false, fo.field.val.as_deref())?;
                         self.line(&format!("$this->{} = {};", field_name(fo), v));
@@ -2052,6 +2114,7 @@ impl Gen {
                         "public function _uni_init({}) {{",
                         php_params(&init_params)
                     ));
+                    self.emit_php_globals(&init_params, &init.fn_.body);
                     self.ctx_block(&init.defining, false, &init.fn_.body)?;
                     self.line("}");
                 }
@@ -2125,7 +2188,11 @@ impl Gen {
         finally: &[Node],
         has_catch_flag: bool,
     ) -> Result<(), String> {
-        let catch_var = if catch_var.is_empty() { "_e" } else { catch_var };
+        let catch_var = if catch_var.is_empty() {
+            "_e"
+        } else {
+            catch_var
+        };
         let has_catch = has_catch_flag || !catch.is_empty();
         let has_finally = !finally.is_empty();
         match self.target.as_str() {
@@ -2506,8 +2573,7 @@ impl Gen {
                 let vars = self.vars.clone();
                 if name == "__callMethod" && args.len() >= 2 {
                     if let Node::Str(method) = &args[1] {
-                        let param_types =
-                            info.method_param_types(&args[0], method, &vars, "go");
+                        let param_types = info.method_param_types(&args[0], method, &vars, "go");
                         for (i, typed) in param_types.iter().enumerate() {
                             if i + 2 < parts.len() && !typed.is_empty() {
                                 let converted =
@@ -2517,8 +2583,7 @@ impl Gen {
                         }
                     }
                 } else {
-                    let param_types =
-                        info.call_param_types_for_call(name, &[], args, &vars, "go");
+                    let param_types = info.call_param_types_for_call(name, &[], args, &vars, "go");
                     let offset = if param_types.len() == args.len() + 1 {
                         1
                     } else {
@@ -2704,13 +2769,15 @@ impl Gen {
             && !self.type_params.contains(&normalize_type(want))
         {
             let (base, _) = type_base_args(want);
-            if !info.classes.contains_key(&base)
-                && !crate::genruntime::builtin_type(&base)
-            {
+            if !info.classes.contains_key(&base) && !crate::genruntime::builtin_type(&base) {
                 return expr.to_string();
             }
         }
         match node {
+            Node::Null => {
+                // 💡 nil.(map[string]any) は不正なため型付き nil にする
+                return format!("{}(nil)", go_type_name(want, &[]));
+            }
             Node::Num(_) | Node::Str(_) | Node::Bool(_) | Node::List(_) | Node::Dict { .. } => {
                 return expr.to_string();
             }

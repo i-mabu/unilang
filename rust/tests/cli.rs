@@ -61,7 +61,11 @@ fn run_sample() {
     let out = run_src(
         "let xs = [1, 2, 3]\nfn sum(a) { let s = 0; for x in a { s = s + x } return s }\nprint(sum(xs))\nprint(\"n=\" + str(len(xs)))\n",
     );
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(stdout(&out), "6\nn=3\n");
 }
 
@@ -98,19 +102,41 @@ fn generate_all_targets() {
     f.write_all(b"let xs = [1, 2, 3]\nfn sum(a) { let s = 0; for x in a { s = s + x } return s }\nprint(sum(xs))\n").unwrap();
     let path = f.path().to_string_lossy().to_string();
     for target in [
-        "python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp",
-        "kotlin", "swift", "c", "cpp",
+        "python",
+        "javascript",
+        "typescript",
+        "go",
+        "ruby",
+        "php",
+        "rust",
+        "java",
+        "csharp",
+        "kotlin",
+        "swift",
+        "c",
+        "cpp",
     ] {
         let out = run_cli(&["convert", "--to", target, &path]);
-        assert!(out.status.success(), "{}: {}", target, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            target,
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(!out.stdout.is_empty(), "{}: 空の生成結果", target);
     }
     let mut f2 = tempfile_path();
-    f2.write_all(b"let title = \"x\"\nlet rows = [{\"name\": \"a\", \"score\": 1}]\n").unwrap();
+    f2.write_all(b"let title = \"x\"\nlet rows = [{\"name\": \"a\", \"score\": 1}]\n")
+        .unwrap();
     let path2 = f2.path().to_string_lossy().to_string();
     for fmt in ["json", "yaml", "toml", "xml", "csv", "markdown", "html"] {
         let out = run_cli(&["convert", "--to", fmt, &path2]);
-        assert!(out.status.success(), "{}: {}", fmt, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            fmt,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 
@@ -129,13 +155,19 @@ fn reverse_formats_and_languages() {
     f2.write_all(b"scores = [80, 90, 100]\ndef total(xs):\n    s = 0\n    for x in xs:\n        s += x\n    return s\nprint(total(scores))\n").unwrap();
     let path2 = f2.path().to_string_lossy().to_string();
     let out2 = run_cli(&["convert", "--from", "python", &path2]);
-    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    assert!(
+        out2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
     assert_eq!(stdout(&run_src(&stdout(&out2))), "270\n");
     // 💡 範囲外は明示エラー
     let mut f3 = tempfile_path();
     f3.write_all(b"import os\n").unwrap();
     let path3 = f3.path().to_string_lossy().to_string();
-    assert!(!run_cli(&["convert", "--from", "python", &path3]).status.success());
+    assert!(!run_cli(&["convert", "--from", "python", &path3])
+        .status
+        .success());
 }
 
 #[test]
@@ -144,17 +176,40 @@ fn class_features_all_targets() {
     // super・フィールド初期化順・初期値なし・トップレベル参照の静的初期化
     let src = "let base = 5\nclass A {\n  private let secret: int = 40\n  static let count: int = 0\n  private static let hidden = 2\n  let x = 1\n  fn who() { return \"A\" }\n  fn reveal() { return this.secret + A.hidden }\n  fn same(other) { return other.secret }\n  static fn make() { A.count = A.count + 1; return A.count }\n  private fn whisper() { return \"shh\" }\n  fn say() { return this.whisper() }\n  fn get() { return this.secret }\n}\nclass B extends A {\n  let y = this.x + 1\n  fn get() { return super.get() + 1 }\n}\nclass C {\n  fn who() { return \"C\" }\n  fn world() { return \"B\" }\n}\nclass D extends B, C {\n  let label = \"d\"\n  let note\n  fn both() { return this.who() + this.world() + this.label }\n}\nclass S {\n  static let v = base + 1\n  static fn get() { return S.v }\n}\nprint(D.make())\nprint(D.make())\nprint(A.count)\nlet d = D()\nprint(d.both())\nprint(d.reveal())\nprint(d.same(A()))\nprint(d.say())\nprint(d.get())\nprint(d.y)\nprint(d.note)\nd.note = \"n\"\nprint(d.note)\nprint(S.get())\n";
     let out = run_src(src);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(stdout(&out), "1\n2\n2\nABd\n42\n40\nshh\n41\n2\nnull\nn\n6\n");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        stdout(&out),
+        "1\n2\n2\nABd\n42\n40\nshh\n41\n2\nnull\nn\n6\n"
+    );
     let mut f = tempfile_path();
     f.write_all(src.as_bytes()).unwrap();
     let path = f.path().to_string_lossy().to_string();
     for target in [
-        "python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp",
-        "kotlin", "swift", "c", "cpp",
+        "python",
+        "javascript",
+        "typescript",
+        "go",
+        "ruby",
+        "php",
+        "rust",
+        "java",
+        "csharp",
+        "kotlin",
+        "swift",
+        "c",
+        "cpp",
     ] {
         let out = run_cli(&["convert", "--to", target, &path]);
-        assert!(out.status.success(), "{}: {}", target, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            target,
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(!out.stdout.is_empty(), "{}: 空の生成結果", target);
     }
     // 💡 private フィールドのクラス外アクセス・型不一致・重複宣言は検査エラー
@@ -167,4 +222,106 @@ fn class_features_all_targets() {
         let out = run_src(bad);
         assert!(!out.status.success(), "検査エラーになるはず: {}", bad);
     }
+}
+
+#[test]
+fn declared_fields_and_reserved_idents() {
+    // 💡 宣言フィールド初期化子が静的型付けターゲットでも落ちず、
+    // 生成先予約語（C# base / Kotlin object）が改名されること
+    let src = "let base = 5\nlet object = 1\nclass A {\n  private let secret: int = 40\n  let x = base\n  fn reveal() { return this.secret + this.x + object }\n}\nclass B extends A { let y = this.x + 1 }\nprint(B().reveal())\nprint(B().y)\n";
+    let out = run_src(src);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "46\n6\n");
+    let mut f = tempfile_path();
+    f.write_all(src.as_bytes()).unwrap();
+    let path = f.path().to_string_lossy().to_string();
+    for target in [
+        "python",
+        "javascript",
+        "typescript",
+        "go",
+        "ruby",
+        "php",
+        "rust",
+        "java",
+        "csharp",
+        "kotlin",
+        "swift",
+        "c",
+        "cpp",
+    ] {
+        let out = run_cli(&["convert", "--to", target, &path]);
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            target,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout(&out).contains("40"),
+            "{}: 宣言フィールド初期化子が無い",
+            target
+        );
+    }
+    let out = run_cli(&["convert", "--to", "csharp", &path]);
+    assert!(
+        stdout(&out).contains("base_uni"),
+        "csharp: base が改名されていない"
+    );
+    let out = run_cli(&["convert", "--to", "kotlin", &path]);
+    assert!(
+        stdout(&out).contains("object_uni"),
+        "kotlin: object が改名されていない"
+    );
+}
+
+#[test]
+fn captured_globals_all_targets() {
+    // 💡 関数・メソッド・フィールド初期化子からトップレベル変数を参照できること
+    let src = "let g = 5\nlet counter = 0\nfn bump() { counter = counter + 1; return counter + g }\nclass C {\n  let x = g + 1\n  fn get() { return this.x + g }\n}\nprint(bump())\ng = 10\nprint(bump())\nprint(C().get())\n";
+    let out = run_src(src);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "6\n12\n21\n");
+    let mut f = tempfile_path();
+    f.write_all(src.as_bytes()).unwrap();
+    let path = f.path().to_string_lossy().to_string();
+    for target in [
+        "python",
+        "javascript",
+        "typescript",
+        "go",
+        "ruby",
+        "php",
+        "rust",
+        "java",
+        "csharp",
+        "kotlin",
+        "swift",
+        "c",
+        "cpp",
+    ] {
+        let out = run_cli(&["convert", "--to", target, &path]);
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            target,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty(), "{}: 空の生成結果", target);
+    }
+    let out = run_cli(&["convert", "--to", "ruby", &path]);
+    assert!(
+        stdout(&out).contains("$g = 5"),
+        "ruby: 捕捉変数が$name化されていない"
+    );
+    let out = run_cli(&["convert", "--to", "php", &path]);
+    assert!(stdout(&out).contains("global $"), "php: global宣言が無い");
 }

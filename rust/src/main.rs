@@ -14,6 +14,7 @@ mod lexer;
 mod lower;
 mod parser;
 mod prelude;
+mod reserved;
 mod reverse;
 mod reverse_lang;
 mod reverse_lang2;
