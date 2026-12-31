@@ -1,5 +1,5 @@
 // 📌 構文解析
-use crate::ast::{ClassDecl, FnDecl, Node, Program, StaticField};
+use crate::ast::{ClassDecl, FnDecl, InstanceField, Node, Program, StaticField};
 use crate::lexer::{lex, Token};
 use std::rc::Rc;
 
@@ -662,31 +662,41 @@ impl Parser {
         })
     }
 
-    // 💡 class_member はクラス内のメンバー（fn / static let）を1件読んで cls へ追加する
+    // 💡 class_member はクラス内のメンバー（fn / let）を1件読んで cls へ追加する
     fn class_member(&mut self, cls: &mut ClassDecl) -> Result<(), String> {
         let t = self.peek();
         let mods = self.modifiers()?;
         if self.peek().text == "let" {
             if mods.async_ {
-                return Err(format!("{}行目: 静的フィールドに async は書けません", t.line));
-            }
-            if !mods.static_ {
-                return Err(format!(
-                    "{}行目: クラス内のフィールドは static let で書いてください（インスタンスフィールドは init 内で this.x = ... と代入します）",
-                    t.line
-                ));
+                return Err(format!("{}行目: フィールドに async は書けません", t.line));
             }
             self.next(); // 💡 let を消費する
             let name = self.next();
             if name.kind != "ident" {
-                return Err(format!("{}行目: 静的フィールド名が必要です", name.line));
+                return Err(format!("{}行目: フィールド名が必要です", name.line));
             }
             let typ = self.opt_type_annot()?;
-            self.expect("=")?;
-            let v = self.expr()?;
-            cls.static_fields.push(Rc::new(StaticField {
+            if mods.static_ {
+                // 💡 静的フィールドは初期値必須（クラス定義時に評価する）
+                self.expect("=")?;
+                let v = self.expr()?;
+                cls.static_fields.push(Rc::new(StaticField {
+                    name: name.text,
+                    val: Some(Box::new(v)),
+                    visibility: mods.visibility,
+                    type_: typ,
+                }));
+                return Ok(());
+            }
+            // 💡 インスタンスフィールドは初期値任意（無ければ null）
+            let v = if self.accept("=") {
+                Some(Box::new(self.expr()?))
+            } else {
+                None
+            };
+            cls.fields.push(Rc::new(InstanceField {
                 name: name.text,
-                val: Some(Box::new(v)),
+                val: v,
                 visibility: mods.visibility,
                 type_: typ,
             }));
@@ -694,7 +704,7 @@ impl Parser {
         }
         if self.peek().text != "fn" {
             return Err(format!(
-                "{}行目: クラス内には fn と static let のみ書けます",
+                "{}行目: クラス内には fn と let のみ書けます",
                 t.line
             ));
         }

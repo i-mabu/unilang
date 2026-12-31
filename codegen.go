@@ -11,6 +11,14 @@ type gen struct {
 	target string
 	sb     strings.Builder
 	indent int
+	// 💡 classes / flatClasses はネイティブ生成の静的・private・平坦化解決用
+	classes     map[string]*Class
+	flatClasses map[string]bool
+	// 💡 curDefining は生成中メソッド・初期化子の定義クラス（private 解決用）
+	curDefining *Class
+	curStatic   bool
+	// 💡 flat は生成中クラスが平坦化生成かどうか（super 直接解決用）
+	flat bool
 }
 
 func (g *gen) line(s string) {
@@ -29,12 +37,15 @@ func generate(prog *Program, target string) (string, error) {
 	g := &gen{target: target}
 	switch target {
 	case "python", "javascript", "typescript", "ruby", "php":
-		// 💡 ネイティブクラス生成で未対応の静的/private/多重継承は明示エラー
-		if err := checkNativeClassFeatures(prog, target); err != nil {
-			return "", err
+		// 💡 静的/private/多重継承/宣言フィールドは平坦化生成で対応する
+		g.classes = map[string]*Class{}
+		for _, c := range collectClasses(prog) {
+			g.classes[c.Name] = c
 		}
+		g.flatClasses = nativeFlatClasses(prog)
 		if target == "php" {
 			g.line("<?php")
+			g.sb.WriteString(phpPrelude)
 		}
 		// 💡 Ruby/PHP は遅延実行タスクのヘルパーを同梱する
 		if hasAsync(prog) && target == "ruby" {
@@ -104,11 +115,10 @@ func generate(prog *Program, target string) (string, error) {
 			if f, ok := s.(*Fn); ok {
 				fns = append(fns, f)
 			}
-			// 💡 静的フィールドはパッケージ変数として出す
+			// 💡 静的フィールドはパッケージ変数として宣言し、初期化は
+			// main 内のクラス定義位置で行う（実行順を保つ）
 			if l, ok := s.(*Let); ok && l.Global {
-				if err := g.stmt(l); err != nil {
-					return "", err
-				}
+				g.line("var " + l.Name + " any")
 			}
 		}
 		for _, f := range fns {
@@ -123,6 +133,11 @@ func generate(prog *Program, target string) (string, error) {
 				continue
 			}
 			if l, ok := s.(*Let); ok && l.Global {
+				v, err := g.expr(l.Val)
+				if err != nil {
+					return "", err
+				}
+				g.line(l.Name + " = " + v)
 				continue
 			}
 			if err := g.stmt(s); err != nil {
@@ -155,6 +170,144 @@ func (g *gen) ident(name string) string {
 		return "$" + name
 	}
 	return name
+}
+
+// 💡 semi は文末セミコロンが要るターゲットで ";" を返す
+func (g *gen) semi() string {
+	if g.target == "javascript" || g.target == "typescript" || g.target == "php" {
+		return ";"
+	}
+	return ""
+}
+
+// 💡 classRef は式がクラス名参照ならそのクラスを返す（同名変数での上書きは判別しない）
+func (g *gen) classRef(n Node) *Class {
+	id, ok := n.(*Ident)
+	if !ok || g.classes == nil {
+		return nil
+	}
+	return g.classes[id.Name]
+}
+
+// 💡 nativeMemberName は生成側メンバー名（private は定義クラス修飾）
+func nativeMemberName(defining *Class, name, visibility string) string {
+	if visibility == "private" {
+		return privateMemberName(defining, name)
+	}
+	return name
+}
+
+// 💡 staticAccess は静的フィールド参照の生成形（定義クラス側で共有）
+func (g *gen) staticAccess(defining *Class, f *StaticField) string {
+	name := nativeMemberName(defining, f.Name, f.Visibility)
+	switch g.target {
+	case "ruby":
+		return defining.Name + ".instance_variable_get(:@" + name + ")"
+	case "php":
+		return defining.Name + "::$" + name
+	}
+	return defining.Name + "." + name
+}
+
+// 💡 staticCall は静的メソッド呼び出しの生成形（定義クラス側で共有）
+func (g *gen) staticCall(defining *Class, m *Fn, args []string) string {
+	name := nativeMemberName(defining, m.Name, m.Visibility)
+	if g.target == "php" {
+		return defining.Name + "::" + name + "(" + strings.Join(args, ", ") + ")"
+	}
+	return defining.Name + "." + name + "(" + strings.Join(args, ", ") + ")"
+}
+
+// 💡 objExpr はメンバーアクセスのレシーバ式を生成する。
+// PHP では (new C())->m() のように new へ括弧が要る。
+func (g *gen) objExpr(n Node) (string, error) {
+	o, err := g.expr(n)
+	if err != nil {
+		return "", err
+	}
+	if g.target == "php" {
+		if call, ok := n.(*Call); ok && len(call.Name) > 0 && call.Name[0] >= 'A' && call.Name[0] <= 'Z' {
+			return "(" + o + ")", nil
+		}
+	}
+	return o, nil
+}
+
+// 💡 argSuffix は ", a, b" 形式の引数接尾辞を返す（無ければ ""）
+func argSuffix(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return ", " + strings.Join(args, ", ")
+}
+
+// 💡 superCall は super.method() を第一親の定義への直接呼び出しにする。
+// 平坦化生成ではネイティブ継承が無いため、親クラスのメソッドを
+// 現在のインスタンスへ束縛して呼ぶ形で線形化の意味を保つ。
+func (g *gen) superCall(name string, args []string) (string, error) {
+	parents := g.curDefining.ParentNames()
+	if len(parents) == 0 {
+		return "", fmt.Errorf("%s変換では親クラスが無い super は使えません", g.target)
+	}
+	parentName := parents[0]
+	joined := strings.Join(args, ", ")
+	if name == "init" {
+		switch g.target {
+		case "python":
+			return parentName + "._uni_init(self" + argSuffix(args) + ")", nil
+		case "javascript", "typescript":
+			return parentName + ".prototype._uni_init.call(this" + argSuffix(args) + ")", nil
+		case "ruby", "php":
+			if !g.flat {
+				// 💡 単純生成の子では親 initialize（フィールド初期化込み）を呼ぶ
+				if g.target == "ruby" {
+					return parentName + ".instance_method(:initialize).bind_call(self" + argSuffix(args) + ")", nil
+				}
+				return "(new ReflectionMethod(\"" + parentName + "\", \"__construct\"))->invoke($this" + argSuffix(args) + ")", nil
+			}
+			// 💡 平坦化では定義クラス修飾コピー（_uni_m_定義_init）を呼ぶ。
+			// Ruby の bind_call / PHP の Reflection invoke はレシーバが
+			// 宣言クラスのインスタンスでないと失敗するため使わない。
+			definingName := parentName
+			if parentCls := g.classes[parentName]; parentCls != nil {
+				if def, _, found := resolveStaticMethod(parentCls, "init", g.classes); found {
+					definingName = def.Name
+				}
+			}
+			copyName := "_uni_m_" + definingName + "_init"
+			if g.target == "ruby" {
+				return "self.send(:" + copyName + argSuffix(args) + ")", nil
+			}
+			return "$this->" + copyName + "(" + joined + ")", nil
+		}
+	}
+	// 💡 静的メソッドの super は定義クラスの静的呼び出しにする
+	if parentCls := g.classes[parentName]; parentCls != nil {
+		if defining, m, found := resolveStaticMethod(parentCls, name, g.classes); found {
+			if m.Static {
+				return g.staticCall(defining, m, args), nil
+			}
+			native := nativeMemberName(defining, name, m.Visibility)
+			switch g.target {
+			case "python":
+				return parentName + "." + native + "(self" + argSuffix(args) + ")", nil
+			case "javascript", "typescript":
+				return parentName + ".prototype." + native + ".call(this" + argSuffix(args) + ")", nil
+			case "ruby":
+				if g.flat {
+					return "self.send(:_uni_m_" + defining.Name + "_" + name + argSuffix(args) + ")", nil
+				}
+				return parentName + ".instance_method(:" + native + ").bind_call(self" + argSuffix(args) + ")", nil
+			case "php":
+				if g.flat {
+					return "$this->_uni_m_" + defining.Name + "_" + name + "(" + joined + ")", nil
+				}
+				return "(new ReflectionMethod(\"" + parentName + "\", \"" + native + "\"))->invoke($this" + argSuffix(args) + ")", nil
+			}
+		}
+	}
+	_ = joined
+	return "", fmt.Errorf("%s変換では super.%s の解決先がありません", g.target, name)
 }
 
 // 💡 goDispatch は lowering したクラスのメソッドディスパッチを生成する
@@ -192,6 +345,12 @@ func (g *gen) block(stmts []Node) error {
 }
 
 func (g *gen) stmt(s Node) error {
+	if _, ok := s.(*Fn); ok {
+		// 💡 トップレベル関数・入れ子関数はクラス文脈を引き継がない
+		savedDef, savedStatic, savedFlat := g.curDefining, g.curStatic, g.flat
+		g.curDefining, g.curStatic, g.flat = nil, false, false
+		defer func() { g.curDefining, g.curStatic, g.flat = savedDef, savedStatic, savedFlat }()
+	}
 	switch n := s.(type) {
 	case *Let:
 		v, err := g.expr(n.Val)
@@ -214,6 +373,45 @@ func (g *gen) stmt(s Node) error {
 		v, err := g.expr(n.Val)
 		if err != nil {
 			return err
+		}
+		// 💡 静的フィールド・private フィールドへの代入は定義クラス側へつなぐ
+		if m, ok := n.Target.(*Member); ok && g.target != "go" {
+			if cls := g.classRef(m.Obj); cls != nil {
+				if defining, f, found := resolveStaticField(cls, m.Name, g.classes); found {
+					name := nativeMemberName(defining, f.Name, f.Visibility)
+					if g.target == "ruby" {
+						g.line(defining.Name + ".instance_variable_set(:@" + name + ", " + v + ")")
+					} else {
+						g.line(g.staticAccess(defining, f) + " = " + v + g.semi())
+					}
+					return nil
+				}
+			}
+			if isPrivateFieldOf(g.curDefining, m.Name) {
+				name := privateMemberName(g.curDefining, m.Name)
+				if g.target == "ruby" {
+					if id, ok := m.Obj.(*Ident); ok && id.Name == "this" {
+						g.line("@" + name + " = " + v)
+						return nil
+					}
+					o, err := g.objExpr(m.Obj)
+					if err != nil {
+						return err
+					}
+					g.line(o + ".instance_variable_set(:@" + name + ", " + v + ")")
+					return nil
+				}
+				o, err := g.objExpr(m.Obj)
+				if err != nil {
+					return err
+				}
+				sep := "."
+				if g.target == "php" {
+					sep = "->"
+				}
+				g.line(o + sep + name + " = " + v + g.semi())
+				return nil
+			}
 		}
 		if g.target == "go" {
 			if idx, ok := n.Target.(*Index); ok {
@@ -596,6 +794,34 @@ end
 
 `
 
+// 📌 PHP 生成コード用ヘルパー（文字列連結・表示変換）
+const phpPrelude = `function uni_str($v) {
+    if ($v === null) { return "null"; }
+    if (is_bool($v)) { return $v ? "true" : "false"; }
+    if (is_array($v)) {
+        $parts = [];
+        foreach ($v as $k => $x) { $parts[] = is_int($k) ? uni_str($x) : $k . ": " . uni_str($x); }
+        $isList = array_keys($v) === range(0, count($v) - 1);
+        return $isList ? "[" . implode(", ", $parts) . "]" : "{" . implode(", ", $parts) . "}";
+    }
+    if (is_object($v)) {
+        if (method_exists($v, "__toString")) { return (string)$v; }
+        $parts = [];
+        foreach (get_object_vars($v) as $k => $x) {
+            if (str_starts_with($k, "_uni_priv_")) { continue; }
+            $parts[] = $k . ": " . uni_str($x);
+        }
+        return "{" . implode(", ", $parts) . "}";
+    }
+    return (string)$v;
+}
+function uni_add($a, $b) {
+    if (is_string($a) || is_string($b)) { return uni_str($a) . uni_str($b); }
+    return $a + $b;
+}
+
+`
+
 const phpAsyncPrelude = `class UniTask {
     private $fn;
     private $done = false;
@@ -621,6 +847,12 @@ function uni_await($v) { return $v instanceof UniTask ? $v->await() : $v; }
 `
 
 func (g *gen) classStmt(n *Class) error {
+	if g.flatClasses[n.Name] {
+		return g.flatClassStmt(n)
+	}
+	savedDef, savedStatic, savedFlat := g.curDefining, g.curStatic, g.flat
+	g.curDefining, g.curStatic, g.flat = n, false, false
+	defer func() { g.curDefining, g.curStatic, g.flat = savedDef, savedStatic, savedFlat }()
 	fields := classFields(n)
 	switch g.target {
 	case "python":
@@ -756,6 +988,452 @@ func (g *gen) classStmt(n *Class) error {
 	return nil
 }
 
+// 💡 ctxBlock は定義クラス文脈でメソッド本体を生成する
+func (g *gen) ctxBlock(defining *Class, static bool, body []Node) error {
+	savedDef, savedStatic, savedFlat := g.curDefining, g.curStatic, g.flat
+	g.curDefining, g.curStatic, g.flat = defining, static, true
+	err := g.block(body)
+	g.curDefining, g.curStatic, g.flat = savedDef, savedStatic, savedFlat
+	return err
+}
+
+// 💡 ctxExpr は定義クラス文脈で初期化子式を生成する
+func (g *gen) ctxExpr(defining *Class, static bool, val Node) (string, error) {
+	if val == nil {
+		val = &Null{}
+	}
+	savedDef, savedStatic, savedFlat := g.curDefining, g.curStatic, g.flat
+	g.curDefining, g.curStatic, g.flat = defining, static, true
+	v, err := g.expr(val)
+	g.curDefining, g.curStatic, g.flat = savedDef, savedStatic, savedFlat
+	return v, err
+}
+
+// 💡 collectThisAssigns は this.x 代入のフィールド名を集める（動的フィールド宣言用）
+func collectThisAssigns(stmts []Node, seen map[string]bool, out *[]string) {
+	for _, s := range stmts {
+		switch n := s.(type) {
+		case *Assign:
+			if m, ok := n.Target.(*Member); ok {
+				if id, ok := m.Obj.(*Ident); ok && id.Name == "this" && !seen[m.Name] {
+					seen[m.Name] = true
+					*out = append(*out, m.Name)
+				}
+			}
+		case *If:
+			collectThisAssigns(n.Then, seen, out)
+			collectThisAssigns(n.Else, seen, out)
+		case *While:
+			collectThisAssigns(n.Body, seen, out)
+		case *For:
+			collectThisAssigns(n.Body, seen, out)
+		case *Try:
+			collectThisAssigns(n.Body, seen, out)
+			collectThisAssigns(n.Catch, seen, out)
+		}
+	}
+}
+
+// 💡 flatClassStmt は静的/private/多重継承/宣言フィールドを含むクラスを
+// 継承平坦化して生成する。インスタンスメソッドは線形化順にコピーし、
+// 静的メンバーは定義クラスにだけ置いて参照をそちらへつなぐことで
+// 共有を保つ。private は定義クラス修飾名にすることで可視性を保つ。
+// 宣言フィールドは継承チェーン全体分をコンストラクタで init 本体より
+// 前に初期化し、init 本体は _uni_init に分けて super.init と分離する。
+func (g *gen) flatClassStmt(n *Class) error {
+	methods := effectiveMethodsOrigin(n, g.classes)
+	var init *methodOrigin
+	var instanceMethods []methodOrigin
+	for i := range methods {
+		mo := methods[i]
+		if mo.Fn.Name == "init" && !mo.Fn.Static {
+			init = &methods[i]
+			continue
+		}
+		if !mo.Fn.Static {
+			instanceMethods = append(instanceMethods, mo)
+		}
+	}
+	if init != nil && init.Fn.Async {
+		return fmt.Errorf("%s変換では async な init は未対応です", g.target)
+	}
+	var ownStatic []*Fn
+	for _, m := range n.Methods {
+		if m.Static {
+			ownStatic = append(ownStatic, m)
+		}
+	}
+	fields := fieldInitOrderOf(n, g.classes)
+	// 💡 動的フィールド（this.x 代入のみ）は宣言済み・メソッド名と衝突しない分だけ拾う
+	seen := map[string]bool{}
+	for _, fo := range fields {
+		seen[fo.Field.Name] = true
+	}
+	for _, mo := range methods {
+		seen[mo.Fn.Name] = true
+	}
+	for _, f := range n.StaticFields {
+		seen[f.Name] = true
+	}
+	var dynamic []string
+	if init != nil {
+		collectThisAssigns(init.Fn.Body, seen, &dynamic)
+	}
+	for _, mo := range instanceMethods {
+		collectThisAssigns(mo.Fn.Body, seen, &dynamic)
+	}
+	initParams := []string{}
+	if init != nil {
+		initParams = init.Fn.Params
+	}
+	fieldName := func(fo fieldOrigin) string {
+		return nativeMemberName(fo.Defining, fo.Field.Name, fo.Field.Visibility)
+	}
+	switch g.target {
+	case "python":
+		g.line("class " + n.Name + ":")
+		g.indent++
+		emitted := false
+		if init != nil || len(fields) > 0 {
+			g.line("def __init__(self" + argSuffix(initParams) + "):")
+			g.indent++
+			for _, fo := range fields {
+				v, err := g.ctxExpr(fo.Defining, false, fo.Field.Val)
+				if err != nil {
+					return err
+				}
+				g.line("self." + fieldName(fo) + " = " + v)
+			}
+			if init != nil {
+				g.line("self._uni_init(" + strings.Join(initParams, ", ") + ")")
+			}
+			g.indent--
+			emitted = true
+		}
+		if init != nil {
+			g.line("def _uni_init(self" + argSuffix(initParams) + "):")
+			if len(init.Fn.Body) == 0 {
+				g.indent++
+				g.line("pass")
+				g.indent--
+			} else if err := g.ctxBlock(init.Defining, false, init.Fn.Body); err != nil {
+				return err
+			}
+			emitted = true
+		}
+		for _, m := range ownStatic {
+			g.line("@staticmethod")
+			prefix := "def "
+			if m.Async {
+				prefix = "async def "
+			}
+			g.line(prefix + nativeMemberName(n, m.Name, m.Visibility) + "(" + strings.Join(m.Params, ", ") + "):")
+			if len(m.Body) == 0 {
+				g.indent++
+				g.line("pass")
+				g.indent--
+			} else if err := g.ctxBlock(n, true, m.Body); err != nil {
+				return err
+			}
+			emitted = true
+		}
+		for _, mo := range instanceMethods {
+			prefix := "def "
+			if mo.Fn.Async {
+				prefix = "async def "
+			}
+			name := nativeMemberName(mo.Defining, mo.Fn.Name, mo.Fn.Visibility)
+			g.line(prefix + name + "(self" + argSuffix(mo.Fn.Params) + "):")
+			if len(mo.Fn.Body) == 0 {
+				g.indent++
+				g.line("pass")
+				g.indent--
+			} else if err := g.ctxBlock(mo.Defining, false, mo.Fn.Body); err != nil {
+				return err
+			}
+			emitted = true
+		}
+		if !emitted {
+			g.line("pass")
+		}
+		g.indent--
+	case "javascript", "typescript":
+		tp := ""
+		if g.target == "typescript" && len(n.TypeParams) > 0 {
+			tp = "<" + strings.Join(n.TypeParams, ", ") + ">"
+		}
+		typedParams := func(params []string) string {
+			if g.target != "typescript" {
+				return strings.Join(params, ", ")
+			}
+			out := make([]string, len(params))
+			for i, p := range params {
+				out[i] = p + ": any"
+			}
+			return strings.Join(out, ", ")
+		}
+		g.line("class " + n.Name + tp + " {")
+		g.indent++
+		for _, fo := range fields {
+			v, err := g.ctxExpr(fo.Defining, false, fo.Field.Val)
+			if err != nil {
+				return err
+			}
+			if g.target == "typescript" {
+				g.line(fieldName(fo) + ": any = " + v + ";")
+			} else {
+				g.line(fieldName(fo) + " = " + v + ";")
+			}
+		}
+		if g.target == "typescript" {
+			for _, d := range dynamic {
+				g.line(d + ": any;")
+			}
+			for _, f := range n.StaticFields {
+				g.line("static " + nativeMemberName(n, f.Name, f.Visibility) + ": any;")
+			}
+		}
+		if init != nil {
+			g.line("constructor(" + typedParams(initParams) + ") {")
+			g.indent++
+			g.line("this._uni_init(" + strings.Join(initParams, ", ") + ");")
+			g.indent--
+			g.line("}")
+			g.line("_uni_init(" + typedParams(initParams) + ") {")
+			if err := g.ctxBlock(init.Defining, false, init.Fn.Body); err != nil {
+				return err
+			}
+			g.line("}")
+		}
+		for _, m := range ownStatic {
+			prefix := "static "
+			if m.Async {
+				prefix = "static async "
+			}
+			g.line(prefix + nativeMemberName(n, m.Name, m.Visibility) + "(" + typedParams(m.Params) + ") {")
+			if err := g.ctxBlock(n, true, m.Body); err != nil {
+				return err
+			}
+			g.line("}")
+		}
+		for _, mo := range instanceMethods {
+			prefix := ""
+			if mo.Fn.Async {
+				prefix = "async "
+			}
+			name := nativeMemberName(mo.Defining, mo.Fn.Name, mo.Fn.Visibility)
+			g.line(prefix + name + "(" + typedParams(mo.Fn.Params) + ") {")
+			if err := g.ctxBlock(mo.Defining, false, mo.Fn.Body); err != nil {
+				return err
+			}
+			g.line("}")
+		}
+		g.indent--
+		g.line("}")
+	case "ruby":
+		g.line("class " + n.Name)
+		g.indent++
+		var attrs []string
+		for _, fo := range fields {
+			if !fo.Field.IsPrivate() {
+				attrs = append(attrs, ":"+fo.Field.Name)
+			}
+		}
+		for _, d := range dynamic {
+			attrs = append(attrs, ":"+d)
+		}
+		if len(attrs) > 0 {
+			g.line("attr_accessor " + strings.Join(attrs, ", "))
+		}
+		if init != nil || len(fields) > 0 {
+			g.line("def initialize(" + strings.Join(initParams, ", ") + ")")
+			g.indent++
+			for _, fo := range fields {
+				v, err := g.ctxExpr(fo.Defining, false, fo.Field.Val)
+				if err != nil {
+					return err
+				}
+				g.line("@" + fieldName(fo) + " = " + v)
+			}
+			if init != nil {
+				g.line("_uni_init(" + strings.Join(initParams, ", ") + ")")
+			}
+			g.indent--
+			g.line("end")
+		}
+		if init != nil {
+			g.line("def _uni_init(" + strings.Join(initParams, ", ") + ")")
+			if err := g.ctxBlock(init.Defining, false, init.Fn.Body); err != nil {
+				return err
+			}
+			g.line("end")
+		}
+		for _, m := range ownStatic {
+			g.line("def self." + nativeMemberName(n, m.Name, m.Visibility) + "(" + strings.Join(m.Params, ", ") + ")")
+			if err := g.rubyMethodBody(n, true, m); err != nil {
+				return err
+			}
+			g.line("end")
+		}
+		var privates []string
+		for _, mo := range instanceMethods {
+			name := nativeMemberName(mo.Defining, mo.Fn.Name, mo.Fn.Visibility)
+			g.line("def " + name + "(" + strings.Join(mo.Fn.Params, ", ") + ")")
+			if err := g.rubyMethodBody(mo.Defining, false, mo.Fn); err != nil {
+				return err
+			}
+			g.line("end")
+			if mo.Fn.IsPrivate() {
+				privates = append(privates, ":"+name)
+			}
+		}
+		// 💡 super 解決用の定義クラス修飾コピー（影に隠れた親メソッド・init 含む）
+		for _, mo := range chainMethods(n, g.classes) {
+			copyName := "_uni_m_" + mo.Defining.Name + "_" + mo.Fn.Name
+			g.line("def " + copyName + "(" + strings.Join(mo.Fn.Params, ", ") + ")")
+			if err := g.rubyMethodBody(mo.Defining, false, mo.Fn); err != nil {
+				return err
+			}
+			g.line("end")
+			privates = append(privates, ":"+copyName)
+		}
+		if len(privates) > 0 {
+			g.line("private " + strings.Join(privates, ", "))
+		}
+		g.indent--
+		g.line("end")
+	case "php":
+		phpParams := func(params []string) string {
+			out := make([]string, len(params))
+			for i, p := range params {
+				out[i] = "$" + p
+			}
+			return strings.Join(out, ", ")
+		}
+		g.line("class " + n.Name + " {")
+		g.indent++
+		for _, fo := range fields {
+			g.line("public $" + fieldName(fo) + ";")
+		}
+		for _, d := range dynamic {
+			g.line("public $" + d + ";")
+		}
+		for _, f := range n.StaticFields {
+			g.line("public static $" + nativeMemberName(n, f.Name, f.Visibility) + ";")
+		}
+		if init != nil || len(fields) > 0 {
+			g.line("public function __construct(" + phpParams(initParams) + ") {")
+			g.indent++
+			for _, fo := range fields {
+				v, err := g.ctxExpr(fo.Defining, false, fo.Field.Val)
+				if err != nil {
+					return err
+				}
+				g.line("$this->" + fieldName(fo) + " = " + v + ";")
+			}
+			if init != nil {
+				g.line("$this->_uni_init(" + phpParams(initParams) + ");")
+			}
+			g.indent--
+			g.line("}")
+		}
+		if init != nil {
+			g.line("public function _uni_init(" + phpParams(initParams) + ") {")
+			if err := g.ctxBlock(init.Defining, false, init.Fn.Body); err != nil {
+				return err
+			}
+			g.line("}")
+		}
+		for _, m := range ownStatic {
+			g.line("public static function " + nativeMemberName(n, m.Name, m.Visibility) + "(" + phpParams(m.Params) + ") {")
+			if err := g.phpMethodBody(n, true, m); err != nil {
+				return err
+			}
+			g.line("}")
+		}
+		for _, mo := range instanceMethods {
+			name := nativeMemberName(mo.Defining, mo.Fn.Name, mo.Fn.Visibility)
+			g.line("public function " + name + "(" + phpParams(mo.Fn.Params) + ") {")
+			if err := g.phpMethodBody(mo.Defining, false, mo.Fn); err != nil {
+				return err
+			}
+			g.line("}")
+		}
+		// 💡 super 解決用の定義クラス修飾コピー（影に隠れた親メソッド・init 含む）
+		for _, mo := range chainMethods(n, g.classes) {
+			g.line("public function _uni_m_" + mo.Defining.Name + "_" + mo.Fn.Name + "(" + phpParams(mo.Fn.Params) + ") {")
+			if err := g.phpMethodBody(mo.Defining, false, mo.Fn); err != nil {
+				return err
+			}
+			g.line("}")
+		}
+		g.indent--
+		g.line("}")
+	default:
+		return fmt.Errorf("%s変換ではクラスは未対応です", g.target)
+	}
+	// 💡 静的フィールド初期化はクラス定義直後に置く（自クラスの静的
+	// メソッド参照や任意の初期化子式を全ターゲットで通すため）。
+	for _, f := range n.StaticFields {
+		v, err := g.ctxExpr(n, true, f.Val)
+		if err != nil {
+			return err
+		}
+		name := nativeMemberName(n, f.Name, f.Visibility)
+		switch g.target {
+		case "ruby":
+			g.line(n.Name + ".instance_variable_set(:@" + name + ", " + v + ")")
+		case "php":
+			g.line(n.Name + "::$" + name + " = " + v + ";")
+		default:
+			g.line(n.Name + "." + name + " = " + v + g.semi())
+		}
+	}
+	return nil
+}
+
+// 💡 chainMethods は継承チェーン上の全インスタンスメソッドを定義クラス付きで返す。
+// 平坦化で影に隠れた親メソッドも super 解決用コピーとして必要になる。
+func chainMethods(n *Class, byName map[string]*Class) []methodOrigin {
+	var out []methodOrigin
+	for _, cls := range classChainOf(n, byName) {
+		for _, m := range cls.Methods {
+			if !m.Static {
+				out = append(out, methodOrigin{m, cls})
+			}
+		}
+	}
+	return out
+}
+
+// 💡 rubyMethodBody は文脈付きで Ruby メソッド本体を生成する（async 含む）
+func (g *gen) rubyMethodBody(defining *Class, static bool, m *Fn) error {
+	savedDef, savedStatic, savedFlat := g.curDefining, g.curStatic, g.flat
+	g.curDefining, g.curStatic, g.flat = defining, static, true
+	var err error
+	if m.Async {
+		err = g.rubyAsyncBody(m.Body)
+	} else {
+		err = g.block(m.Body)
+	}
+	g.curDefining, g.curStatic, g.flat = savedDef, savedStatic, savedFlat
+	return err
+}
+
+// 💡 phpMethodBody は文脈付きで PHP メソッド本体を生成する（async 含む）
+func (g *gen) phpMethodBody(defining *Class, static bool, m *Fn) error {
+	savedDef, savedStatic, savedFlat := g.curDefining, g.curStatic, g.flat
+	g.curDefining, g.curStatic, g.flat = defining, static, true
+	var err error
+	if m.Async {
+		err = g.phpAsyncBody(m.Params, m.Body)
+	} else {
+		err = g.block(m.Body)
+	}
+	g.curDefining, g.curStatic, g.flat = savedDef, savedStatic, savedFlat
+	return err
+}
+
 func (g *gen) tryStmt(n *Try) error {
 	catchVar := n.CatchVar
 	if catchVar == "" {
@@ -843,7 +1521,7 @@ func (g *gen) expr(n Node) (string, error) {
 		case "python", "javascript", "typescript":
 			return "(await " + v + ")", nil
 		case "go":
-			return "(<-" + v + ")", nil
+			return "uniAwait(" + v + ")", nil
 		case "ruby", "php":
 			return "uni_await(" + v + ")", nil
 		}
@@ -869,7 +1547,9 @@ func (g *gen) expr(n Node) (string, error) {
 			return "None", nil
 		case "ruby":
 			return "nil", nil
-		case "php", "go":
+		case "php":
+			return "null", nil
+		case "go":
 			return "nil", nil
 		}
 		return "null", nil
@@ -917,7 +1597,7 @@ func (g *gen) expr(n Node) (string, error) {
 		}
 		return "{" + strings.Join(parts, ", ") + "}", nil
 	case *Index:
-		o, err := g.expr(x.Obj)
+		o, err := g.objExpr(x.Obj)
 		if err != nil {
 			return "", err
 		}
@@ -979,17 +1659,45 @@ func (g *gen) expr(n Node) (string, error) {
 			}
 		}
 		if g.target == "php" && op == "+" {
-			// 💡 文字列連結の判定は生成側では行わず注記する
-			return "(" + l + " + " + r + ")", nil
+			// 💡 PHP の + は文字列連結にならないためヘルパーで統一する
+			return "uni_add(" + l + ", " + r + ")", nil
 		}
 		return "(" + l + " " + op + " " + r + ")", nil
 	case *Member:
+		// 💡 ClassName.field は定義クラスの静的フィールド参照にする
+		if cls := g.classRef(x.Obj); cls != nil {
+			if defining, f, found := resolveStaticField(cls, x.Name, g.classes); found {
+				return g.staticAccess(defining, f), nil
+			}
+		}
+		// 💡 定義クラスのメソッド内からの private フィールド参照は修飾名へ
+		if isPrivateFieldOf(g.curDefining, x.Name) {
+			name := privateMemberName(g.curDefining, x.Name)
+			if g.target == "ruby" {
+				if id, ok := x.Obj.(*Ident); ok && id.Name == "this" {
+					return "@" + name, nil
+				}
+				o, err := g.objExpr(x.Obj)
+				if err != nil {
+					return "", err
+				}
+				return o + ".instance_variable_get(:@" + name + ")", nil
+			}
+			o, err := g.objExpr(x.Obj)
+			if err != nil {
+				return "", err
+			}
+			if g.target == "php" {
+				return o + "->" + name, nil
+			}
+			return o + "." + name, nil
+		}
 		if g.target == "ruby" {
 			if id, ok := x.Obj.(*Ident); ok && id.Name == "this" {
 				return "@" + x.Name, nil
 			}
 		}
-		o, err := g.expr(x.Obj)
+		o, err := g.objExpr(x.Obj)
 		if err != nil {
 			return "", err
 		}
@@ -998,16 +1706,21 @@ func (g *gen) expr(n Node) (string, error) {
 		}
 		return o + "." + x.Name, nil
 	case *MethodCall:
-		if id, ok := x.Obj.(*Ident); ok && id.Name == "super" {
-			args := []string{}
-			for _, a := range x.Args {
-				v, err := g.expr(a)
-				if err != nil {
-					return "", err
-				}
-				args = append(args, v)
+		args := []string{}
+		for _, a := range x.Args {
+			v, err := g.expr(a)
+			if err != nil {
+				return "", err
 			}
-			joined := strings.Join(args, ", ")
+			args = append(args, v)
+		}
+		joined := strings.Join(args, ", ")
+		if id, ok := x.Obj.(*Ident); ok && id.Name == "super" {
+			// 💡 平坦化生成（と Ruby）では第一親の定義へ直接つなぐ。
+			// super は第一親のみで、多重継承の他親 init は自動実行しない。
+			if (g.flat || g.target == "ruby") && g.curDefining != nil {
+				return g.superCall(x.Name, args)
+			}
 			switch g.target {
 			case "python":
 				name := x.Name
@@ -1034,22 +1747,38 @@ func (g *gen) expr(n Node) (string, error) {
 			}
 			return "", fmt.Errorf("%s変換では super は未対応です", g.target)
 		}
-		o, err := g.expr(x.Obj)
+		// 💡 ClassName.method() は定義クラスの静的メソッド呼び出しにする
+		if cls := g.classRef(x.Obj); cls != nil {
+			if defining, m, found := resolveStaticMethod(cls, x.Name, g.classes); found && m.Static {
+				return g.staticCall(defining, m, args), nil
+			}
+		}
+		o, err := g.objExpr(x.Obj)
 		if err != nil {
 			return "", err
 		}
-		args := []string{}
-		for _, a := range x.Args {
-			v, err := g.expr(a)
-			if err != nil {
-				return "", err
+		// 💡 定義クラスのメソッド内からの private 呼び出しは修飾名へ
+		if x.Name != "init" && isPrivateMethodOf(g.curDefining, x.Name) {
+			name := privateMemberName(g.curDefining, x.Name)
+			switch g.target {
+			case "ruby":
+				return o + ".send(:" + name + argSuffix(args) + ")", nil
+			case "php":
+				return o + "->" + name + "(" + joined + ")", nil
 			}
-			args = append(args, v)
+			return o + "." + name + "(" + joined + ")", nil
+		}
+		// 💡 平坦化生成では init 本体を _uni_init に分ける
+		if x.Name == "init" && g.flat && g.curDefining != nil {
+			if g.target == "php" {
+				return o + "->_uni_init(" + joined + ")", nil
+			}
+			return o + "._uni_init(" + joined + ")", nil
 		}
 		if g.target == "php" {
-			return o + "->" + x.Name + "(" + strings.Join(args, ", ") + ")", nil
+			return o + "->" + x.Name + "(" + joined + ")", nil
 		}
-		return o + "." + x.Name + "(" + strings.Join(args, ", ") + ")", nil
+		return o + "." + x.Name + "(" + joined + ")", nil
 	case *Call:
 		args := []string{}
 		for _, a := range x.Args {
@@ -1073,7 +1802,11 @@ func (g *gen) expr(n Node) (string, error) {
 			case "ruby":
 				return "puts " + joined, nil
 			case "php":
-				return "echo " + joined + " . \"\\n\"", nil
+				parts := make([]string, len(args))
+				for i, a := range args {
+					parts[i] = "uni_str(" + a + ")"
+				}
+				return "echo " + strings.Join(parts, " . \" \" . ") + " . \"\\n\"", nil
 			case "go":
 				return "uniPrint(" + joined + ")", nil
 			}

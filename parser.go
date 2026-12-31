@@ -610,7 +610,7 @@ func (p *parser) fnDecl(mods fnModifiers) (*Fn, error) {
 	}, nil
 }
 
-// 💡 classMember はクラス内のメンバー（fn / static let）を1件読んで cls へ追加する
+// 💡 classMember はクラス内のメンバー（fn / let）を1件読んで cls へ追加する
 func (p *parser) classMember(cls *Class) error {
 	t := p.peek()
 	mods, err := p.modifiers()
@@ -619,34 +619,47 @@ func (p *parser) classMember(cls *Class) error {
 	}
 	if p.peek().Text == "let" {
 		if mods.async {
-			return fmt.Errorf("%d行目: 静的フィールドに async は書けません", t.Line)
-		}
-		if !mods.static {
-			return fmt.Errorf("%d行目: クラス内のフィールドは static let で書いてください（インスタンスフィールドは init 内で this.x = ... と代入します）", t.Line)
+			return fmt.Errorf("%d行目: フィールドに async は書けません", t.Line)
 		}
 		p.next() // let
 		name := p.next()
 		if name.Kind != "ident" {
-			return fmt.Errorf("%d行目: 静的フィールド名が必要です", name.Line)
+			return fmt.Errorf("%d行目: フィールド名が必要です", name.Line)
 		}
 		typ, err := p.optTypeAnnot()
 		if err != nil {
 			return err
 		}
-		if err := p.expect("="); err != nil {
-			return err
+		if mods.static {
+			// 💡 静的フィールドは初期値必須（クラス定義時に評価する）
+			if err := p.expect("="); err != nil {
+				return err
+			}
+			v, err := p.expr()
+			if err != nil {
+				return err
+			}
+			cls.StaticFields = append(cls.StaticFields, &StaticField{
+				Name: name.Text, Val: v, Visibility: mods.visibility, Type: typ,
+			})
+			return nil
 		}
-		v, err := p.expr()
-		if err != nil {
-			return err
+		// 💡 インスタンスフィールドは初期値任意（無ければ null）。
+		// private let secret: int = 0 のように可視性・型注釈を書ける。
+		var v Node
+		if p.accept("=") {
+			v, err = p.expr()
+			if err != nil {
+				return err
+			}
 		}
-		cls.StaticFields = append(cls.StaticFields, &StaticField{
+		cls.Fields = append(cls.Fields, &InstanceField{
 			Name: name.Text, Val: v, Visibility: mods.visibility, Type: typ,
 		})
 		return nil
 	}
 	if p.peek().Text != "fn" {
-		return fmt.Errorf("%d行目: クラス内には fn と static let のみ書けます", t.Line)
+		return fmt.Errorf("%d行目: クラス内には fn と let のみ書けます", t.Line)
 	}
 	fn, err := p.fnDecl(mods)
 	if err != nil {

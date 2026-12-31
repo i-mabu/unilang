@@ -21,8 +21,8 @@ same commands and produce the same output.
   comparison and logic, `if`/`else`, `while`, `for-in`, functions
   (recursion included), lists, dictionaries, and built-ins
   (`print`, `len`, `range`, `str`, `int`, `push`), classes with
-  inheritance including multiple inheritance, static members and
-  `private` methods, exceptions (`try` / `catch` / `throw`), generics
+  inheritance including multiple inheritance, static members,
+  `private` methods and fields (`private let x: int = 0`), exceptions (`try` / `catch` / `throw`), generics
   with static type checking (`fn f<T>(x: T): T`), type annotations and
   inference, and async (`async fn` / `await`, deterministic sequential
   semantics, all 13 targets)
@@ -101,10 +101,13 @@ source and every conversion result.
 - Async generation supports all 13 targets (`async fn init` is an
   explicit error on the nine lowering targets). Generics are checked
   statically and erased at runtime.
-- Static/private/multiple-inheritance classes generate for the lowering
-  targets (Go/Java/C#/Kotlin/C/C++); native-class targets
-  (Python/JavaScript/TypeScript/Ruby/PHP) and static fields on
-  Rust/Swift stop with an explicit error.
+- Static/private/multiple-inheritance classes and declared instance
+  fields (`let` / `private let` in a class body) generate for all 13
+  targets. Native-class targets (Python/JavaScript/TypeScript/Ruby/PHP)
+  flatten inheritance to preserve linearization, static sharing, and
+  private visibility; Rust static fields use `thread_local!` and Swift
+  static fields use global variables. `async fn init` in such classes
+  is an explicit error.
 - Rust, Java, C#, Kotlin, Swift, C, and C++ output includes a small
   generic value runtime. All 13 language outputs are verified by
   execution for the hello/class/inheritance samples (Kotlin, Swift,

@@ -181,16 +181,29 @@ UniLang（ユニラング）: Universal（普遍的な）+ Language。1つのソ
 - `static fn` / `static let count: int = 0` / `ClassName.method()` /
   `ClassName.field`。静的フィールドは定義クラス側で共有する。
 - `private fn`（既定 public）。private は定義クラスのメソッド内からのみ
-  許可し、外部呼び出しは検査時・実行時エラー。インスタンスフィールドの
-  private はフィールド宣言構文が無いため対象外。
+  許可し、外部呼び出しは検査時・実行時エラー。
+- インスタンスフィールド宣言 `let x = 1` / `private let secret: int = 0`
+  （初期値任意、無ければ null）。継承チェーン全体分を親から左順に
+  `init` 本体より前に初期化する。private フィールドは定義クラスの
+  メソッド内（別インスタンス経由含む）からのみ許可し、表示・`len` へ
+  漏らさない。同名 private の親子宣言は別スロットで、解決は
+  線形化の初出が勝つ（private メソッドと同じ）。
 - 多重継承 `class C extends A, B` は線形化（自クラス→各親を左から
   深さ優先、重複は初出のみ、最初に見つかった定義が勝つ）の
   ミックスイン的 lowering。`super` は第一親。第一親以外の init は
   自動実行しない。
-- 生成: lowering系（Go/Java/C#/Kotlin/C/C++）は静的フィールドを
-  グローバル/静的変数として生成。ネイティブクラス系
-  （Python/JavaScript/TypeScript/Ruby/PHP）と Rust/Swift の静的
-  フィールドは、黙って落とさず明示エラー。
+- 生成: 全13ターゲット対応。lowering系は静的フィールドを
+  グローバル/静的変数（Rust は `thread_local!`、Swift はグローバル
+  変数）として生成し、初期化はクラス定義位置で実行する。
+  ネイティブクラス系（Python/JavaScript/TypeScript/Ruby/PHP）は
+  静的/private/多重継承/宣言フィールドを含むクラスと継承でつながる
+  クラスを平坦化生成する: インスタンスメソッドは線形化順にコピー、
+  静的メンバーは定義クラスにだけ置いて参照をつなぎ共有を保ち、
+  private は定義クラス修飾名（`_uni_priv_定義_名前`）で可視性を保ち、
+  `super` は第一親の定義へ直接つなぐ（Ruby/PHP は定義クラス修飾
+  コピー `_uni_m_定義_名前`）。無関係な単純クラスは従来どおり
+  ネイティブ継承で生成する。平坦化クラスの `async fn init` は
+  明示エラー。
 
 ### ジェネリクス型検査・型注釈・型推論
 - 型注釈 `let x: int = ...`、`fn f<T>(x: T): T` を追加。

@@ -7,7 +7,7 @@ fn s(v: &V) -> String {
         V::Num(n) => if n.fract() == 0.0 { format!("{}", *n as i64) } else { format!("{}", n) },
         V::Str(x) => x.clone(),
         V::List(xs) => format!("[{}]", xs.borrow().iter().map(|e| s(e)).collect::<Vec<_>>().join(", ")),
-        V::Dict(m) => format!("{{{}}}", m.borrow().iter().map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")),
+        V::Dict(m) => format!("{{{}}}", m.borrow().iter().filter(|(k, _)| !k.starts_with("_uni_priv_")).map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")),
     }
 }
 fn num(v: &V) -> f64 { match v { V::Num(n) => *n, V::Str(x) => x.parse().unwrap_or(0.0), _ => 0.0 } }

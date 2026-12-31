@@ -1434,7 +1434,7 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 	// 💡 生成コードのヘルパー（前置部検出時のみ）
 	if c.generated {
 		binOps := map[string]string{
-			"add": "+", "Add": "+", "uniAdd": "+",
+			"add": "+", "Add": "+", "uniAdd": "+", "uni_add": "+",
 			"sub": "-", "Sub": "-", "uniSub": "-",
 			"mul": "*", "Mul": "*", "uniMul": "*",
 			"div": "/", "Div": "/", "uniDiv": "/",
@@ -1482,9 +1482,13 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 			if len(args) == 1 {
 				return "range(" + args[0] + ")", true, nil
 			}
-		case "strv", "Str", "uniStrV", "s", "S", "uniStr", "uniToStr":
+		case "strv", "Str", "uniStrV", "s", "S", "uniStr", "uniToStr", "uni_str":
 			if len(args) == 1 {
 				return "str(" + strings.TrimPrefix(strings.TrimSpace(args[0]), "&") + ")", true, nil
+			}
+		case "uniAwait", "UniAwait", "uni_await":
+			if len(args) == 1 {
+				return "await " + args[0], true, nil
 			}
 		case "intv", "Int", "uniInt":
 			if len(args) == 1 {
@@ -2018,6 +2022,7 @@ var helperNames = map[string]map[string]bool{
 	"kotlin": {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
 	"swift":  {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
 	"c":      {"vmake": true, "vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniJoin": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniListLen": true, "uniIndexNum": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniThrow": true, "uniCallMethod": true},
+	"php":    {"uni_str": true, "uni_add": true},
 	"cpp":    {"vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
 }
 
@@ -2031,6 +2036,7 @@ func detectGenerated(lang, src string) bool {
 		"swift":  {"func uniPrint(", "typealias V = Any?"},
 		"c":      {"static V uniPrint(", "typedef struct V"},
 		"cpp":    {"static V uniPrint(", "struct V {"},
+		"php":    {"function uni_str("},
 	}
 	for _, m := range markers[lang] {
 		if strings.Contains(src, m) {
@@ -2581,6 +2587,7 @@ func (c *revCtx) isPreludeLine(content string) bool {
 	name := ""
 	patterns := []*regexp.Regexp{
 		regexp.MustCompile(`^(?:pub\s+)?fn\s+(\w+)`),
+		regexp.MustCompile(`^function\s+(\w+)`),
 		regexp.MustCompile(`^fun\s+(\w+)`),
 		regexp.MustCompile(`^func\s+(\w+)`),
 		regexp.MustCompile(`^(?:public\s+|private\s+)?static\s+[\w:<>\[\], ?*&]+\s+(\w+)\s*\(`),

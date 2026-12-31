@@ -19,7 +19,7 @@ Node.jsなどの実行系は要りません。同じ範囲をRust単体バイナ
 - **言語コア**: 変数、算術、文字列連結、比較・論理、`if`/`else`、
   `while`、`for-in`、関数（再帰可）、リスト、辞書、
   組み込み（`print`、`len`、`range`、`str`、`int`、`push`）、
-  クラスと継承（多重継承・静的メンバー・`private`含む）、
+  クラスと継承（多重継承・静的メンバー・`private`メソッド/フィールド含む）、
   例外（`try` / `catch` / `throw`）、
   ジェネリクス（静的型検査付き）、型注釈・型推論、
   非同期（`async fn` / `await`、決定的な逐次意味論、全13ターゲット）
@@ -94,9 +94,12 @@ print(total(scores))
 - 非同期生成は全13ターゲット対応です（`async fn init` はlowering系
   9ターゲットで明示エラー）。ジェネリクスは静的型検査のうえ
   実行時消去します。
-- 静的/private/多重継承クラスはlowering系（Go/Java/C#/Kotlin/C/C++）で
-  生成し、ネイティブクラス系（Python/JavaScript/TypeScript/Ruby/PHP）と
-  Rust/Swiftの静的フィールドは明示エラーです。
+- 静的/private/多重継承クラスと宣言インスタンスフィールド
+  （クラス内 `let` / `private let`）は全13ターゲットで生成します。
+  ネイティブクラス系（Python/JavaScript/TypeScript/Ruby/PHP）は
+  線形化・静的共有・private可視性を保つため継承を平坦化し、
+  Rustの静的フィールドは `thread_local!`、Swiftはグローバル変数を
+  使います。こうしたクラスの `async fn init` は明示エラーです。
 - Rust、Java、C#、Kotlin、Swift、C、C++の生成物には汎用値型
   ランタイムを同梱します。全13言語の生成物はhello/class/継承
   サンプルで実行一致を検証済みです（Kotlin、Swift、Rust、C#は

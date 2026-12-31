@@ -14,9 +14,11 @@ func collectClasses(prog *Program) []*Class {
 	return out
 }
 
-// 💡 lowerCtx は lowering 中のクラス表（静的メンバー解決用）
+// 💡 lowerCtx は lowering 中のクラス表（静的メンバー解決用）。
+// defining は処理中メソッド・初期化子の定義クラス（private 解決用、クラス外は nil）。
 type lowerCtx struct {
-	classes map[string]*Class
+	classes  map[string]*Class
+	defining *Class
 }
 
 // 💡 classChainOf は多重継承の線形化（自クラス→各親を左から深さ優先、重複は初出のみ）。
@@ -41,19 +43,95 @@ func classChainOf(c *Class, byName map[string]*Class) []*Class {
 	return out
 }
 
-// 💡 effectiveMethods は線形化順に平坦化したメソッド一覧を返す（先勝ち＝子・左の親が優先）
-func effectiveMethods(c *Class, byName map[string]*Class) []*Fn {
+// 💡 methodOrigin は平坦化したメソッドとその定義クラス
+type methodOrigin struct {
+	Fn       *Fn
+	Defining *Class
+}
+
+// 💡 effectiveMethodsOrigin は線形化順に平坦化したメソッド一覧を定義クラス付きで返す
+func effectiveMethodsOrigin(c *Class, byName map[string]*Class) []methodOrigin {
 	seen := map[string]bool{}
-	var out []*Fn
+	var out []methodOrigin
 	for _, cls := range classChainOf(c, byName) {
 		for _, m := range cls.Methods {
 			if !seen[m.Name] {
 				seen[m.Name] = true
-				out = append(out, m)
+				out = append(out, methodOrigin{m, cls})
 			}
 		}
 	}
 	return out
+}
+
+// 💡 effectiveMethods は線形化順に平坦化したメソッド一覧を返す（先勝ち＝子・左の親が優先）
+func effectiveMethods(c *Class, byName map[string]*Class) []*Fn {
+	var out []*Fn
+	for _, mo := range effectiveMethodsOrigin(c, byName) {
+		out = append(out, mo.Fn)
+	}
+	return out
+}
+
+// 💡 fieldOrigin は宣言フィールドとその定義クラス
+type fieldOrigin struct {
+	Field    *InstanceField
+	Defining *Class
+}
+
+// 💡 fieldInitOrderOf はフィールド初期化順（親を左から再帰的に先に、次に自クラス）。
+// interp の fieldInitOrder と同じ順序で、ダイヤモンドでも1回だけ初期化する。
+func fieldInitOrderOf(c *Class, byName map[string]*Class) []fieldOrigin {
+	var out []fieldOrigin
+	seen := map[string]bool{}
+	var walk func(x *Class)
+	walk = func(x *Class) {
+		if x == nil || seen[x.Name] {
+			return
+		}
+		seen[x.Name] = true
+		for _, name := range x.ParentNames() {
+			walk(byName[name])
+		}
+		for _, f := range x.Fields {
+			out = append(out, fieldOrigin{f, x})
+		}
+	}
+	walk(c)
+	return out
+}
+
+// 💡 privateMemberName は private メンバーの生成側名前（定義クラスで修飾）。
+// lowering 先の辞書キー・ネイティブ生成のメンバー名の両方に使うことで、
+// 同名 private を親子で宣言しても別スロット・別メソッドになる。
+func privateMemberName(defining *Class, name string) string {
+	return "_uni_priv_" + defining.Name + "_" + name
+}
+
+// 💡 isPrivateFieldOf は defining が private フィールド name を宣言しているか返す
+func isPrivateFieldOf(defining *Class, name string) bool {
+	if defining == nil {
+		return false
+	}
+	for _, f := range defining.Fields {
+		if f.Name == name && f.IsPrivate() {
+			return true
+		}
+	}
+	return false
+}
+
+// 💡 isPrivateMethodOf は defining が private インスタンスメソッド name を宣言しているか返す
+func isPrivateMethodOf(defining *Class, name string) bool {
+	if defining == nil {
+		return false
+	}
+	for _, m := range defining.Methods {
+		if m.Name == name && m.IsPrivate() && !m.Static {
+			return true
+		}
+	}
+	return false
 }
 
 // 💡 resolveStaticMethod は ClassName.method の定義クラスとメソッドを返す
@@ -85,37 +163,60 @@ func staticFieldVar(defining *Class, name string) string {
 	return defining.Name + "_" + name
 }
 
-// 💡 checkNativeClassFeatures はネイティブクラス構文で生成するターゲット向けの明示エラー。
-// python/javascript/typescript/ruby/php の classStmt が static/private/多重継承を
-// ネイティブ構文で出すまでは、黙って落とさずここで止めるために生成側が呼ぶ。
-func checkNativeClassFeatures(prog *Program, target string) error {
-	for _, c := range collectClasses(prog) {
-		if len(c.ParentNames()) > 1 {
-			return fmt.Errorf("%s変換では多重継承（class %s extends %v）は未対応です", target, c.Name, c.ParentNames())
-		}
-		if len(c.StaticFields) > 0 {
-			return fmt.Errorf("%s変換では静的フィールド（class %s の static let）は未対応です", target, c.Name)
-		}
-		for _, m := range c.Methods {
-			if m.Static {
-				return fmt.Errorf("%s変換では静的メソッド（%s.%s）は未対応です", target, c.Name, m.Name)
-			}
-			if m.IsPrivate() {
-				return fmt.Errorf("%s変換では private メソッド（%s.%s）は未対応です", target, c.Name, m.Name)
-			}
-		}
+// 💡 classNeedsFlat はネイティブクラス生成で平坦化が必要か返す。
+// 静的メンバー・private・多重継承・宣言フィールドのいずれかがあるクラスは、
+// 線形化と共有・可視性を保つため継承を平坦化して生成する。
+func classNeedsFlat(c *Class) bool {
+	if len(c.ParentNames()) > 1 || len(c.StaticFields) > 0 || len(c.Fields) > 0 {
+		return true
 	}
-	return nil
-}
-
-// 💡 hasStaticFields は静的フィールド宣言があるか返す（生成側のグローバル変数対応判定用）
-func hasStaticFields(prog *Program) bool {
-	for _, c := range collectClasses(prog) {
-		if len(c.StaticFields) > 0 {
+	for _, m := range c.Methods {
+		if m.Static || m.IsPrivate() {
 			return true
 		}
 	}
 	return false
+}
+
+// 💡 nativeFlatClasses は平坦化して生成するクラス集合を返す。
+// 平坦化が要るクラスと継承でつながるクラス（祖先・子孫）は全て平坦化し、
+// super 解決とフィールド初期化の形をそろえる。無関係な単純クラスは
+// 従来どおりネイティブ継承で生成する。
+func nativeFlatClasses(prog *Program) map[string]bool {
+	classes := collectClasses(prog)
+	byName := map[string]*Class{}
+	for _, c := range classes {
+		byName[c.Name] = c
+	}
+	flat := map[string]bool{}
+	for _, c := range classes {
+		if classNeedsFlat(c) {
+			flat[c.Name] = true
+		}
+	}
+	// 💡 祖先・子孫へ伝播させる（固定点まで繰り返す）
+	for changed := true; changed; {
+		changed = false
+		for _, c := range classes {
+			if flat[c.Name] {
+				for _, parent := range c.ParentNames() {
+					if byName[parent] != nil && !flat[parent] {
+						flat[parent] = true
+						changed = true
+					}
+				}
+				continue
+			}
+			for _, parent := range c.ParentNames() {
+				if flat[parent] {
+					flat[c.Name] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return flat
 }
 
 // 💡 lowerClasses はクラスをコンストラクタ関数＋メソッド関数へ変換する。
@@ -138,37 +239,56 @@ func lowerClasses(prog *Program) *Program {
 	// 💡 継承はメソッド平坦化で lowering する（多重継承も線形化順にミックスイン）
 	ctx := lowerCtx{classes: byName}
 	for _, c := range classes {
-		flat := &Class{
-			Name: c.Name, Parent: c.Parent, Parents: c.Parents,
-			ParentTypeArgs: c.ParentTypeArgs, TypeParams: c.TypeParams,
-			StaticFields: c.StaticFields, Methods: effectiveMethods(c, byName),
-		}
-		var init *Fn
-		for _, m := range flat.Methods {
-			if m.Name == "init" && !m.Static {
-				init = m
+		methods := effectiveMethodsOrigin(c, byName)
+		var init *methodOrigin
+		for i := range methods {
+			if methods[i].Fn.Name == "init" && !methods[i].Fn.Static {
+				init = &methods[i]
 			}
 		}
 		params := []string{}
 		body := []Node{
-			&Let{Name: "_this", Val: &Dict{Keys: []string{"__class"}, Vals: []Node{&Str{flat.Name}}}},
+			&Let{Name: "_this", Val: &Dict{Keys: []string{"__class"}, Vals: []Node{&Str{c.Name}}}},
+		}
+		// 💡 宣言フィールドは継承チェーン全体分を init 本体より前に初期化する。
+		// private フィールドは定義クラス修飾キーへ入れ、公開名では見えない。
+		for _, fo := range fieldInitOrderOf(c, byName) {
+			key := fo.Field.Name
+			if fo.Field.IsPrivate() {
+				key = privateMemberName(fo.Defining, fo.Field.Name)
+			}
+			val := fo.Field.Val
+			if val == nil {
+				val = &Null{}
+			}
+			fctx := ctx
+			fctx.defining = fo.Defining
+			body = append(body, &Assign{
+				&Index{&Ident{"_this"}, &Str{key}},
+				lowerExprCtx(val, fctx),
+			})
 		}
 		if init != nil {
-			params = init.Params
-			body = append(body, lowerStmtsCtx(init.Body, ctx)...)
+			params = init.Fn.Params
+			ictx := ctx
+			ictx.defining = init.Defining
+			body = append(body, lowerStmtsCtx(init.Fn.Body, ictx)...)
 		}
 		body = append(body, &Return{&Ident{"_this"}})
-		out.Stmts = append(out.Stmts, &Fn{Name: flat.Name, Params: params, Body: body})
-		for _, m := range flat.Methods {
+		out.Stmts = append(out.Stmts, &Fn{Name: c.Name, Params: params, Body: body})
+		for _, mo := range methods {
+			m := mo.Fn
 			if m.Name == "init" {
 				continue
 			}
 			// 💡 静的メソッドも _this 付きで生成する。ClassName.m() は _this=null で呼び、
 			// ディスパッチ表（生成側）が obj を渡してもそのまま通る後方互換形。
+			mctx := ctx
+			mctx.defining = mo.Defining
 			out.Stmts = append(out.Stmts, &Fn{
-				Name:       flat.Name + "_" + m.Name,
+				Name:       c.Name + "_" + m.Name,
 				Params:     append([]string{"_this"}, m.Params...),
-				Body:       lowerStmtsCtx(m.Body, ctx),
+				Body:       lowerStmtsCtx(m.Body, mctx),
 				Async:      m.Async,
 				Static:     m.Static,
 				Visibility: m.Visibility,
@@ -182,9 +302,11 @@ func lowerClasses(prog *Program) *Program {
 		if c, ok := stmt.(*Class); ok {
 			// 💡 静的フィールド初期化はクラス定義の位置で let として残す（実行順を保つ）
 			for _, f := range c.StaticFields {
+				sctx := ctx
+				sctx.defining = byName[c.Name]
 				out.Stmts = append(out.Stmts, &Let{
 					Name:   staticFieldVar(c, f.Name),
-					Val:    lowerExprCtx(f.Val, ctx),
+					Val:    lowerExprCtx(f.Val, sctx),
 					Type:   f.Type,
 					Global: true,
 				})
@@ -273,6 +395,10 @@ func lowerExprCtx(n Node, ctx lowerCtx) Node {
 				return &Ident{staticFieldVar(defining, x.Name)}
 			}
 		}
+		// 💡 定義クラスのメソッド内からの private フィールド参照は修飾キーへ
+		if isPrivateFieldOf(ctx.defining, x.Name) {
+			return &Index{lowerExprCtx(x.Obj, ctx), &Str{privateMemberName(ctx.defining, x.Name)}}
+		}
 		return &Index{lowerExprCtx(x.Obj, ctx), &Str{x.Name}}
 	case *MethodCall:
 		// 💡 ClassName.method() は定義クラスの静的関数呼び出し（_this=null）にする。
@@ -285,6 +411,15 @@ func lowerExprCtx(n Node, ctx lowerCtx) Node {
 				}
 				return &Call{Name: defining.Name + "_" + x.Name, Args: args, TypeArgs: x.TypeArgs}
 			}
+		}
+		// 💡 定義クラスのメソッド内からの private 呼び出しは定義クラス関数へ直接つなぐ
+		// （子で同名 private を再宣言しても親側の定義を呼ぶ非仮想解決）。
+		if isPrivateMethodOf(ctx.defining, x.Name) {
+			args := []Node{lowerExprCtx(x.Obj, ctx)}
+			for _, a := range x.Args {
+				args = append(args, lowerExprCtx(a, ctx))
+			}
+			return &Call{Name: ctx.defining.Name + "_" + x.Name, Args: args, TypeArgs: x.TypeArgs}
 		}
 		args := []Node{lowerExprCtx(x.Obj, ctx), &Str{x.Name}}
 		for _, a := range x.Args {
@@ -360,6 +495,13 @@ func checkTryBody(prog *Program, target string) error {
 						return err
 					}
 				}
+				for _, f := range n.Fields {
+					if f.Val != nil {
+						if err := walkStmts([]Node{&ExprStmt{f.Val}}, false); err != nil {
+							return err
+						}
+					}
+				}
 			case *Return, *Break, *Continue:
 				if inTry {
 					return fmt.Errorf("%s変換では try 本体内の return/break/continue は未対応です", target)
@@ -427,7 +569,7 @@ func rewriteSuperClasses(classes []*Class, byName map[string]*Class) []*Class {
 		cp := &Class{
 			Name: c.Name, Parent: c.Parent, Parents: c.Parents,
 			ParentTypeArgs: c.ParentTypeArgs, TypeParams: c.TypeParams,
-			StaticFields: c.StaticFields,
+			StaticFields: c.StaticFields, Fields: c.Fields,
 		}
 		for _, m := range c.Methods {
 			cp.Methods = append(cp.Methods, &Fn{
@@ -637,6 +779,14 @@ func hasAsync(prog *Program) bool {
 					}
 					walkStmts(m.Body)
 				}
+				for _, f := range n.Fields {
+					if f.Val != nil {
+						walkExpr(f.Val)
+					}
+				}
+				for _, f := range n.StaticFields {
+					walkExpr(f.Val)
+				}
 			case *Let:
 				walkExpr(n.Val)
 			case *Assign:
@@ -723,10 +873,19 @@ func effectiveClasses(prog *Program) []*Class {
 	}
 	out := make([]*Class, len(classes))
 	for i, c := range classes {
+		// 💡 ディスパッチ表には private メソッドを載せない（クラス外呼び出しを
+		// 未定義メソッドとして失敗させる。private 呼び出しは直接呼び出しへ
+		// lowering 済みのため表は不要）。
+		var methods []*Fn
+		for _, m := range effectiveMethods(c, byName) {
+			if !m.IsPrivate() {
+				methods = append(methods, m)
+			}
+		}
 		out[i] = &Class{
 			Name: c.Name, Parent: c.Parent, Parents: c.Parents,
 			ParentTypeArgs: c.ParentTypeArgs, TypeParams: c.TypeParams,
-			StaticFields: c.StaticFields, Methods: effectiveMethods(c, byName),
+			StaticFields: c.StaticFields, Fields: c.Fields, Methods: methods,
 		}
 	}
 	return out

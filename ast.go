@@ -60,9 +60,22 @@ type StaticField struct {
 	Type string
 }
 
+// 💡 InstanceField はクラス内 let によるインスタンスフィールド宣言。
+// Val が nil の場合は初期値なし（null）で生成される。
+type InstanceField struct {
+	Name string
+	Val  Node
+	// 💡 Visibility は ""（既定 public）/ "public" / "private"
+	Visibility string
+	// 💡 Type は let count: int = 0 の型注釈（無ければ ""）
+	Type string
+}
+
 type Class struct {
 	Name    string
 	Methods []*Fn
+	// 💡 Fields は let 宣言によるインスタンスフィールドの一覧
+	Fields []*InstanceField
 	// 💡 Parent は後方互換用の第一親クラス名（Parents[0] と同じ、無ければ ""）
 	Parent     string
 	TypeParams []string
@@ -90,6 +103,9 @@ func (c *Class) ParentNames() []string {
 
 // 💡 IsPrivate は private 宣言かどうかを返す
 func (f *Fn) IsPrivate() bool { return f != nil && f.Visibility == "private" }
+
+// 💡 IsPrivate は private フィールド宣言かどうかを返す
+func (f *InstanceField) IsPrivate() bool { return f != nil && f.Visibility == "private" }
 
 type Throw struct{ Val Node }
 type Try struct {

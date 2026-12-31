@@ -1,5 +1,5 @@
 // 📌 クラス lowering（辞書＋メソッドディスパッチ）と構文チェック
-use crate::ast::{ClassDecl, FnDecl, Node, Program, StaticField};
+use crate::ast::{ClassDecl, FnDecl, InstanceField, Node, Program, StaticField};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -14,16 +14,29 @@ pub fn collect_classes(prog: &Program) -> Vec<Rc<ClassDecl>> {
     out
 }
 
-// 💡 LowerCtx は lowering 中のクラス表（静的メンバー解決用）
+// 💡 LowerCtx は lowering 中のクラス表（静的メンバー解決用）。
+// defining は処理中メソッド・初期化子の定義クラス（private 解決用）。
 #[derive(Clone, Debug, Default)]
 pub struct LowerCtx {
     pub classes: HashMap<String, Rc<ClassDecl>>,
+    pub defining: Option<Rc<ClassDecl>>,
 }
 
 impl LowerCtx {
     // 💡 クラス表を指定して LowerCtx を作る
     pub fn new(classes: HashMap<String, Rc<ClassDecl>>) -> Self {
-        Self { classes }
+        Self {
+            classes,
+            defining: None,
+        }
+    }
+
+    // 💡 定義クラス文脈を差し替えた LowerCtx を返す
+    pub fn with_defining(&self, defining: &Rc<ClassDecl>) -> Self {
+        Self {
+            classes: self.classes.clone(),
+            defining: Some(defining.clone()),
+        }
     }
 }
 
@@ -56,21 +69,105 @@ pub fn class_chain_of(
     out
 }
 
-// 💡 effective_methods は線形化順に平坦化したメソッド一覧を返す（先勝ち＝子・左の親が優先）
-pub fn effective_methods(
+// 💡 MethodOrigin は平坦化したメソッドとその定義クラス
+#[derive(Clone, Debug)]
+pub struct MethodOrigin {
+    pub fn_: Rc<FnDecl>,
+    pub defining: Rc<ClassDecl>,
+}
+
+// 💡 effective_methods_origin は線形化順に平坦化したメソッド一覧を定義クラス付きで返す
+pub fn effective_methods_origin(
     c: &Rc<ClassDecl>,
     by_name: &HashMap<String, Rc<ClassDecl>>,
-) -> Vec<Rc<FnDecl>> {
+) -> Vec<MethodOrigin> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for cls in class_chain_of(c, by_name) {
         for m in &cls.methods {
             if seen.insert(m.name.clone()) {
-                out.push(m.clone());
+                out.push(MethodOrigin {
+                    fn_: m.clone(),
+                    defining: cls.clone(),
+                });
             }
         }
     }
     out
+}
+
+// 💡 effective_methods は線形化順に平坦化したメソッド一覧を返す（先勝ち＝子・左の親が優先）
+pub fn effective_methods(
+    c: &Rc<ClassDecl>,
+    by_name: &HashMap<String, Rc<ClassDecl>>,
+) -> Vec<Rc<FnDecl>> {
+    effective_methods_origin(c, by_name)
+        .into_iter()
+        .map(|mo| mo.fn_)
+        .collect()
+}
+
+// 💡 FieldOrigin は宣言フィールドとその定義クラス
+#[derive(Clone, Debug)]
+pub struct FieldOrigin {
+    pub field: Rc<InstanceField>,
+    pub defining: Rc<ClassDecl>,
+}
+
+// 💡 field_init_order_of はフィールド初期化順（親を左から再帰的に先に、次に自クラス）
+pub fn field_init_order_of(
+    c: &Rc<ClassDecl>,
+    by_name: &HashMap<String, Rc<ClassDecl>>,
+) -> Vec<FieldOrigin> {
+    fn walk(
+        x: &Rc<ClassDecl>,
+        by_name: &HashMap<String, Rc<ClassDecl>>,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<FieldOrigin>,
+    ) {
+        if !seen.insert(x.name.clone()) {
+            return;
+        }
+        for name in x.parent_names() {
+            if let Some(parent) = by_name.get(&name) {
+                walk(parent, by_name, seen, out);
+            }
+        }
+        for f in &x.fields {
+            out.push(FieldOrigin {
+                field: f.clone(),
+                defining: x.clone(),
+            });
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    walk(c, by_name, &mut seen, &mut out);
+    out
+}
+
+// 💡 private_member_name は private メンバーの生成側名前（定義クラスで修飾）
+pub fn private_member_name(defining: &ClassDecl, name: &str) -> String {
+    format!("_uni_priv_{}_{}", defining.name, name)
+}
+
+// 💡 is_private_field_of は defining が private フィールド name を宣言しているか返す
+pub fn is_private_field_of(defining: Option<&Rc<ClassDecl>>, name: &str) -> bool {
+    match defining {
+        Some(d) => d.fields.iter().any(|f| f.name == name && f.is_private()),
+        None => false,
+    }
+}
+
+// 💡 is_private_method_of は defining が private インスタンスメソッド name を宣言しているか返す
+pub fn is_private_method_of(defining: Option<&Rc<ClassDecl>>, name: &str) -> bool {
+    match defining {
+        Some(d) => d
+            .methods
+            .iter()
+            .any(|m| m.name == name && m.is_private() && !m.static_),
+        None => false,
+    }
 }
 
 // 💡 resolve_static_method は ClassName.method の定義クラスとメソッドを返す
@@ -110,48 +207,46 @@ pub fn static_field_var(defining: &ClassDecl, name: &str) -> String {
     format!("{}_{}", defining.name, name)
 }
 
-// 💡 check_native_class_features はネイティブクラス構文で生成するターゲット向けの明示エラー
-// 💡 ネイティブ構文で static/private/多重継承を出すまでは黙って落とさずここで止める
-pub fn check_native_class_features(prog: &Program, target: &str) -> Result<(), String> {
-    for c in collect_classes(prog) {
-        let parents = c.parent_names();
-        if parents.len() > 1 {
-            return Err(format!(
-                "{}変換では多重継承（class {} extends [{}]）は未対応です",
-                target,
-                c.name,
-                parents.join(" ")
-            ));
-        }
-        if !c.static_fields.is_empty() {
-            return Err(format!(
-                "{}変換では静的フィールド（class {} の static let）は未対応です",
-                target, c.name
-            ));
-        }
-        for m in &c.methods {
-            if m.static_ {
-                return Err(format!(
-                    "{}変換では静的メソッド（{}.{}）は未対応です",
-                    target, c.name, m.name
-                ));
-            }
-            if m.is_private() {
-                return Err(format!(
-                    "{}変換では private メソッド（{}.{}）は未対応です",
-                    target, c.name, m.name
-                ));
-            }
-        }
+// 💡 class_needs_flat はネイティブクラス生成で平坦化が必要か返す
+pub fn class_needs_flat(c: &ClassDecl) -> bool {
+    if c.parent_names().len() > 1 || !c.static_fields.is_empty() || !c.fields.is_empty() {
+        return true;
     }
-    Ok(())
+    c.methods.iter().any(|m| m.static_ || m.is_private())
 }
 
-// 💡 has_static_fields は静的フィールド宣言があるか返す（生成側のグローバル変数対応判定用）
-pub fn has_static_fields(prog: &Program) -> bool {
-    collect_classes(prog)
+// 💡 native_flat_classes は平坦化して生成するクラス集合を返す。
+// 平坦化が要るクラスと継承でつながるクラス（祖先・子孫）は全て平坦化する。
+pub fn native_flat_classes(prog: &Program) -> HashSet<String> {
+    let classes = collect_classes(prog);
+    let by_name: HashMap<String, Rc<ClassDecl>> = classes
         .iter()
-        .any(|c| !c.static_fields.is_empty())
+        .map(|c| (c.name.clone(), c.clone()))
+        .collect();
+    let mut flat: HashSet<String> = classes
+        .iter()
+        .filter(|c| class_needs_flat(c))
+        .map(|c| c.name.clone())
+        .collect();
+    loop {
+        let mut changed = false;
+        for c in &classes {
+            if flat.contains(&c.name) {
+                for parent in c.parent_names() {
+                    if by_name.contains_key(&parent) && flat.insert(parent) {
+                        changed = true;
+                    }
+                }
+            } else if c.parent_names().iter().any(|p| flat.contains(p)) {
+                flat.insert(c.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    flat
 }
 
 // 💡 lower_classes はクラスをコンストラクタ関数＋メソッド関数へ変換する
@@ -176,11 +271,11 @@ pub fn lower_classes(prog: &Program) -> Program {
     // 💡 継承はメソッド平坦化で lowering する（多重継承も線形化順にミックスイン）
     let ctx = LowerCtx::new(by_name);
     for c in &classes {
-        let methods = effective_methods(c, &ctx.classes);
-        let mut init: Option<Rc<FnDecl>> = None;
-        for m in &methods {
-            if m.name == "init" && !m.static_ {
-                init = Some(m.clone());
+        let methods = effective_methods_origin(c, &ctx.classes);
+        let mut init: Option<MethodOrigin> = None;
+        for mo in &methods {
+            if mo.fn_.name == "init" && !mo.fn_.static_ {
+                init = Some(mo.clone());
             }
         }
         let mut params: Vec<String> = Vec::new();
@@ -193,9 +288,31 @@ pub fn lower_classes(prog: &Program) -> Program {
             type_: String::new(),
             global: false,
         }];
+        // 💡 宣言フィールドは継承チェーン全体分を init 本体より前に初期化する
+        for fo in field_init_order_of(c, &ctx.classes) {
+            let key = if fo.field.is_private() {
+                private_member_name(&fo.defining, &fo.field.name)
+            } else {
+                fo.field.name.clone()
+            };
+            let val = match &fo.field.val {
+                Some(v) => lower_expr_ctx(v, &ctx.with_defining(&fo.defining)),
+                None => Node::Null,
+            };
+            body.push(Node::Assign {
+                target: Box::new(Node::Index {
+                    obj: Box::new(Node::Ident("_this".to_string())),
+                    idx: Box::new(Node::Str(key)),
+                }),
+                val: Box::new(val),
+            });
+        }
         if let Some(init) = &init {
-            params = init.params.clone();
-            body.extend(lower_stmts_ctx(&init.body, &ctx));
+            params = init.fn_.params.clone();
+            body.extend(lower_stmts_ctx(
+                &init.fn_.body,
+                &ctx.with_defining(&init.defining),
+            ));
         }
         body.push(Node::Return {
             val: Some(Box::new(Node::Ident("_this".to_string()))),
@@ -206,7 +323,8 @@ pub fn lower_classes(prog: &Program) -> Program {
             body,
             ..Default::default()
         })));
-        for m in &methods {
+        for mo in &methods {
+            let m = &mo.fn_;
             if m.name == "init" {
                 continue;
             }
@@ -217,7 +335,7 @@ pub fn lower_classes(prog: &Program) -> Program {
             out.stmts.push(Node::Fn(Rc::new(FnDecl {
                 name: format!("{}_{}", c.name, m.name),
                 params: method_params,
-                body: lower_stmts_ctx(&m.body, &ctx),
+                body: lower_stmts_ctx(&m.body, &ctx.with_defining(&mo.defining)),
                 async_: m.async_,
                 type_params: m.type_params.clone(),
                 static_: m.static_,
@@ -233,7 +351,13 @@ pub fn lower_classes(prog: &Program) -> Program {
             for f in &c.static_fields {
                 // 💡 初期値が無い宣言は Go 版の nil に相当するため Null として出す
                 let val = match &f.val {
-                    Some(v) => lower_expr_ctx(v, &ctx),
+                    Some(v) => {
+                        let sctx = match ctx.classes.get(&c.name) {
+                            Some(def) => ctx.with_defining(def),
+                            None => ctx.clone(),
+                        };
+                        lower_expr_ctx(v, &sctx)
+                    }
                     None => Node::Null,
                 };
                 out.stmts.push(Node::Let {
@@ -325,9 +449,7 @@ pub fn lower_stmt_ctx(s: &Node, ctx: &LowerCtx) -> Node {
             return_type: n.return_type.clone(),
         })),
         Node::Return { val } => Node::Return {
-            val: val
-                .as_ref()
-                .map(|v| Box::new(lower_expr_ctx(v, ctx))),
+            val: val.as_ref().map(|v| Box::new(lower_expr_ctx(v, ctx))),
         },
         Node::Throw(val) => Node::Throw(Box::new(lower_expr_ctx(val, ctx))),
         Node::Try {
@@ -374,6 +496,14 @@ pub fn lower_expr_ctx(n: &Node, ctx: &LowerCtx) -> Node {
                     return Node::Ident(static_field_var(&defining, name));
                 }
             }
+            // 💡 定義クラスのメソッド内からの private フィールド参照は修飾キーへ
+            if is_private_field_of(ctx.defining.as_ref(), name) {
+                let defining = ctx.defining.as_ref().unwrap();
+                return Node::Index {
+                    obj: Box::new(lower_expr_ctx(obj, ctx)),
+                    idx: Box::new(Node::Str(private_member_name(defining, name))),
+                };
+            }
             Node::Index {
                 obj: Box::new(lower_expr_ctx(obj, ctx)),
                 idx: Box::new(Node::Str(name.clone())),
@@ -399,6 +529,17 @@ pub fn lower_expr_ctx(n: &Node, ctx: &LowerCtx) -> Node {
                         };
                     }
                 }
+            }
+            // 💡 定義クラスのメソッド内からの private 呼び出しは定義クラス関数へ直接つなぐ
+            if is_private_method_of(ctx.defining.as_ref(), name) {
+                let defining = ctx.defining.as_ref().unwrap();
+                let mut call_args = vec![lower_expr_ctx(obj, ctx)];
+                call_args.extend(args.iter().map(|a| lower_expr_ctx(a, ctx)));
+                return Node::Call {
+                    name: format!("{}_{}", defining.name, name),
+                    args: call_args,
+                    type_args: type_args.clone(),
+                };
             }
             let mut call_args = vec![lower_expr_ctx(obj, ctx), Node::Str(name.clone())];
             call_args.extend(args.iter().map(|a| lower_expr_ctx(a, ctx)));
@@ -534,16 +675,13 @@ pub fn rewrite_super_classes(
     for c in classes {
         let cp = Rc::new(ClassDecl {
             name: c.name.clone(),
-            methods: c
-                .methods
-                .iter()
-                .map(|m| Rc::new((**m).clone()))
-                .collect(),
+            methods: c.methods.iter().map(|m| Rc::new((**m).clone())).collect(),
             parent: c.parent.clone(),
             type_params: c.type_params.clone(),
             parents: c.parents.clone(),
             parent_type_args: c.parent_type_args.clone(),
             static_fields: c.static_fields.clone(),
+            fields: c.fields.clone(),
         });
         copied.insert(c.name.clone(), cp.clone());
         out.push(cp);
@@ -582,7 +720,10 @@ pub fn rewrite_super_stmts(
     for s in stmts {
         // 💡 super.init(...) 文は親 init 展開に置き換える
         if let Node::ExprStmt { val } = s {
-            if let Node::MethodCall { obj, name, args, .. } = &**val {
+            if let Node::MethodCall {
+                obj, name, args, ..
+            } = &**val
+            {
                 if is_super(obj) && name == "init" {
                     out.extend(expand_parent_init(c, args, by_name));
                     continue;
@@ -657,7 +798,9 @@ pub fn rewrite_super_stmt(
     by_name: &HashMap<String, Rc<ClassDecl>>,
 ) -> Node {
     match s {
-        Node::Let { name, val, type_, .. } => Node::Let {
+        Node::Let {
+            name, val, type_, ..
+        } => Node::Let {
             name: name.clone(),
             val: Box::new(rewrite_super_expr(val, c, by_name)),
             type_: type_.clone(),
@@ -722,11 +865,7 @@ pub fn rewrite_super_expr(
                 .map(|a| rewrite_super_expr(a, c, by_name))
                 .collect();
             if is_super(obj) {
-                let parent_name = c
-                    .parent_names()
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default();
+                let parent_name = c.parent_names().into_iter().next().unwrap_or_default();
                 let mut call_args = vec![Node::Ident("this".to_string())];
                 call_args.extend(rewritten_args);
                 return Node::Call {
@@ -772,9 +911,12 @@ pub fn rewrite_super_expr(
             v: Box::new(rewrite_super_expr(v, c, by_name)),
         },
         Node::Await(val) => Node::Await(Box::new(rewrite_super_expr(val, c, by_name))),
-        Node::List(elems) => {
-            Node::List(elems.iter().map(|e| rewrite_super_expr(e, c, by_name)).collect())
-        }
+        Node::List(elems) => Node::List(
+            elems
+                .iter()
+                .map(|e| rewrite_super_expr(e, c, by_name))
+                .collect(),
+        ),
         Node::Dict { keys, vals } => Node::Dict {
             keys: keys.clone(),
             vals: vals
@@ -798,9 +940,7 @@ pub fn has_async(prog: &Program) -> bool {
             Node::Unary { v, .. } => walk_expr(v),
             Node::Index { obj, idx } => walk_expr(obj) || walk_expr(idx),
             Node::Member { obj, .. } => walk_expr(obj),
-            Node::MethodCall { obj, args, .. } => {
-                walk_expr(obj) || args.iter().any(walk_expr)
-            }
+            Node::MethodCall { obj, args, .. } => walk_expr(obj) || args.iter().any(walk_expr),
             Node::Call { args, .. } => args.iter().any(walk_expr),
             Node::List(elems) => elems.iter().any(walk_expr),
             Node::Dict { vals, .. } => vals.iter().any(walk_expr),
@@ -810,10 +950,15 @@ pub fn has_async(prog: &Program) -> bool {
     fn walk_stmts(stmts: &[Node]) -> bool {
         stmts.iter().any(|s| match s {
             Node::Fn(n) => n.async_ || walk_stmts(&n.body),
-            Node::Class(c) => c
-                .methods
-                .iter()
-                .any(|m| m.async_ || walk_stmts(&m.body)),
+            Node::Class(c) => {
+                c.methods.iter().any(|m| m.async_ || walk_stmts(&m.body))
+                    || c.fields
+                        .iter()
+                        .any(|f| f.val.as_ref().map(|v| walk_expr(v)).unwrap_or(false))
+                    || c.static_fields
+                        .iter()
+                        .any(|f| f.val.as_ref().map(|v| walk_expr(v)).unwrap_or(false))
+            }
             Node::Let { val, .. } => walk_expr(val),
             Node::Assign { target, val } => walk_expr(target) || walk_expr(val),
             Node::ExprStmt { val } => walk_expr(val),
@@ -856,10 +1001,7 @@ pub fn check_async_init(prog: &Program, target: &str) -> Result<(), String> {
         if let Node::Class(c) = s {
             for m in &c.methods {
                 if m.async_ && m.name == "init" {
-                    return Err(format!(
-                        "{}変換では async な init は未対応です",
-                        target
-                    ));
+                    return Err(format!("{}変換では async な init は未対応です", target));
                 }
             }
         }
@@ -884,7 +1026,11 @@ pub fn effective_classes(prog: &Program) -> Vec<Rc<ClassDecl>> {
         .iter()
         .map(|c| {
             let mut flat = (**c).clone();
-            flat.methods = effective_methods(c, &by_name);
+            // 💡 ディスパッチ表には private メソッドを載せない
+            flat.methods = effective_methods(c, &by_name)
+                .into_iter()
+                .filter(|m| !m.is_private())
+                .collect();
             Rc::new(flat)
         })
         .collect()

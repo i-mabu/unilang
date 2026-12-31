@@ -12,6 +12,8 @@ type typedGen struct {
 	sb     strings.Builder
 	indent int
 	async  bool
+	// 💡 globals は静的フィールド lowering 先の変数名集合（Rust thread_local 用）
+	globals map[string]bool
 }
 
 func (g *typedGen) line(s string) {
@@ -24,9 +26,6 @@ func generateTyped(prog *Program, target string) (string, error) {
 		if err := checkTryBody(prog, target); err != nil {
 			return "", err
 		}
-	}
-	if target == "rust" && hasStaticFields(prog) {
-		return "", fmt.Errorf("rust変換では静的フィールドは未対応です")
 	}
 	classes := effectiveClasses(prog)
 	async := hasAsync(prog)
@@ -49,6 +48,18 @@ func generateTyped(prog *Program, target string) (string, error) {
 			g.sb.WriteString(csharpAsyncPrelude)
 		}
 	}
+	g.globals = map[string]bool{}
+	for _, s := range prog.Stmts {
+		if l, ok := s.(*Let); ok && l.Global {
+			g.globals[l.Name] = true
+			if target == "rust" {
+				// 💡 Rust の静的フィールドは thread_local へ置く（V は Rc を含み
+				// Sync でないため static にはできない）。初期化は main 内の
+				// クラス定義位置で行い、実行順とトップレベル変数参照を保つ。
+				g.line("thread_local! { static UNI_STATIC_" + l.Name + ": std::cell::RefCell<V> = std::cell::RefCell::new(V::Null); }")
+			}
+		}
+	}
 	var fns []*Fn
 	for _, s := range prog.Stmts {
 		if f, ok := s.(*Fn); ok {
@@ -63,10 +74,12 @@ func generateTyped(prog *Program, target string) (string, error) {
 	if len(classes) > 0 {
 		g.dispatch(classes)
 	}
-	for _, s := range prog.Stmts {
-		if l, ok := s.(*Let); ok && l.Global {
-			if err := g.stmt(l); err != nil {
-				return "", err
+	if target != "rust" {
+		for _, s := range prog.Stmts {
+			if l, ok := s.(*Let); ok && l.Global {
+				if err := g.stmt(l); err != nil {
+					return "", err
+				}
 			}
 		}
 	}
@@ -85,6 +98,16 @@ func generateTyped(prog *Program, target string) (string, error) {
 			continue
 		}
 		if l, ok := s.(*Let); ok && l.Global {
+			// 💡 静的フィールド初期化はクラス定義位置で実行する
+			v, err := g.expr(l.Val)
+			if err != nil {
+				return "", err
+			}
+			if target == "rust" {
+				g.line("{ let _uni_v = " + v + "; UNI_STATIC_" + l.Name + ".with(|c| *c.borrow_mut() = _uni_v); }")
+			} else {
+				g.line(l.Name + " = " + v + ";")
+			}
 			continue
 		}
 		if err := g.stmt(s); err != nil {
@@ -292,17 +315,17 @@ func (g *typedGen) stmt(s Node) error {
 		case "rust":
 			g.line("let mut " + n.Name + ": V = " + v + ";")
 		case "java":
-			prefix := ""
 			if n.Global {
-				prefix = "static "
+				g.line("static Object " + n.Name + ";")
+			} else {
+				g.line("Object " + n.Name + " = " + v + ";")
 			}
-			g.line(prefix + "Object " + n.Name + " = " + v + ";")
 		case "csharp":
-			prefix := ""
 			if n.Global {
-				prefix = "static "
+				g.line("static object " + n.Name + ";")
+			} else {
+				g.line("object " + n.Name + " = " + v + ";")
 			}
-			g.line(prefix + "object " + n.Name + " = " + v + ";")
 		}
 	case *Assign:
 		v, err := g.expr(n.Val)
@@ -310,7 +333,12 @@ func (g *typedGen) stmt(s Node) error {
 			return err
 		}
 		if id, ok := n.Target.(*Ident); ok {
-			g.line(id.Name + " = " + v + ";")
+			if g.target == "rust" && g.globals[id.Name] {
+				// 💡 右辺を先に評価してから借りる（C.count = C.count + 1 対策）
+				g.line("{ let _uni_v = " + v + "; UNI_STATIC_" + id.Name + ".with(|c| *c.borrow_mut() = _uni_v); }")
+			} else {
+				g.line(id.Name + " = " + v + ";")
+			}
 		} else if idx, ok := n.Target.(*Index); ok {
 			o, err := g.expr(idx.Obj)
 			if err != nil {
@@ -530,6 +558,9 @@ func (g *typedGen) expr(n Node) (string, error) {
 		return "null", nil
 	case *Ident:
 		if g.target == "rust" {
+			if g.globals[x.Name] {
+				return "UNI_STATIC_" + x.Name + ".with(|c| c.borrow().clone())", nil
+			}
 			return x.Name + ".clone()", nil
 		}
 		return x.Name, nil
@@ -836,7 +867,7 @@ fn s(v: &V) -> String {
         V::Num(n) => if n.fract() == 0.0 { format!("{}", *n as i64) } else { format!("{}", n) },
         V::Str(x) => x.clone(),
         V::List(xs) => format!("[{}]", xs.borrow().iter().map(|e| s(e)).collect::<Vec<_>>().join(", ")),
-        V::Dict(m) => format!("{{{}}}", m.borrow().iter().map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")),
+        V::Dict(m) => format!("{{{}}}", m.borrow().iter().filter(|(k, _)| !k.starts_with("_uni_priv_")).map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")),
     }
 }
 fn num(v: &V) -> f64 { match v { V::Num(n) => *n, V::Str(x) => x.parse().unwrap_or(0.0), _ => 0.0 } }
@@ -871,7 +902,7 @@ public class Main {
         if (v == null) return "null";
         if (v instanceof Double) { double d = (Double) v; return d == Math.floor(d) ? String.valueOf((long) d) : String.valueOf(d); }
         if (v instanceof List) { List<?> xs = (List<?>) v; List<String> p = new ArrayList<>(); for (Object e : xs) p.add(s(e)); return "[" + String.join(", ", p) + "]"; }
-        if (v instanceof Map) { Map<?, ?> m = (Map<?, ?>) v; List<String> p = new ArrayList<>(); for (Map.Entry<?, ?> e : m.entrySet()) p.add(e.getKey() + ": " + s(e.getValue())); return "{" + String.join(", ", p) + "}"; }
+        if (v instanceof Map) { Map<?, ?> m = (Map<?, ?>) v; List<String> p = new ArrayList<>(); for (Map.Entry<?, ?> e : m.entrySet()) { if (!String.valueOf(e.getKey()).startsWith("_uni_priv_")) p.add(e.getKey() + ": " + s(e.getValue())); } return "{" + String.join(", ", p) + "}"; }
         return String.valueOf(v);
     }
     static double num(Object v) { return v instanceof Number ? ((Number) v).doubleValue() : Double.parseDouble(String.valueOf(v)); }
@@ -909,7 +940,7 @@ class Program {
         if (v is double) { double d = (double)v; return d == Math.Floor(d) ? ((long)d).ToString() : d.ToString(); }
         if (v is bool) return ((bool)v) ? "true" : "false";
         if (v is List<object>) { var p = new List<string>(); foreach (var e in (List<object>)v) p.Add(S(e)); return "[" + string.Join(", ", p) + "]"; }
-        if (v is Dictionary<string, object>) { var p = new List<string>(); foreach (var kv in (Dictionary<string, object>)v) p.Add(kv.Key + ": " + S(kv.Value)); return "{" + string.Join(", ", p) + "}"; }
+        if (v is Dictionary<string, object>) { var p = new List<string>(); foreach (var kv in (Dictionary<string, object>)v) { if (!kv.Key.StartsWith("_uni_priv_")) p.Add(kv.Key + ": " + S(kv.Value)); } return "{" + string.Join(", ", p) + "}"; }
         return v.ToString();
     }
     static double Num(object v) { return v is double ? (double)v : double.Parse(S(v)); }

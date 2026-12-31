@@ -283,20 +283,11 @@ print(identity<int>(7))
 			t.Fatalf("検査エラーになるはず: %s", bad)
 		}
 	}
-	// 💡 ネイティブクラス生成は静的/private/多重継承を明示エラー、lowering系は生成可
-	for _, target := range []string{"python", "javascript", "typescript", "ruby", "php"} {
-		if _, err := generate(prog, target); err == nil {
-			t.Fatalf("%s: 明示エラーになるはず", target)
-		}
-	}
-	for _, target := range []string{"go", "java", "csharp", "kotlin", "c", "cpp"} {
+	// 💡 静的/private/多重継承は全13ターゲットで生成可
+	// （ネイティブ系は平坦化、Rust は thread_local、Swift はグローバル変数）
+	for _, target := range langTargets {
 		if _, err := generate(prog, target); err != nil {
 			t.Fatalf("%s: %v", target, err)
-		}
-	}
-	for _, target := range []string{"rust", "swift"} {
-		if _, err := generate(prog, target); err == nil {
-			t.Fatalf("%s: 静的フィールドは明示エラーになるはず", target)
 		}
 	}
 	// 💡 全13言語の逆変換（生成コード往復）
@@ -321,5 +312,104 @@ print(identity<int>(7))
 		if err != nil || out != "270\n" {
 			t.Fatalf("%s往復不一致: %q %v", target, out, err)
 		}
+	}
+}
+
+func TestClassFeaturesAllTargets(t *testing.T) {
+	// 💡 静的共有・private フィールド/メソッド・多重継承線形化・super・
+	// フィールド初期化順を全13ターゲット生成とインタプリタで確認する
+	src := `
+let base = 5
+class A {
+  private let secret: int = 40
+  static let count: int = 0
+  private static let hidden = 2
+  let x = 1
+  fn who() { return "A" }
+  fn reveal() { return this.secret + A.hidden }
+  fn same(other) { return other.secret }
+  static fn make() { A.count = A.count + 1; return A.count }
+  private fn whisper() { return "shh" }
+  fn say() { return this.whisper() }
+  fn get() { return this.secret }
+}
+class B extends A {
+  let y = this.x + 1
+  fn get() { return super.get() + 1 }
+}
+class C {
+  fn who() { return "C" }
+  fn world() { return "B" }
+}
+class D extends B, C {
+  let label = "d"
+  let note
+  fn both() { return this.who() + this.world() + this.label }
+}
+class S {
+  static let v = base + 1
+  static fn get() { return S.v }
+}
+print(D.make())
+print(D.make())
+print(A.count)
+let d = D()
+print(d.both())
+print(d.reveal())
+print(d.same(A()))
+print(d.say())
+print(d.get())
+print(d.y)
+print(d.note)
+d.note = "n"
+print(d.note)
+print(S.get())
+`
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkProgram(prog); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runProgram(prog)
+	want := "1\n2\n2\nABd\n42\n40\nshh\n41\n2\nnull\nn\n6\n"
+	if err != nil || out != want {
+		t.Fatalf("クラス機能実行不一致: %q %v", out, err)
+	}
+	for _, target := range langTargets {
+		code, err := generate(prog, target)
+		if err != nil {
+			t.Fatalf("%s生成: %v", target, err)
+		}
+		if len(code) == 0 {
+			t.Fatalf("%s: 空の生成結果", target)
+		}
+	}
+	// 💡 private フィールドの外部アクセス・型不一致・重複宣言は検査エラー
+	for _, bad := range []string{
+		"class C { private let x = 1 }\nprint(C().x)\n",
+		"class C { private let x = 1 }\nlet c = C()\nc.x = 2\n",
+		"class A { private let x = 1 }\nclass B extends A { fn get() { return this.x } }\nprint(B().get())\n",
+		"class C { let x: int = \"s\" }\nprint(C().x)\n",
+		"class C { let x: int = 1 }\nlet c = C()\nc.x = \"s\"\n",
+		"class C { let x = 1\nfn x() { return 2 } }\nprint(C().x)\n",
+		"class C { let x = 1 }\nprint(C.x)\n",
+	} {
+		p, err := parse(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkProgram(p); err == nil {
+			t.Fatalf("検査エラーになるはず: %s", bad)
+		}
+	}
+	// 💡 検査を通さなくてもインタプリタが private 外部アクセスを止める
+	p, err := parse("class C { private let x = 1 }\nprint(C().x)\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runProgram(p); err == nil {
+		t.Fatal("private フィールド外部参照は実行時エラーになるはず")
 	}
 }

@@ -224,6 +224,12 @@ func (c *checker) checkDecls() error {
 			}
 			seen[f.Name] = true
 		}
+		for _, f := range cls.Fields {
+			if seen[f.Name] {
+				return fmt.Errorf("クラス %s のメンバー %s が重複しています", cls.Name, f.Name)
+			}
+			seen[f.Name] = true
+		}
 		for i, parentName := range cls.ParentNames() {
 			parent, ok := c.classes[parentName]
 			if !ok {
@@ -315,6 +321,18 @@ func (c *checker) findMethod(cls *Class, name string) (*Fn, *Class, bool) {
 		for _, m := range x.Methods {
 			if m.Name == name {
 				return m, x, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+// 💡 findInstanceField はインスタンスフィールドと定義クラスを線形化順に探す
+func (c *checker) findInstanceField(cls *Class, name string) (*InstanceField, *Class, bool) {
+	for _, x := range c.chain(cls) {
+		for _, f := range x.Fields {
+			if f.Name == name {
+				return f, x, true
 			}
 		}
 	}
@@ -643,6 +661,30 @@ func (c *checker) checkClass(cls *Class, outer *scope, _ checkCtx) error {
 		}
 		c.inferred[cls.Name+"."+f.Name] = typ
 	}
+	for _, f := range cls.Fields {
+		if err := c.checkTypeName(f.Type, tp); err != nil {
+			return err
+		}
+		// 💡 初期化子はインスタンス文脈（this 可、定義クラスの private 可）
+		ctx := checkCtx{callerClass: cls, typeParams: tp, qualPrefix: cls.Name}
+		got := "null"
+		if f.Val != nil {
+			var err error
+			got, err = c.exprType(f.Val, outer, ctx)
+			if err != nil {
+				return err
+			}
+		}
+		if f.Type != "" && f.Val != nil && !c.compatible(f.Type, got, tp) {
+			return fmt.Errorf("フィールド %s.%s の型注釈 %s と初期値の型 %s が一致しません",
+				cls.Name, f.Name, normalizeType(f.Type), got)
+		}
+		typ := got
+		if f.Type != "" {
+			typ = normalizeType(f.Type)
+		}
+		c.inferred[cls.Name+"."+f.Name] = typ
+	}
 	for _, m := range cls.Methods {
 		mtp := typeParamSet(cls.TypeParams)
 		for _, p := range m.TypeParams {
@@ -685,6 +727,13 @@ func (c *checker) collectFieldTypes(cls *Class) {
 	}
 	fields := map[string]string{}
 	c.fieldTypes[cls.Name] = fields
+	for _, f := range cls.Fields {
+		if f.Type != "" {
+			fields[f.Name] = normalizeType(f.Type)
+		} else if f.Val != nil {
+			fields[f.Name] = c.simpleType(f.Val, map[string]string{})
+		}
+	}
 	for _, m := range cls.Methods {
 		if m.Static {
 			continue
@@ -763,6 +812,9 @@ func (c *checker) checkMemberAssign(t *Member, got string, sc *scope, ctx checkC
 	if cls, ok := c.classRef(t.Obj, sc); ok {
 		f, defining, found := c.findStaticField(cls, t.Name)
 		if !found {
+			if _, fDef, isField := c.findInstanceField(cls, t.Name); isField {
+				return fmt.Errorf("インスタンスフィールド %s.%s へはインスタンス経由でアクセスしてください", fDef.Name, t.Name)
+			}
 			if _, _, isMethod := c.findMethod(cls, t.Name); isMethod {
 				return fmt.Errorf("メソッド %s.%s へは代入できません", cls.Name, t.Name)
 			}
@@ -781,14 +833,37 @@ func (c *checker) checkMemberAssign(t *Member, got string, sc *scope, ctx checkC
 		if ctx.callerClass == nil || ctx.inStatic {
 			return fmt.Errorf("this はインスタンスメソッド内でのみ使えます")
 		}
-		if _, defining, found := c.findStaticField(ctx.callerClass, t.Name); found {
-			return fmt.Errorf("静的フィールド %s.%s へは %s.%s = ... と代入してください",
-				defining.Name, t.Name, defining.Name, t.Name)
+		return c.checkInstanceFieldAssign(ctx.callerClass, t.Name, got, ctx)
+	}
+	objType, err := c.exprType(t.Obj, sc, ctx)
+	if err != nil {
+		return err
+	}
+	if base, _ := typeBaseArgs(objType); c.classes[base] != nil {
+		return c.checkInstanceFieldAssign(c.classes[base], t.Name, got, ctx)
+	}
+	return nil
+}
+
+// 💡 checkInstanceFieldAssign はインスタンス経由のフィールド代入規則を検査する。
+// 宣言フィールドがあれば private・型注釈を検査し、静的フィールドだけが
+// ある場合はクラス経由代入を促す。宣言が無い動的フィールドは通す。
+func (c *checker) checkInstanceFieldAssign(cls *Class, name, got string, ctx checkCtx) error {
+	if f, defining, found := c.findInstanceField(cls, name); found {
+		if err := c.checkPrivateAccess(defining, f.Visibility, name, ctx); err != nil {
+			return err
+		}
+		if f.Type != "" && !c.compatible(f.Type, got, ctx.typeParams) {
+			return fmt.Errorf("フィールド %s.%s（%s）へ %s は代入できません",
+				defining.Name, name, normalizeType(f.Type), got)
 		}
 		return nil
 	}
-	_, err := c.exprType(t.Obj, sc, ctx)
-	return err
+	if _, defining, found := c.findStaticField(cls, name); found {
+		return fmt.Errorf("静的フィールド %s.%s へは %s.%s = ... と代入してください",
+			defining.Name, name, defining.Name, name)
+	}
+	return nil
 }
 
 // 💡 classRef は式が変数で上書きされていないクラス名ならそのクラスを返す
@@ -1165,6 +1240,9 @@ func (c *checker) memberType(x *Member, sc *scope, ctx checkCtx) (string, error)
 	if cls, ok := c.classRef(x.Obj, sc); ok {
 		f, defining, found := c.findStaticField(cls, x.Name)
 		if !found {
+			if _, fDef, isField := c.findInstanceField(cls, x.Name); isField {
+				return "", fmt.Errorf("インスタンスフィールド %s.%s へはインスタンス経由でアクセスしてください", fDef.Name, x.Name)
+			}
 			if m, mDef, isMethod := c.findMethod(cls, x.Name); isMethod {
 				if m.Static {
 					return "", fmt.Errorf("静的メソッド %s.%s は %s.%s(...) と呼び出してください",
@@ -1189,6 +1267,15 @@ func (c *checker) memberType(x *Member, sc *scope, ctx checkCtx) (string, error)
 		if ctx.callerClass == nil || ctx.inStatic {
 			return "", fmt.Errorf("this はインスタンスメソッド内でのみ使えます")
 		}
+		if f, defining, found := c.findInstanceField(ctx.callerClass, x.Name); found {
+			if err := c.checkPrivateAccess(defining, f.Visibility, x.Name, ctx); err != nil {
+				return "", err
+			}
+			if f.Type != "" {
+				return normalizeType(f.Type), nil
+			}
+			return c.fieldType(ctx.callerClass, x.Name), nil
+		}
 		if _, defining, found := c.findStaticField(ctx.callerClass, x.Name); found {
 			return "", fmt.Errorf("静的フィールド %s.%s へは %s.%s と参照してください",
 				defining.Name, x.Name, defining.Name, x.Name)
@@ -1201,6 +1288,15 @@ func (c *checker) memberType(x *Member, sc *scope, ctx checkCtx) (string, error)
 	}
 	base, args := typeBaseArgs(objType)
 	if cls, ok := c.classes[base]; ok {
+		if f, defining, found := c.findInstanceField(cls, x.Name); found {
+			if err := c.checkPrivateAccess(defining, f.Visibility, x.Name, ctx); err != nil {
+				return "", err
+			}
+			if f.Type != "" {
+				return normalizeType(f.Type), nil
+			}
+			return c.fieldType(cls, x.Name), nil
+		}
 		if _, defining, found := c.findStaticField(cls, x.Name); found {
 			return "", fmt.Errorf("静的フィールド %s.%s へは %s.%s と参照してください",
 				defining.Name, x.Name, defining.Name, x.Name)

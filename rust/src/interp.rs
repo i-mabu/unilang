@@ -1,5 +1,5 @@
 // 📌 UniLang インタプリタ（Go版 interp.go の移植）
-use crate::ast::{ClassDecl, FnDecl, Node, Program, StaticField};
+use crate::ast::{ClassDecl, FnDecl, InstanceField, Node, Program, StaticField};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -78,6 +78,9 @@ impl Default for OrderedMap {
 pub struct Instance {
     pub class: Rc<ClassDecl>,
     pub fields: Rc<RefCell<OrderedMap>>,
+    // 💡 privates は private インスタンスフィールドの値（キー "定義クラス.名前"）。
+    // 公開フィールドと分けることで表示・len へ漏らさない。
+    pub privates: Rc<RefCell<HashMap<String, Value>>>,
 }
 
 impl Instance {
@@ -85,6 +88,7 @@ impl Instance {
         Instance {
             class,
             fields: Rc::new(RefCell::new(OrderedMap::new())),
+            privates: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 }
@@ -465,6 +469,17 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
                     let obj = eval(env, obj)?;
                     match obj {
                         Value::Instance(inst) => {
+                            if let Some((field, defining)) =
+                                find_instance_field(env, &inst.class, name)
+                            {
+                                if field.is_private() {
+                                    check_private(env, &defining, &field.visibility, name)?;
+                                    inst.privates
+                                        .borrow_mut()
+                                        .insert(format!("{}.{}", defining.name, name), v);
+                                    return Ok(Flow::Normal);
+                                }
+                            }
                             let has = inst.fields.borrow().vals.contains_key(name);
                             if !has {
                                 if let Some((_, defining)) =
@@ -658,6 +673,18 @@ fn eval(env: &EnvRef, node: &Node) -> EvalResult<Value> {
                     name
                 ))),
                 Value::Instance(inst) => {
+                    if let Some((field, defining)) = find_instance_field(env, &inst.class, name) {
+                        if field.is_private() {
+                            check_private(env, &defining, &field.visibility, name)?;
+                            let key = format!("{}.{}", defining.name, name);
+                            return Ok(inst
+                                .privates
+                                .borrow()
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or(Value::Null));
+                        }
+                    }
                     if let Some(v) = inst.fields.borrow().get_cloned(name) {
                         return Ok(v);
                     }
@@ -847,13 +874,20 @@ fn call(env: &EnvRef, name: &str, arg_nodes: &[Node]) -> EvalResult<Value> {
     }
     if let Some(cls) = lookup_class(env, name) {
         let inst = Rc::new(Instance::new(cls.clone()));
-        if find_method_def(env, &cls, "init").is_some() {
-            call_method(env, &inst, "init", args)?;
-        } else if !args.is_empty() {
+        let init = find_method_def(env, &cls, "init");
+        if init.is_none() && !args.is_empty() {
             return Err(EvalError::msg(format!(
                 "クラス {} には init がありません",
                 name
             )));
+        }
+        if let Some((method, defining)) = &init {
+            check_private(env, defining, &method.visibility, "init")?;
+        }
+        // 💡 宣言フィールドは継承チェーン全体分を init 本体より前に初期化する
+        init_instance_fields(env, &inst)?;
+        if init.is_some() {
+            call_method(env, &inst, "init", args)?;
         }
         return Ok(Value::Instance(inst));
     }
@@ -991,6 +1025,79 @@ fn check_private(
         "private メンバー {}.{} へはクラス外からアクセスできません",
         defining.name, name
     )))
+}
+
+// 💡 find_instance_field はインスタンスフィールドと定義クラスを線形化順に探す
+fn find_instance_field(
+    env: &EnvRef,
+    cls: &Rc<ClassDecl>,
+    name: &str,
+) -> Option<(Rc<InstanceField>, Rc<ClassDecl>)> {
+    for c in class_chain(env, cls) {
+        for f in &c.fields {
+            if f.name == name {
+                return Some((f.clone(), c.clone()));
+            }
+        }
+    }
+    None
+}
+
+// 💡 field_init_order はフィールド初期化順（親を左から再帰的に先に、次に自クラス）
+fn field_init_order(env: &EnvRef, cls: &Rc<ClassDecl>) -> Vec<Rc<ClassDecl>> {
+    fn walk(
+        env: &EnvRef,
+        c: &Rc<ClassDecl>,
+        seen: &mut std::collections::HashSet<String>,
+        out: &mut Vec<Rc<ClassDecl>>,
+    ) {
+        if !seen.insert(c.name.clone()) {
+            return;
+        }
+        for name in c.parent_names() {
+            if let Some(parent) = lookup_class(env, &name) {
+                walk(env, &parent, seen, out);
+            }
+        }
+        out.push(c.clone());
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    walk(env, cls, &mut seen, &mut out);
+    out
+}
+
+// 💡 init_instance_fields は宣言フィールドの初期化子を評価してインスタンスへ入れる
+fn init_instance_fields(env: &EnvRef, inst: &Rc<Instance>) -> EvalResult<()> {
+    for defining in field_init_order(env, &inst.class) {
+        for field in &defining.fields {
+            let v = match &field.val {
+                Some(val) => {
+                    let child = child_env(env);
+                    child.borrow_mut().caller_class = Some(defining.clone());
+                    env_set(&child, "this", Value::Instance(inst.clone()));
+                    env_set(
+                        &child,
+                        "super",
+                        Value::Super(Rc::new(SuperRef {
+                            inst: inst.clone(),
+                            class: defining.clone(),
+                        })),
+                    );
+                    eval(&child, val)?
+                }
+                None => Value::Null,
+            };
+            if field.is_private() {
+                inst.privates
+                    .borrow_mut()
+                    .insert(format!("{}.{}", defining.name, field.name), v);
+            } else {
+                inst.fields.borrow_mut().set(field.name.clone(), v);
+            }
+        }
+    }
+    Ok(())
 }
 
 // 💡 find_static_field は静的フィールドと定義クラスを線形化順に探す

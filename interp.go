@@ -90,6 +90,10 @@ const (
 type Instance struct {
 	Class  *Class
 	Fields *OrderedMap
+	// 💡 Privates は private インスタンスフィールドの値（キー "定義クラス.名前"）。
+	// 公開フィールドと分けることで表示・len へ漏らさず、同名 private の
+	// 親子宣言も別スロットとして保持する。
+	Privates map[string]interface{}
 }
 
 // 💡 Task は async 関数の遅延実行を表す。await で初めて実行され、
@@ -229,6 +233,16 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 			}
 			switch o := obj.(type) {
 			case *Instance:
+				if f, def, found := e.findInstanceField(o.Class, t.Name); found && f.IsPrivate() {
+					if err := e.checkPrivate(def, f.Visibility, t.Name); err != nil {
+						return flowNormal, nil, err
+					}
+					if o.Privates == nil {
+						o.Privates = map[string]interface{}{}
+					}
+					o.Privates[def.Name+"."+t.Name] = v
+					return flowNormal, nil, nil
+				}
 				if _, has := o.Fields.Vals[t.Name]; !has {
 					if _, def, isStatic := e.findStaticField(o.Class, t.Name); isStatic {
 						return flowNormal, nil, fmt.Errorf("静的フィールド %s.%s へは %s.%s = ... と代入してください", def.Name, t.Name, def.Name, t.Name)
@@ -425,6 +439,12 @@ func (e *Env) eval(n Node) (interface{}, error) {
 		}
 		switch o := obj.(type) {
 		case *Instance:
+			if f, def, found := e.findInstanceField(o.Class, x.Name); found && f.IsPrivate() {
+				if err := e.checkPrivate(def, f.Visibility, x.Name); err != nil {
+					return nil, err
+				}
+				return o.Privates[def.Name+"."+x.Name], nil
+			}
 			if v, has := o.Fields.Vals[x.Name]; has {
 				return v, nil
 			}
@@ -585,14 +605,27 @@ func (e *Env) call(x *Call) (interface{}, error) {
 		return append(list, args[1]), nil
 	}
 	if cls, ok := e.lookupClass(x.Name); ok {
-		inst := &Instance{Class: cls, Fields: &OrderedMap{Vals: map[string]interface{}{}}}
-		_, hasInit := e.findMethod(cls, "init")
+		inst := &Instance{
+			Class: cls, Fields: &OrderedMap{Vals: map[string]interface{}{}},
+			Privates: map[string]interface{}{},
+		}
+		init, initDef, hasInit := e.findMethodDef(cls, "init")
+		if !hasInit && len(args) > 0 {
+			return nil, fmt.Errorf("クラス %s には init がありません", x.Name)
+		}
+		if hasInit {
+			if err := e.checkPrivate(initDef, init.Visibility, "init"); err != nil {
+				return nil, err
+			}
+		}
+		// 💡 宣言フィールドは継承チェーン全体分を init 本体より前に初期化する
+		if err := e.initInstanceFields(inst); err != nil {
+			return nil, err
+		}
 		if hasInit {
 			if _, err := e.callMethod(inst, "init", args); err != nil {
 				return nil, err
 			}
-		} else if len(args) > 0 {
-			return nil, fmt.Errorf("クラス %s には init がありません", x.Name)
 		}
 		return inst, nil
 	}
@@ -695,6 +728,72 @@ func (e *Env) checkPrivate(defining *Class, visibility, name string) error {
 		return nil
 	}
 	return fmt.Errorf("private メンバー %s.%s へはクラス外からアクセスできません", defining.Name, name)
+}
+
+// 💡 findInstanceField はインスタンスフィールドと定義クラスを線形化順に探す。
+// private メソッドと同じく最初に見つかった宣言が勝つ（子で再宣言した
+// private フィールドは親メソッドからも見えなくなる）。
+func (e *Env) findInstanceField(cls *Class, name string) (*InstanceField, *Class, bool) {
+	for _, c := range e.classChain(cls) {
+		for _, f := range c.Fields {
+			if f.Name == name {
+				return f, c, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+// 💡 fieldInitOrder はフィールド初期化順（親を左から再帰的に先に、次に自クラス）。
+// ダイヤモンド継承でも同じクラスのフィールドは1回だけ初期化する。
+func (e *Env) fieldInitOrder(cls *Class) []*Class {
+	var out []*Class
+	seen := map[string]bool{}
+	var walk func(c *Class)
+	walk = func(c *Class) {
+		if c == nil || seen[c.Name] {
+			return
+		}
+		seen[c.Name] = true
+		for _, name := range c.ParentNames() {
+			if parent, ok := e.lookupClass(name); ok {
+				walk(parent)
+			}
+		}
+		out = append(out, c)
+	}
+	walk(cls)
+	return out
+}
+
+// 💡 initInstanceFields は宣言フィールドの初期化子を評価してインスタンスへ入れる。
+// 初期化子内では this と定義クラスの private メンバーを使える。
+func (e *Env) initInstanceFields(inst *Instance) error {
+	for _, def := range e.fieldInitOrder(inst.Class) {
+		for _, f := range def.Fields {
+			var v interface{}
+			if f.Val != nil {
+				child := e.childEnv()
+				child.callerClass = def
+				child.set("this", inst)
+				child.set("super", &SuperRef{Inst: inst, Class: def})
+				var err error
+				v, err = child.eval(f.Val)
+				if err != nil {
+					return err
+				}
+			}
+			if f.IsPrivate() {
+				inst.Privates[def.Name+"."+f.Name] = v
+			} else {
+				if _, ok := inst.Fields.Vals[f.Name]; !ok {
+					inst.Fields.Keys = append(inst.Fields.Keys, f.Name)
+				}
+				inst.Fields.Vals[f.Name] = v
+			}
+		}
+	}
+	return nil
 }
 
 // 💡 findStaticField は静的フィールドと定義クラスを線形化順に探す

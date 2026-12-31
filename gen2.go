@@ -25,9 +25,6 @@ func generateGen2(prog *Program, target string) (string, error) {
 			return "", err
 		}
 	}
-	if target == "swift" && hasStaticFields(prog) {
-		return "", fmt.Errorf("swift変換では静的フィールドは未対応です")
-	}
 	classes := effectiveClasses(prog)
 	async := hasAsync(prog)
 	prog = lowerClasses(prog)
@@ -60,11 +57,14 @@ func generateGen2(prog *Program, target string) (string, error) {
 			fns = append(fns, f)
 		}
 		if l, ok := s.(*Let); ok && l.Global {
-			if target == "kotlin" {
-				if err := g.stmt(l); err != nil {
-					return "", err
-				}
-			} else if target == "c" || target == "cpp" {
+			// 💡 静的フィールドはグローバル変数として宣言し、初期化は
+			// main 内のクラス定義位置で行う（実行順・トップレベル参照を保つ）
+			switch target {
+			case "kotlin":
+				g.line("var " + l.Name + ": Any? = null")
+			case "swift":
+				g.line("var " + l.Name + ": V = nil")
+			case "c", "cpp":
 				g.line("V " + l.Name + ";")
 			}
 		}
@@ -107,15 +107,12 @@ func generateGen2(prog *Program, target string) (string, error) {
 			continue
 		}
 		if l, ok := s.(*Let); ok && l.Global {
-			if target == "kotlin" {
-				continue
-			}
-			// 💡 C/C++ はグローバル宣言済みのため初期化代入だけ出す
+			// 💡 グローバル宣言済みのため初期化代入だけ出す
 			v, err := g.expr(l.Val)
 			if err != nil {
 				return "", err
 			}
-			g.line(l.Name + " = " + v + ";")
+			g.line(l.Name + " = " + v + g.semi())
 			continue
 		}
 		if err := g.stmt(s); err != nil {

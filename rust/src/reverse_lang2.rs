@@ -642,6 +642,7 @@ fn helper_names(lang: &str, name: &str) -> bool {
                 | "SetIndex"
                 | "CallMethod"
         ),
+        "php" => matches!(name, "uni_str" | "uni_add"),
         "kotlin" => matches!(
             name,
             "uniStr"
@@ -796,6 +797,7 @@ fn generated_markers(lang: &str) -> Vec<String> {
             "typedef struct V".to_string(),
         ],
         "cpp" => vec!["static V uniPrint(".to_string(), "struct V {".to_string()],
+        "php" => vec!["function uni_str(".to_string()],
         _ => Vec::new(),
     }
 }
@@ -2814,6 +2816,7 @@ impl RevCtx {
                 ("add".to_string(), "+".to_string()),
                 ("Add".to_string(), "+".to_string()),
                 ("uniAdd".to_string(), "+".to_string()),
+                ("uni_add".to_string(), "+".to_string()),
                 ("sub".to_string(), "-".to_string()),
                 ("Sub".to_string(), "-".to_string()),
                 ("uniSub".to_string(), "-".to_string()),
@@ -2923,7 +2926,7 @@ impl RevCtx {
                             ));
                         }
                     }
-                    "strv" | "Str" | "uniStrV" | "s" | "S" | "uniStr" | "uniToStr" => {
+                    "strv" | "Str" | "uniStrV" | "s" | "S" | "uniStr" | "uniToStr" | "uni_str" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
                                 (("str(".to_string()
@@ -2932,6 +2935,14 @@ impl RevCtx {
                                         "&",
                                     )))
                                     + ")"),
+                                true,
+                            ));
+                        }
+                    }
+                    "uniAwait" | "UniAwait" | "uni_await" => {
+                        if ((args.clone().len() as i64) == 1) {
+                            return Ok((
+                                (("await ".to_string() + &(args.clone()[(0) as usize].clone()))),
                                 true,
                             ));
                         }
@@ -4632,6 +4643,7 @@ impl RevCtx {
         let mut name = "".to_string();
         let mut patterns: Vec<String> = vec![
             "^(?:pub\\s+)?fn\\s+(\\w+)".to_string(),
+            "^function\\s+(\\w+)".to_string(),
             "^fun\\s+(\\w+)".to_string(),
             "^func\\s+(\\w+)".to_string(),
             "^(?:public\\s+|private\\s+)?static\\s+[\\w:<>\\[\\], ?*&]+\\s+(\\w+)\\s*\\("

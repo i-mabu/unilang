@@ -6,7 +6,7 @@ class Program {
         if (v is double) { double d = (double)v; return d == Math.Floor(d) ? ((long)d).ToString() : d.ToString(); }
         if (v is bool) return ((bool)v) ? "true" : "false";
         if (v is List<object>) { var p = new List<string>(); foreach (var e in (List<object>)v) p.Add(S(e)); return "[" + string.Join(", ", p) + "]"; }
-        if (v is Dictionary<string, object>) { var p = new List<string>(); foreach (var kv in (Dictionary<string, object>)v) p.Add(kv.Key + ": " + S(kv.Value)); return "{" + string.Join(", ", p) + "}"; }
+        if (v is Dictionary<string, object>) { var p = new List<string>(); foreach (var kv in (Dictionary<string, object>)v) { if (!kv.Key.StartsWith("_uni_priv_")) p.Add(kv.Key + ": " + S(kv.Value)); } return "{" + string.Join(", ", p) + "}"; }
         return v.ToString();
     }
     static double Num(object v) { return v is double ? (double)v : double.Parse(S(v)); }
@@ -26,7 +26,7 @@ class Program {
     static object Ge(object a, object b) { return Num(a) >= Num(b); }
     static object Len(object a) { if (a is List<object>) return (double)((List<object>)a).Count; if (a is string) return (double)((string)a).Length; if (a is Dictionary<string, object>) return (double)((Dictionary<string, object>)a).Count; return 0.0; }
     static object Range(object a) { var o = new List<object>(); for (int i = 0; i < Num(a); i++) o.Add((double)i); return o; }
-    static List<object> ListOf(params object[] xs) { return new List<object>(xs); }
+    static List<object> ListLit(params object[] xs) { return new List<object>(xs); }
     static List<object> ListOf(object a) { return a is List<object> ? (List<object>)a : new List<object>(); }
     static object Index(object a, object i) { if (a is List<object>) return ((List<object>)a)[(int)Num(i)]; if (a is string) return ((string)a)[(int)Num(i)].ToString(); if (a is Dictionary<string, object>) { object v; return ((Dictionary<string, object>)a).TryGetValue(S(i), out v) ? v : null; } return null; }
     static object Str(object a) { return S(a); }
@@ -43,7 +43,7 @@ static object total(object xs) {
 }
 static void Main() {
     object name = "UniLang";
-    object scores = ListOf(80.0, 90.0, 100.0);
+    object scores = ListLit(80.0, 90.0, 100.0);
     Print(Add("Hello, ", name));
     Print(total(scores));
     Print(Len(scores));

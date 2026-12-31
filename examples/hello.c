@@ -36,11 +36,14 @@ static V vdict(int n, ...) {
 static char* uniToStr(V v);
 static char* uniJoin(V* xs, int n, const char* sep, int dict, char** keys) {
     size_t cap = 64, len = 0; char* o = (char*)malloc(cap); o[0] = 0;
+    int emitted = 0;
     for (int i = 0; i < n; i++) {
+        if (dict && strncmp(keys[i], "_uni_priv_", 10) == 0) continue;
         char* part = uniToStr(xs[i]);
         size_t need = len + strlen(part) + strlen(sep) + (dict ? strlen(keys[i]) + 2 : 0) + 1;
         while (need > cap) { cap *= 2; o = (char*)realloc(o, cap); }
-        if (i) { strcat(o, sep); len += strlen(sep); }
+        if (emitted) { strcat(o, sep); len += strlen(sep); }
+        emitted++;
         if (dict) { strcat(o, keys[i]); strcat(o, ": "); len += strlen(keys[i]) + 2; }
         strcat(o, part); len += strlen(part); free(part);
     }

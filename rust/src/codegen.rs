@@ -1,16 +1,28 @@
 // 📌 各言語へのコード生成
-use crate::ast::{ClassDecl, FnDecl, Node, Program};
+use crate::ast::{ClassDecl, FnDecl, Node, Program, StaticField};
 use crate::lower::{
-    check_async_init, check_native_class_features, check_try_body, class_fields,
-    effective_classes, ends_with_exit, ends_with_return, has_async, lower_classes,
+    check_async_init, check_try_body, class_chain_of, class_fields, collect_classes,
+    effective_classes, effective_methods_origin, ends_with_exit, ends_with_return,
+    field_init_order_of, has_async, is_private_field_of, is_private_method_of, lower_classes,
+    native_flat_classes, private_member_name, resolve_static_field, resolve_static_method,
+    FieldOrigin, MethodOrigin,
 };
 use crate::prelude::GO_PRELUDE;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 struct Gen {
     target: String,
     sb: String,
     indent: usize,
+    // 💡 classes / flat_classes はネイティブ生成の静的・private・平坦化解決用
+    classes: HashMap<String, Rc<ClassDecl>>,
+    flat_classes: HashSet<String>,
+    // 💡 cur_defining は生成中メソッド・初期化子の定義クラス（private 解決用）
+    cur_defining: Option<Rc<ClassDecl>>,
+    cur_static: bool,
+    // 💡 flat は生成中クラスが平坦化生成かどうか（super 直接解決用）
+    flat: bool,
 }
 
 impl Gen {
@@ -36,13 +48,22 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
         target: target.to_string(),
         sb: String::new(),
         indent: 0,
+        classes: HashMap::new(),
+        flat_classes: HashSet::new(),
+        cur_defining: None,
+        cur_static: false,
+        flat: false,
     };
     match target {
         "python" | "javascript" | "typescript" | "ruby" | "php" => {
-            // 💡 ネイティブクラス生成で未対応の静的/private/多重継承は明示エラー
-            check_native_class_features(prog, target)?;
+            // 💡 静的/private/多重継承/宣言フィールドは平坦化生成で対応する
+            for c in collect_classes(prog) {
+                g.classes.insert(c.name.clone(), c);
+            }
+            g.flat_classes = native_flat_classes(prog);
             if target == "php" {
                 g.line("<?php");
+                g.sb.push_str(PHP_PRELUDE);
             }
             // 💡 Ruby/PHP は遅延実行タスクのヘルパーを同梱する
             if has_async(prog) && target == "ruby" {
@@ -105,9 +126,13 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
                 if let Node::Fn(f) = s {
                     fns.push(f.clone());
                 }
-                // 💡 静的フィールドはパッケージ変数として出す
-                if let Node::Let { global: true, .. } = s {
-                    g.stmt(s)?;
+                // 💡 静的フィールドはパッケージ変数として宣言し、初期化は
+                // main 内のクラス定義位置で行う（実行順を保つ）
+                if let Node::Let {
+                    name, global: true, ..
+                } = s
+                {
+                    g.line(&format!("var {} any", name));
                 }
             }
             for f in &fns {
@@ -119,7 +144,15 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
                 if matches!(s, Node::Fn(_)) {
                     continue;
                 }
-                if let Node::Let { global: true, .. } = s {
+                if let Node::Let {
+                    name,
+                    val,
+                    global: true,
+                    ..
+                } = s
+                {
+                    let v = g.expr(val)?;
+                    g.line(&format!("{} = {}", name, v));
                     continue;
                 }
                 g.stmt(s)?;
@@ -154,6 +187,209 @@ impl Gen {
             return format!("${}", name);
         }
         name.to_string()
+    }
+}
+
+impl Gen {
+    // 💡 semi は文末セミコロンが要るターゲットで ";" を返す
+    fn semi(&self) -> &'static str {
+        if matches!(self.target.as_str(), "javascript" | "typescript" | "php") {
+            ";"
+        } else {
+            ""
+        }
+    }
+
+    // 💡 class_ref は式がクラス名参照ならそのクラスを返す（同名変数での上書きは判別しない）
+    fn class_ref(&self, n: &Node) -> Option<Rc<ClassDecl>> {
+        if let Node::Ident(name) = n {
+            return self.classes.get(name).cloned();
+        }
+        None
+    }
+
+    // 💡 static_access は静的フィールド参照の生成形（定義クラス側で共有）
+    fn static_access(&self, defining: &Rc<ClassDecl>, f: &StaticField) -> String {
+        let name = native_member_name(defining, &f.name, &f.visibility);
+        match self.target.as_str() {
+            "ruby" => format!("{}.instance_variable_get(:@{})", defining.name, name),
+            "php" => format!("{}::${}", defining.name, name),
+            _ => format!("{}.{}", defining.name, name),
+        }
+    }
+
+    // 💡 static_call は静的メソッド呼び出しの生成形（定義クラス側で共有）
+    fn static_call(&self, defining: &Rc<ClassDecl>, m: &FnDecl, args: &[String]) -> String {
+        let name = native_member_name(defining, &m.name, &m.visibility);
+        if self.target == "php" {
+            format!("{}::{}({})", defining.name, name, args.join(", "))
+        } else {
+            format!("{}.{}({})", defining.name, name, args.join(", "))
+        }
+    }
+
+    // 💡 obj_expr はメンバーアクセスのレシーバ式を生成する。
+    // PHP では (new C())->m() のように new へ括弧が要る。
+    fn obj_expr(&mut self, n: &Node) -> Result<String, String> {
+        let o = self.expr(n)?;
+        if self.target == "php" {
+            if let Node::Call { name, .. } = n {
+                if name
+                    .as_bytes()
+                    .first()
+                    .map(|b| b.is_ascii_uppercase())
+                    .unwrap_or(false)
+                {
+                    return Ok(format!("({})", o));
+                }
+            }
+        }
+        Ok(o)
+    }
+
+    // 💡 super_call は super.method() を第一親の定義への直接呼び出しにする。
+    // 平坦化生成ではネイティブ継承が無いため、親クラスのメソッドを
+    // 現在のインスタンスへ束縛して呼ぶ形で線形化の意味を保つ。
+    fn super_call(&mut self, name: &str, args: &[String]) -> Result<String, String> {
+        let defining = self.cur_defining.clone().unwrap();
+        let parents = defining.parent_names();
+        if parents.is_empty() {
+            return Err(format!(
+                "{}変換では親クラスが無い super は使えません",
+                self.target
+            ));
+        }
+        let parent_name = parents[0].clone();
+        let joined = args.join(", ");
+        if name == "init" {
+            match self.target.as_str() {
+                "python" => {
+                    return Ok(format!(
+                        "{}._uni_init(self{})",
+                        parent_name,
+                        arg_suffix(args)
+                    ))
+                }
+                "javascript" | "typescript" => {
+                    return Ok(format!(
+                        "{}.prototype._uni_init.call(this{})",
+                        parent_name,
+                        arg_suffix(args)
+                    ))
+                }
+                "ruby" | "php" => {
+                    if !self.flat {
+                        // 💡 単純生成の子では親 initialize（フィールド初期化込み）を呼ぶ
+                        if self.target == "ruby" {
+                            return Ok(format!(
+                                "{}.instance_method(:initialize).bind_call(self{})",
+                                parent_name,
+                                arg_suffix(args)
+                            ));
+                        }
+                        return Ok(format!(
+                            "(new ReflectionMethod(\"{}\", \"__construct\"))->invoke($this{})",
+                            parent_name,
+                            arg_suffix(args)
+                        ));
+                    }
+                    // 💡 平坦化では定義クラス修飾コピー（_uni_m_定義_init）を呼ぶ。
+                    // Ruby の bind_call / PHP の Reflection invoke はレシーバが
+                    // 宣言クラスのインスタンスでないと失敗するため使わない。
+                    let mut defining_name = parent_name.clone();
+                    if let Some(parent_cls) = self.classes.get(&parent_name).cloned() {
+                        if let Some((def, _)) =
+                            resolve_static_method(&parent_cls, "init", &self.classes)
+                        {
+                            defining_name = def.name.clone();
+                        }
+                    }
+                    let copy_name = format!("_uni_m_{}_init", defining_name);
+                    if self.target == "ruby" {
+                        return Ok(format!("self.send(:{}{})", copy_name, arg_suffix(args)));
+                    }
+                    return Ok(format!("$this->{}({})", copy_name, joined));
+                }
+                _ => {}
+            }
+        }
+        // 💡 静的メソッドの super は定義クラスの静的呼び出しにする
+        if let Some(parent_cls) = self.classes.get(&parent_name).cloned() {
+            if let Some((def, m)) = resolve_static_method(&parent_cls, name, &self.classes) {
+                if m.static_ {
+                    return Ok(self.static_call(&def, &m, args));
+                }
+                let native = native_member_name(&def, name, &m.visibility);
+                match self.target.as_str() {
+                    "python" => {
+                        return Ok(format!(
+                            "{}.{}(self{})",
+                            parent_name,
+                            native,
+                            arg_suffix(args)
+                        ))
+                    }
+                    "javascript" | "typescript" => {
+                        return Ok(format!(
+                            "{}.prototype.{}.call(this{})",
+                            parent_name,
+                            native,
+                            arg_suffix(args)
+                        ))
+                    }
+                    "ruby" => {
+                        if self.flat {
+                            return Ok(format!(
+                                "self.send(:_uni_m_{}_{}{})",
+                                def.name,
+                                name,
+                                arg_suffix(args)
+                            ));
+                        }
+                        return Ok(format!(
+                            "{}.instance_method(:{}).bind_call(self{})",
+                            parent_name,
+                            native,
+                            arg_suffix(args)
+                        ));
+                    }
+                    "php" => {
+                        if self.flat {
+                            return Ok(format!("$this->_uni_m_{}_{}({})", def.name, name, joined));
+                        }
+                        return Ok(format!(
+                            "(new ReflectionMethod(\"{}\", \"{}\"))->invoke($this{})",
+                            parent_name,
+                            native,
+                            arg_suffix(args)
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(format!(
+            "{}変換では super.{} の解決先がありません",
+            self.target, name
+        ))
+    }
+}
+
+// 💡 native_member_name は生成側メンバー名（private は定義クラス修飾）
+fn native_member_name(defining: &ClassDecl, name: &str, visibility: &str) -> String {
+    if visibility == "private" {
+        private_member_name(defining, name)
+    } else {
+        name.to_string()
+    }
+}
+
+// 💡 arg_suffix は ", a, b" 形式の引数接尾辞を返す（無ければ ""）
+fn arg_suffix(args: &[String]) -> String {
+    if args.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", args.join(", "))
     }
 }
 
@@ -340,8 +576,24 @@ impl Gen {
         Ok(())
     }
 
-    // 💡 文を1つ出力する
+    // 💡 文を1つ出力する（トップレベル関数・入れ子関数はクラス文脈を引き継がない）
     fn stmt(&mut self, s: &Node) -> Result<(), String> {
+        if matches!(s, Node::Fn(_)) {
+            let saved = (self.cur_defining.clone(), self.cur_static, self.flat);
+            self.cur_defining = None;
+            self.cur_static = false;
+            self.flat = false;
+            let result = self.stmt_inner(s);
+            self.cur_defining = saved.0;
+            self.cur_static = saved.1;
+            self.flat = saved.2;
+            return result;
+        }
+        self.stmt_inner(s)
+    }
+
+    // 💡 stmt_inner は文の実体を出力する
+    fn stmt_inner(&mut self, s: &Node) -> Result<(), String> {
         match s {
             Node::Let { name, val, .. } => {
                 let v = self.expr(val)?;
@@ -355,6 +607,53 @@ impl Gen {
             }
             Node::Assign { target, val } => {
                 let v = self.expr(val)?;
+                // 💡 静的フィールド・private フィールドへの代入は定義クラス側へつなぐ
+                if self.target != "go" {
+                    if let Node::Member { obj, name } = target.as_ref() {
+                        if let Some(cls) = self.class_ref(obj) {
+                            if let Some((defining, f)) =
+                                resolve_static_field(&cls, name, &self.classes)
+                            {
+                                let member = native_member_name(&defining, &f.name, &f.visibility);
+                                if self.target == "ruby" {
+                                    self.line(&format!(
+                                        "{}.instance_variable_set(:@{}, {})",
+                                        defining.name, member, v
+                                    ));
+                                } else {
+                                    let access = self.static_access(&defining, &f);
+                                    let semi = self.semi();
+                                    self.line(&format!("{} = {}{}", access, v, semi));
+                                }
+                                return Ok(());
+                            }
+                        }
+                        let cur = self.cur_defining.clone();
+                        if is_private_field_of(cur.as_ref(), name) {
+                            let defining = cur.unwrap();
+                            let member = private_member_name(&defining, name);
+                            if self.target == "ruby" {
+                                if let Node::Ident(id) = obj.as_ref() {
+                                    if id == "this" {
+                                        self.line(&format!("@{} = {}", member, v));
+                                        return Ok(());
+                                    }
+                                }
+                                let o = self.obj_expr(obj)?;
+                                self.line(&format!(
+                                    "{}.instance_variable_set(:@{}, {})",
+                                    o, member, v
+                                ));
+                                return Ok(());
+                            }
+                            let o = self.obj_expr(obj)?;
+                            let sep = if self.target == "php" { "->" } else { "." };
+                            let semi = self.semi();
+                            self.line(&format!("{}{}{} = {}{}", o, sep, member, v, semi));
+                            return Ok(());
+                        }
+                    }
+                }
                 if self.target == "go" {
                     if let Node::Index { obj, idx } = target.as_ref() {
                         let o = self.expr(obj)?;
@@ -549,12 +848,7 @@ impl Gen {
         match self.target.as_str() {
             "python" => {
                 let prefix = if n.async_ { "async def " } else { "def " };
-                self.line(&format!(
-                    "{}{}({}):",
-                    prefix,
-                    n.name,
-                    n.params.join(", ")
-                ));
+                self.line(&format!("{}{}({}):", prefix, n.name, n.params.join(", ")));
                 if n.body.is_empty() {
                     self.indent += 1;
                     self.line("pass");
@@ -574,11 +868,7 @@ impl Gen {
             }
             "php" => {
                 let params: Vec<String> = n.params.iter().map(|p| format!("${}", p)).collect();
-                self.line(&format!(
-                    "function {}({}) {{",
-                    n.name,
-                    params.join(", ")
-                ));
+                self.line(&format!("function {}({}) {{", n.name, params.join(", ")));
                 if n.async_ {
                     self.php_async_body(&n.params, &n.body)?;
                 } else {
@@ -587,8 +877,7 @@ impl Gen {
                 self.line("}");
             }
             "go" => {
-                let params: Vec<String> =
-                    n.params.iter().map(|p| format!("{} any", p)).collect();
+                let params: Vec<String> = n.params.iter().map(|p| format!("{} any", p)).collect();
                 if n.async_ {
                     // 💡 async は chan any を返す goroutine へ lowering する
                     self.line(&format!(
@@ -611,11 +900,7 @@ impl Gen {
                     self.line("}");
                     return Ok(());
                 }
-                self.line(&format!(
-                    "func {}({}) any {{",
-                    n.name,
-                    params.join(", ")
-                ));
+                self.line(&format!("func {}({}) any {{", n.name, params.join(", ")));
                 self.block(&n.body)?;
                 if !ends_with_return(&n.body) {
                     self.line("    return nil");
@@ -623,8 +908,7 @@ impl Gen {
                 self.line("}");
             }
             "typescript" => {
-                let params: Vec<String> =
-                    n.params.iter().map(|p| format!("{}: any", p)).collect();
+                let params: Vec<String> = n.params.iter().map(|p| format!("{}: any", p)).collect();
                 let tp = if n.type_params.is_empty() {
                     String::new()
                 } else {
@@ -651,12 +935,7 @@ impl Gen {
                 } else {
                     "function "
                 };
-                self.line(&format!(
-                    "{}{}({}) {{",
-                    prefix,
-                    n.name,
-                    n.params.join(", ")
-                ));
+                self.line(&format!("{}{}({}) {{", prefix, n.name, n.params.join(", ")));
                 self.block(&n.body)?;
                 self.line("}");
             }
@@ -692,10 +971,7 @@ impl Gen {
             format!(" use ({})", captured.join(", "))
         };
         self.indent += 1;
-        self.line(&format!(
-            "return new UniTask(function(){} {{",
-            use_clause
-        ));
+        self.line(&format!("return new UniTask(function(){} {{", use_clause));
         self.indent += 1;
         for s in body {
             self.stmt(s)?;
@@ -765,9 +1041,53 @@ function uni_await($v) { return $v instanceof UniTask ? $v->await() : $v; }
 
 "#;
 
+// 📌 PHP 生成コード用ヘルパー（文字列連結・表示変換）
+const PHP_PRELUDE: &str = r#"function uni_str($v) {
+    if ($v === null) { return "null"; }
+    if (is_bool($v)) { return $v ? "true" : "false"; }
+    if (is_array($v)) {
+        $parts = [];
+        foreach ($v as $k => $x) { $parts[] = is_int($k) ? uni_str($x) : $k . ": " . uni_str($x); }
+        $isList = array_keys($v) === range(0, count($v) - 1);
+        return $isList ? "[" . implode(", ", $parts) . "]" : "{" . implode(", ", $parts) . "}";
+    }
+    if (is_object($v)) {
+        if (method_exists($v, "__toString")) { return (string)$v; }
+        $parts = [];
+        foreach (get_object_vars($v) as $k => $x) {
+            if (str_starts_with($k, "_uni_priv_")) { continue; }
+            $parts[] = $k . ": " . uni_str($x);
+        }
+        return "{" . implode(", ", $parts) . "}";
+    }
+    return (string)$v;
+}
+function uni_add($a, $b) {
+    if (is_string($a) || is_string($b)) { return uni_str($a) . uni_str($b); }
+    return $a + $b;
+}
+
+"#;
+
 impl Gen {
-    // 💡 クラス定義を出力する
-    fn class_stmt(&mut self, n: &ClassDecl) -> Result<(), String> {
+    // 💡 クラス定義を出力する（平坦化が要るクラスは flat_class_stmt へ）
+    fn class_stmt(&mut self, n: &Rc<ClassDecl>) -> Result<(), String> {
+        if self.flat_classes.contains(&n.name) {
+            return self.flat_class_stmt(n);
+        }
+        let saved = (self.cur_defining.clone(), self.cur_static, self.flat);
+        self.cur_defining = Some(n.clone());
+        self.cur_static = false;
+        self.flat = false;
+        let result = self.class_stmt_simple(n);
+        self.cur_defining = saved.0;
+        self.cur_static = saved.1;
+        self.flat = saved.2;
+        result
+    }
+
+    // 💡 class_stmt_simple は単純なクラスをネイティブ継承で出力する
+    fn class_stmt_simple(&mut self, n: &Rc<ClassDecl>) -> Result<(), String> {
         let fields = class_fields(n);
         match self.target.as_str() {
             "python" => {
@@ -846,8 +1166,7 @@ impl Gen {
                 self.line(&format!("class {}{}", n.name, parent));
                 self.indent += 1;
                 if !fields.is_empty() {
-                    let attrs: Vec<String> =
-                        fields.iter().map(|f| format!(":{}", f)).collect();
+                    let attrs: Vec<String> = fields.iter().map(|f| format!(":{}", f)).collect();
                     self.line(&format!("attr_accessor {}", attrs.join(", ")));
                 }
                 for m in &n.methods {
@@ -884,8 +1203,7 @@ impl Gen {
                     } else {
                         &m.name
                     };
-                    let params: Vec<String> =
-                        m.params.iter().map(|p| format!("${}", p)).collect();
+                    let params: Vec<String> = m.params.iter().map(|p| format!("${}", p)).collect();
                     self.line(&format!(
                         "public function {}({}) {{",
                         name,
@@ -908,13 +1226,508 @@ impl Gen {
         Ok(())
     }
 
-    // 💡 try/catch を出力する
-    fn try_stmt(
+    // 💡 ctx_block は定義クラス文脈でメソッド本体を生成する
+    fn ctx_block(
         &mut self,
+        defining: &Rc<ClassDecl>,
+        static_: bool,
         body: &[Node],
-        catch_var: &str,
-        catch: &[Node],
     ) -> Result<(), String> {
+        let saved = (self.cur_defining.clone(), self.cur_static, self.flat);
+        self.cur_defining = Some(defining.clone());
+        self.cur_static = static_;
+        self.flat = true;
+        let result = self.block(body);
+        self.cur_defining = saved.0;
+        self.cur_static = saved.1;
+        self.flat = saved.2;
+        result
+    }
+
+    // 💡 ctx_expr は定義クラス文脈で初期化子式を生成する
+    fn ctx_expr(
+        &mut self,
+        defining: &Rc<ClassDecl>,
+        static_: bool,
+        val: Option<&Node>,
+    ) -> Result<String, String> {
+        let saved = (self.cur_defining.clone(), self.cur_static, self.flat);
+        self.cur_defining = Some(defining.clone());
+        self.cur_static = static_;
+        self.flat = true;
+        let result = match val {
+            Some(v) => self.expr(v),
+            None => self.expr(&Node::Null),
+        };
+        self.cur_defining = saved.0;
+        self.cur_static = saved.1;
+        self.flat = saved.2;
+        result
+    }
+
+    // 💡 collect_this_assigns は this.x 代入のフィールド名を集める（動的フィールド宣言用）
+    fn collect_this_assigns(stmts: &[Node], seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        for s in stmts {
+            match s {
+                Node::Assign { target, .. } => {
+                    if let Node::Member { obj, name } = target.as_ref() {
+                        if let Node::Ident(id) = obj.as_ref() {
+                            if id == "this" && seen.insert(name.clone()) {
+                                out.push(name.clone());
+                            }
+                        }
+                    }
+                }
+                Node::If { then, else_, .. } => {
+                    Self::collect_this_assigns(then, seen, out);
+                    Self::collect_this_assigns(else_, seen, out);
+                }
+                Node::While { body, .. } => Self::collect_this_assigns(body, seen, out),
+                Node::For { body, .. } => Self::collect_this_assigns(body, seen, out),
+                Node::Try { body, catch, .. } => {
+                    Self::collect_this_assigns(body, seen, out);
+                    Self::collect_this_assigns(catch, seen, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 💡 chain_methods は継承チェーン上の全インスタンスメソッドを定義クラス付きで返す。
+    // 平坦化で影に隠れた親メソッドも super 解決用コピーとして必要になる。
+    fn chain_methods(&self, n: &Rc<ClassDecl>) -> Vec<MethodOrigin> {
+        let mut out = Vec::new();
+        for cls in class_chain_of(n, &self.classes) {
+            for m in &cls.methods {
+                if !m.static_ {
+                    out.push(MethodOrigin {
+                        fn_: m.clone(),
+                        defining: cls.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    // 💡 ruby_method_body は文脈付きで Ruby メソッド本体を生成する（async 含む）
+    fn ruby_method_body(
+        &mut self,
+        defining: &Rc<ClassDecl>,
+        static_: bool,
+        m: &FnDecl,
+    ) -> Result<(), String> {
+        let saved = (self.cur_defining.clone(), self.cur_static, self.flat);
+        self.cur_defining = Some(defining.clone());
+        self.cur_static = static_;
+        self.flat = true;
+        let result = if m.async_ {
+            self.ruby_async_body(&m.body)
+        } else {
+            self.block(&m.body)
+        };
+        self.cur_defining = saved.0;
+        self.cur_static = saved.1;
+        self.flat = saved.2;
+        result
+    }
+
+    // 💡 php_method_body は文脈付きで PHP メソッド本体を生成する（async 含む）
+    fn php_method_body(
+        &mut self,
+        defining: &Rc<ClassDecl>,
+        static_: bool,
+        m: &FnDecl,
+    ) -> Result<(), String> {
+        let saved = (self.cur_defining.clone(), self.cur_static, self.flat);
+        self.cur_defining = Some(defining.clone());
+        self.cur_static = static_;
+        self.flat = true;
+        let result = if m.async_ {
+            self.php_async_body(&m.params, &m.body)
+        } else {
+            self.block(&m.body)
+        };
+        self.cur_defining = saved.0;
+        self.cur_static = saved.1;
+        self.flat = saved.2;
+        result
+    }
+
+    // 💡 flat_class_stmt は静的/private/多重継承/宣言フィールドを含むクラスを
+    // 継承平坦化して生成する。インスタンスメソッドは線形化順にコピーし、
+    // 静的メンバーは定義クラスにだけ置いて参照をそちらへつなぐことで
+    // 共有を保つ。private は定義クラス修飾名にすることで可視性を保つ。
+    // 宣言フィールドは継承チェーン全体分をコンストラクタで init 本体より
+    // 前に初期化し、init 本体は _uni_init に分けて super.init と分離する。
+    fn flat_class_stmt(&mut self, n: &Rc<ClassDecl>) -> Result<(), String> {
+        let n = n.clone();
+        let methods = effective_methods_origin(&n, &self.classes);
+        let mut init: Option<MethodOrigin> = None;
+        let mut instance_methods: Vec<MethodOrigin> = Vec::new();
+        for mo in &methods {
+            if mo.fn_.name == "init" && !mo.fn_.static_ {
+                init = Some(mo.clone());
+                continue;
+            }
+            if !mo.fn_.static_ {
+                instance_methods.push(mo.clone());
+            }
+        }
+        if let Some(init) = &init {
+            if init.fn_.async_ {
+                return Err(format!(
+                    "{}変換では async な init は未対応です",
+                    self.target
+                ));
+            }
+        }
+        let own_static: Vec<Rc<FnDecl>> = n.methods.iter().filter(|m| m.static_).cloned().collect();
+        let fields = field_init_order_of(&n, &self.classes);
+        // 💡 動的フィールド（this.x 代入のみ）は宣言済み・メソッド名と衝突しない分だけ拾う
+        let mut seen: HashSet<String> = HashSet::new();
+        for fo in &fields {
+            seen.insert(fo.field.name.clone());
+        }
+        for mo in &methods {
+            seen.insert(mo.fn_.name.clone());
+        }
+        for f in &n.static_fields {
+            seen.insert(f.name.clone());
+        }
+        let mut dynamic: Vec<String> = Vec::new();
+        if let Some(init) = &init {
+            Self::collect_this_assigns(&init.fn_.body, &mut seen, &mut dynamic);
+        }
+        for mo in &instance_methods {
+            Self::collect_this_assigns(&mo.fn_.body, &mut seen, &mut dynamic);
+        }
+        let init_params: Vec<String> = match &init {
+            Some(init) => init.fn_.params.clone(),
+            None => Vec::new(),
+        };
+        let field_name = |fo: &FieldOrigin| {
+            native_member_name(&fo.defining, &fo.field.name, &fo.field.visibility)
+        };
+        match self.target.as_str() {
+            "python" => {
+                self.line(&format!("class {}:", n.name));
+                self.indent += 1;
+                let mut emitted = false;
+                if init.is_some() || !fields.is_empty() {
+                    self.line(&format!("def __init__(self{}):", arg_suffix(&init_params)));
+                    self.indent += 1;
+                    for fo in &fields {
+                        let v = self.ctx_expr(&fo.defining, false, fo.field.val.as_deref())?;
+                        self.line(&format!("self.{} = {}", field_name(fo), v));
+                    }
+                    if init.is_some() {
+                        self.line(&format!("self._uni_init({})", init_params.join(", ")));
+                    }
+                    self.indent -= 1;
+                    emitted = true;
+                }
+                if let Some(init) = &init {
+                    self.line(&format!("def _uni_init(self{}):", arg_suffix(&init_params)));
+                    if init.fn_.body.is_empty() {
+                        self.indent += 1;
+                        self.line("pass");
+                        self.indent -= 1;
+                    } else {
+                        self.ctx_block(&init.defining, false, &init.fn_.body)?;
+                    }
+                    emitted = true;
+                }
+                for m in &own_static {
+                    self.line("@staticmethod");
+                    let prefix = if m.async_ { "async def " } else { "def " };
+                    self.line(&format!(
+                        "{}{}({}):",
+                        prefix,
+                        native_member_name(&n, &m.name, &m.visibility),
+                        m.params.join(", ")
+                    ));
+                    if m.body.is_empty() {
+                        self.indent += 1;
+                        self.line("pass");
+                        self.indent -= 1;
+                    } else {
+                        self.ctx_block(&n, true, &m.body)?;
+                    }
+                    emitted = true;
+                }
+                for mo in &instance_methods {
+                    let prefix = if mo.fn_.async_ { "async def " } else { "def " };
+                    let name = native_member_name(&mo.defining, &mo.fn_.name, &mo.fn_.visibility);
+                    self.line(&format!(
+                        "{}{}(self{}):",
+                        prefix,
+                        name,
+                        arg_suffix(&mo.fn_.params)
+                    ));
+                    if mo.fn_.body.is_empty() {
+                        self.indent += 1;
+                        self.line("pass");
+                        self.indent -= 1;
+                    } else {
+                        self.ctx_block(&mo.defining, false, &mo.fn_.body)?;
+                    }
+                    emitted = true;
+                }
+                if !emitted {
+                    self.line("pass");
+                }
+                self.indent -= 1;
+            }
+            "javascript" | "typescript" => {
+                let is_ts = self.target == "typescript";
+                let tp = if is_ts && !n.type_params.is_empty() {
+                    format!("<{}>", n.type_params.join(", "))
+                } else {
+                    String::new()
+                };
+                let typed_params = |params: &[String]| -> String {
+                    if !is_ts {
+                        return params.join(", ");
+                    }
+                    params
+                        .iter()
+                        .map(|p| format!("{}: any", p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                self.line(&format!("class {}{} {{", n.name, tp));
+                self.indent += 1;
+                for fo in &fields {
+                    let v = self.ctx_expr(&fo.defining, false, fo.field.val.as_deref())?;
+                    if is_ts {
+                        self.line(&format!("{}: any = {};", field_name(fo), v));
+                    } else {
+                        self.line(&format!("{} = {};", field_name(fo), v));
+                    }
+                }
+                if is_ts {
+                    for d in &dynamic {
+                        self.line(&format!("{}: any;", d));
+                    }
+                    for f in &n.static_fields {
+                        self.line(&format!(
+                            "static {}: any;",
+                            native_member_name(&n, &f.name, &f.visibility)
+                        ));
+                    }
+                }
+                if let Some(init) = &init {
+                    self.line(&format!("constructor({}) {{", typed_params(&init_params)));
+                    self.indent += 1;
+                    self.line(&format!("this._uni_init({});", init_params.join(", ")));
+                    self.indent -= 1;
+                    self.line("}");
+                    self.line(&format!("_uni_init({}) {{", typed_params(&init_params)));
+                    self.ctx_block(&init.defining, false, &init.fn_.body)?;
+                    self.line("}");
+                }
+                for m in &own_static {
+                    let prefix = if m.async_ { "static async " } else { "static " };
+                    self.line(&format!(
+                        "{}{}({}) {{",
+                        prefix,
+                        native_member_name(&n, &m.name, &m.visibility),
+                        typed_params(&m.params)
+                    ));
+                    self.ctx_block(&n, true, &m.body)?;
+                    self.line("}");
+                }
+                for mo in &instance_methods {
+                    let prefix = if mo.fn_.async_ { "async " } else { "" };
+                    let name = native_member_name(&mo.defining, &mo.fn_.name, &mo.fn_.visibility);
+                    self.line(&format!(
+                        "{}{}({}) {{",
+                        prefix,
+                        name,
+                        typed_params(&mo.fn_.params)
+                    ));
+                    self.ctx_block(&mo.defining, false, &mo.fn_.body)?;
+                    self.line("}");
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+            "ruby" => {
+                self.line(&format!("class {}", n.name));
+                self.indent += 1;
+                let mut attrs: Vec<String> = Vec::new();
+                for fo in &fields {
+                    if !fo.field.is_private() {
+                        attrs.push(format!(":{}", fo.field.name));
+                    }
+                }
+                for d in &dynamic {
+                    attrs.push(format!(":{}", d));
+                }
+                if !attrs.is_empty() {
+                    self.line(&format!("attr_accessor {}", attrs.join(", ")));
+                }
+                if init.is_some() || !fields.is_empty() {
+                    self.line(&format!("def initialize({})", init_params.join(", ")));
+                    self.indent += 1;
+                    for fo in &fields {
+                        let v = self.ctx_expr(&fo.defining, false, fo.field.val.as_deref())?;
+                        self.line(&format!("@{} = {}", field_name(fo), v));
+                    }
+                    if init.is_some() {
+                        self.line(&format!("_uni_init({})", init_params.join(", ")));
+                    }
+                    self.indent -= 1;
+                    self.line("end");
+                }
+                if let Some(init) = &init {
+                    self.line(&format!("def _uni_init({})", init_params.join(", ")));
+                    self.ctx_block(&init.defining, false, &init.fn_.body)?;
+                    self.line("end");
+                }
+                for m in &own_static {
+                    self.line(&format!(
+                        "def self.{}({})",
+                        native_member_name(&n, &m.name, &m.visibility),
+                        m.params.join(", ")
+                    ));
+                    self.ruby_method_body(&n, true, m)?;
+                    self.line("end");
+                }
+                let mut privates: Vec<String> = Vec::new();
+                for mo in &instance_methods {
+                    let name = native_member_name(&mo.defining, &mo.fn_.name, &mo.fn_.visibility);
+                    self.line(&format!("def {}({})", name, mo.fn_.params.join(", ")));
+                    self.ruby_method_body(&mo.defining, false, &mo.fn_)?;
+                    self.line("end");
+                    if mo.fn_.is_private() {
+                        privates.push(format!(":{}", name));
+                    }
+                }
+                // 💡 super 解決用の定義クラス修飾コピー（影に隠れた親メソッド・init 含む）
+                for mo in self.chain_methods(&n) {
+                    let copy_name = format!("_uni_m_{}_{}", mo.defining.name, mo.fn_.name);
+                    self.line(&format!("def {}({})", copy_name, mo.fn_.params.join(", ")));
+                    self.ruby_method_body(&mo.defining, false, &mo.fn_)?;
+                    self.line("end");
+                    privates.push(format!(":{}", copy_name));
+                }
+                if !privates.is_empty() {
+                    self.line(&format!("private {}", privates.join(", ")));
+                }
+                self.indent -= 1;
+                self.line("end");
+            }
+            "php" => {
+                let php_params = |params: &[String]| -> String {
+                    params
+                        .iter()
+                        .map(|p| format!("${}", p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                self.line(&format!("class {} {{", n.name));
+                self.indent += 1;
+                for fo in &fields {
+                    self.line(&format!("public ${};", field_name(fo)));
+                }
+                for d in &dynamic {
+                    self.line(&format!("public ${};", d));
+                }
+                for f in &n.static_fields {
+                    self.line(&format!(
+                        "public static ${};",
+                        native_member_name(&n, &f.name, &f.visibility)
+                    ));
+                }
+                if init.is_some() || !fields.is_empty() {
+                    self.line(&format!(
+                        "public function __construct({}) {{",
+                        php_params(&init_params)
+                    ));
+                    self.indent += 1;
+                    for fo in &fields {
+                        let v = self.ctx_expr(&fo.defining, false, fo.field.val.as_deref())?;
+                        self.line(&format!("$this->{} = {};", field_name(fo), v));
+                    }
+                    if init.is_some() {
+                        self.line(&format!("$this->_uni_init({});", php_params(&init_params)));
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                if let Some(init) = &init {
+                    self.line(&format!(
+                        "public function _uni_init({}) {{",
+                        php_params(&init_params)
+                    ));
+                    self.ctx_block(&init.defining, false, &init.fn_.body)?;
+                    self.line("}");
+                }
+                for m in &own_static {
+                    self.line(&format!(
+                        "public static function {}({}) {{",
+                        native_member_name(&n, &m.name, &m.visibility),
+                        php_params(&m.params)
+                    ));
+                    self.php_method_body(&n, true, m)?;
+                    self.line("}");
+                }
+                for mo in &instance_methods {
+                    let name = native_member_name(&mo.defining, &mo.fn_.name, &mo.fn_.visibility);
+                    self.line(&format!(
+                        "public function {}({}) {{",
+                        name,
+                        php_params(&mo.fn_.params)
+                    ));
+                    self.php_method_body(&mo.defining, false, &mo.fn_)?;
+                    self.line("}");
+                }
+                // 💡 super 解決用の定義クラス修飾コピー（影に隠れた親メソッド・init 含む）
+                for mo in self.chain_methods(&n) {
+                    self.line(&format!(
+                        "public function _uni_m_{}_{}({}) {{",
+                        mo.defining.name,
+                        mo.fn_.name,
+                        php_params(&mo.fn_.params)
+                    ));
+                    self.php_method_body(&mo.defining, false, &mo.fn_)?;
+                    self.line("}");
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+            _ => {
+                return Err(format!("{}変換ではクラスは未対応です", self.target));
+            }
+        }
+        // 💡 静的フィールド初期化はクラス定義直後に置く（自クラスの静的
+        // メソッド参照や任意の初期化子式を全ターゲットで通すため）。
+        for f in &n.static_fields {
+            let v = self.ctx_expr(&n, true, f.val.as_deref())?;
+            let name = native_member_name(&n, &f.name, &f.visibility);
+            match self.target.as_str() {
+                "ruby" => {
+                    self.line(&format!(
+                        "{}.instance_variable_set(:@{}, {})",
+                        n.name, name, v
+                    ));
+                }
+                "php" => {
+                    self.line(&format!("{}::${} = {};", n.name, name, v));
+                }
+                _ => {
+                    let semi = self.semi();
+                    self.line(&format!("{}.{} = {}{}", n.name, name, v, semi));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // 💡 try/catch を出力する
+    fn try_stmt(&mut self, body: &[Node], catch_var: &str, catch: &[Node]) -> Result<(), String> {
         let catch_var = if catch_var.is_empty() {
             "_e"
         } else {
@@ -990,7 +1803,7 @@ impl Gen {
                 let v = self.expr(val)?;
                 match self.target.as_str() {
                     "python" | "javascript" | "typescript" => Ok(format!("(await {})", v)),
-                    "go" => Ok(format!("(<-{})", v)),
+                    "go" => Ok(format!("uniAwait({})", v)),
                     "ruby" | "php" => Ok(format!("uni_await({})", v)),
                     _ => Err(format!(
                         "{}変換では非同期（async/await）は未対応です",
@@ -1010,7 +1823,8 @@ impl Gen {
             Node::Null => match self.target.as_str() {
                 "python" => Ok("None".to_string()),
                 "ruby" => Ok("nil".to_string()),
-                "php" | "go" => Ok("nil".to_string()),
+                "php" => Ok("null".to_string()),
+                "go" => Ok("nil".to_string()),
                 _ => Ok("null".to_string()),
             },
             Node::Ident(name) => Ok(self.ident(name)),
@@ -1056,7 +1870,7 @@ impl Gen {
                 Ok(format!("{{{}}}", parts.join(", ")))
             }
             Node::Index { obj, idx } => {
-                let o = self.expr(obj)?;
+                let o = self.obj_expr(obj)?;
                 let idx = self.expr(idx)?;
                 if self.target == "go" {
                     return Ok(format!("uniIndex({}, {})", o, idx));
@@ -1114,12 +1928,38 @@ impl Gen {
                     }
                 }
                 if self.target == "php" && op == "+" {
-                    // 💡 文字列連結の判定は生成側では行わず注記する
-                    return Ok(format!("({} + {})", l, r));
+                    // 💡 PHP の + は文字列連結にならないためヘルパーで統一する
+                    return Ok(format!("uni_add({}, {})", l, r));
                 }
                 Ok(format!("({} {} {})", l, op, r))
             }
             Node::Member { obj, name } => {
+                // 💡 ClassName.field は定義クラスの静的フィールド参照にする
+                if let Some(cls) = self.class_ref(obj) {
+                    if let Some((defining, f)) = resolve_static_field(&cls, name, &self.classes) {
+                        return Ok(self.static_access(&defining, &f));
+                    }
+                }
+                // 💡 定義クラスのメソッド内からの private フィールド参照は修飾名へ
+                let cur = self.cur_defining.clone();
+                if is_private_field_of(cur.as_ref(), name) {
+                    let defining = cur.unwrap();
+                    let member = private_member_name(&defining, name);
+                    if self.target == "ruby" {
+                        if let Node::Ident(id) = obj.as_ref() {
+                            if id == "this" {
+                                return Ok(format!("@{}", member));
+                            }
+                        }
+                        let o = self.obj_expr(obj)?;
+                        return Ok(format!("{}.instance_variable_get(:@{})", o, member));
+                    }
+                    let o = self.obj_expr(obj)?;
+                    if self.target == "php" {
+                        return Ok(format!("{}->{}", o, member));
+                    }
+                    return Ok(format!("{}.{}", o, member));
+                }
                 if self.target == "ruby" {
                     if let Node::Ident(id) = obj.as_ref() {
                         if id == "this" {
@@ -1127,20 +1967,27 @@ impl Gen {
                         }
                     }
                 }
-                let o = self.expr(obj)?;
+                let o = self.obj_expr(obj)?;
                 if self.target == "php" {
                     return Ok(format!("{}->{}", o, name));
                 }
                 Ok(format!("{}.{}", o, name))
             }
-            Node::MethodCall { obj, name, args, .. } => {
+            Node::MethodCall {
+                obj, name, args, ..
+            } => {
+                let mut parts = Vec::new();
+                for a in args {
+                    parts.push(self.expr(a)?);
+                }
+                let joined = parts.join(", ");
                 if let Node::Ident(id) = obj.as_ref() {
                     if id == "super" {
-                        let mut parts = Vec::new();
-                        for a in args {
-                            parts.push(self.expr(a)?);
+                        // 💡 平坦化生成（と Ruby）では第一親の定義へ直接つなぐ。
+                        // super は第一親のみで、多重継承の他親 init は自動実行しない。
+                        if (self.flat || self.target == "ruby") && self.cur_defining.is_some() {
+                            return self.super_call(name, &parts);
                         }
-                        let joined = parts.join(", ");
                         return match self.target.as_str() {
                             "python" => {
                                 let name = if name == "init" { "__init__" } else { name };
@@ -1161,26 +2008,43 @@ impl Gen {
                                 }
                             }
                             "php" => {
-                                let name = if name == "init" {
-                                    "__construct"
-                                } else {
-                                    name
-                                };
+                                let name = if name == "init" { "__construct" } else { name };
                                 Ok(format!("parent::{}({})", name, joined))
                             }
                             _ => Err(format!("{}変換では super は未対応です", self.target)),
                         };
                     }
                 }
-                let o = self.expr(obj)?;
-                let mut parts = Vec::new();
-                for a in args {
-                    parts.push(self.expr(a)?);
+                // 💡 ClassName.method() は定義クラスの静的メソッド呼び出しにする
+                if let Some(cls) = self.class_ref(obj) {
+                    if let Some((defining, m)) = resolve_static_method(&cls, name, &self.classes) {
+                        if m.static_ {
+                            return Ok(self.static_call(&defining, &m, &parts));
+                        }
+                    }
+                }
+                let o = self.obj_expr(obj)?;
+                // 💡 定義クラスのメソッド内からの private 呼び出しは修飾名へ
+                if name != "init" && is_private_method_of(self.cur_defining.as_ref(), name) {
+                    let defining = self.cur_defining.clone().unwrap();
+                    let member = private_member_name(&defining, name);
+                    return match self.target.as_str() {
+                        "ruby" => Ok(format!("{}.send(:{}{})", o, member, arg_suffix(&parts))),
+                        "php" => Ok(format!("{}->{}({})", o, member, joined)),
+                        _ => Ok(format!("{}.{}({})", o, member, joined)),
+                    };
+                }
+                // 💡 平坦化生成では init 本体を _uni_init に分ける
+                if name == "init" && self.flat && self.cur_defining.is_some() {
+                    if self.target == "php" {
+                        return Ok(format!("{}->_uni_init({})", o, joined));
+                    }
+                    return Ok(format!("{}._uni_init({})", o, joined));
                 }
                 if self.target == "php" {
-                    return Ok(format!("{}->{}({})", o, name, parts.join(", ")));
+                    return Ok(format!("{}->{}({})", o, name, joined));
                 }
-                Ok(format!("{}.{}({})", o, name, parts.join(", ")))
+                Ok(format!("{}.{}({})", o, name, joined))
             }
             Node::Call { name, args, .. } => self.call_expr(name, args),
             _ => Err(format!("変換未対応の式です: {}", node_type_name(n))),
@@ -1202,11 +2066,13 @@ impl Gen {
         match name {
             "print" => match self.target.as_str() {
                 "python" => return Ok(format!("print({})", joined)),
-                "javascript" | "typescript" => {
-                    return Ok(format!("console.log({})", joined))
-                }
+                "javascript" | "typescript" => return Ok(format!("console.log({})", joined)),
                 "ruby" => return Ok(format!("puts {}", joined)),
-                "php" => return Ok(format!("echo {} . \"\\n\"", joined)),
+                "php" => {
+                    let parts: Vec<String> =
+                        parts.iter().map(|a| format!("uni_str({})", a)).collect();
+                    return Ok(format!("echo {} . \"\\n\"", parts.join(" . \" \" . ")));
+                }
                 "go" => return Ok(format!("uniPrint({})", joined)),
                 _ => {}
             },
@@ -1215,9 +2081,7 @@ impl Gen {
                     let func = if self.target == "php" { "count" } else { "len" };
                     return Ok(format!("{}({})", func, joined));
                 }
-                "javascript" | "typescript" => {
-                    return Ok(format!("({}).length", parts[0]))
-                }
+                "javascript" | "typescript" => return Ok(format!("({}).length", parts[0])),
                 "ruby" => return Ok(format!("({}).length", parts[0])),
                 "go" => return Ok(format!("uniLen({})", joined)),
                 _ => {}
@@ -1225,10 +2089,7 @@ impl Gen {
             "range" => match self.target.as_str() {
                 "python" => return Ok(format!("list(range({}))", joined)),
                 "javascript" | "typescript" => {
-                    return Ok(format!(
-                        "Array.from({{length: {}}}, (_, i) => i)",
-                        parts[0]
-                    ))
+                    return Ok(format!("Array.from({{length: {}}}, (_, i) => i)", parts[0]))
                 }
                 "ruby" => return Ok(format!("(0...{}).to_a", parts[0])),
                 "php" => return Ok(format!("range(0, {} - 1)", parts[0])),
@@ -1237,9 +2098,7 @@ impl Gen {
             },
             "str" => match self.target.as_str() {
                 "python" => return Ok(format!("str({})", joined)),
-                "javascript" | "typescript" => {
-                    return Ok(format!("String({})", joined))
-                }
+                "javascript" | "typescript" => return Ok(format!("String({})", joined)),
                 "ruby" => return Ok(format!("({}).to_s", parts[0])),
                 "php" => return Ok(format!("(string)({})", joined)),
                 "go" => return Ok(format!("uniStr({})", joined)),
@@ -1261,12 +2120,8 @@ impl Gen {
                     return Ok(format!("([...({}), {}])", parts[0], parts[1]))
                 }
                 "ruby" => return Ok(format!("({} + [{}])", parts[0], parts[1])),
-                "php" => {
-                    return Ok(format!("array_merge({}, [{}])", parts[0], parts[1]))
-                }
-                "go" => {
-                    return Ok(format!("append(uniList({}), {})", parts[0], parts[1]))
-                }
+                "php" => return Ok(format!("array_merge({}, [{}])", parts[0], parts[1])),
+                "go" => return Ok(format!("append(uniList({}), {})", parts[0], parts[1])),
                 _ => {}
             },
             _ => {}

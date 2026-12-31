@@ -33,7 +33,7 @@ static std::string uniToStr(const V& v) {
         }
         case 5: {
             std::string o = "{";
-            for (size_t i = 0; i < v.map->size(); i++) { if (i) o += ", "; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
+            bool first = true; for (size_t i = 0; i < v.map->size(); i++) { if ((*v.map)[i].first.rfind("_uni_priv_", 0) == 0) continue; if (!first) o += ", "; first = false; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
             return o + "}";
         }
     }

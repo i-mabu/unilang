@@ -9,7 +9,7 @@ func uniStr(_ v: V) -> String {
     if let d = v as? Double { return d == floor(d) ? String(Int64(d)) : String(d) }
     if let s = v as? String { return s }
     if let xs = v as? UniList { return "[" + xs.items.map { uniStr($0) }.joined(separator: ", ") + "]" }
-    if let m = v as? UniDict { return "{" + m.map.keys.sorted().map { $0 + ": " + uniStr(m.map[$0] ?? nil) }.joined(separator: ", ") + "}" }
+    if let m = v as? UniDict { return "{" + m.map.keys.sorted().filter { !$0.hasPrefix("_uni_priv_") }.map { $0 + ": " + uniStr(m.map[$0] ?? nil) }.joined(separator: ", ") + "}" }
     return String(describing: v!)
 }
 func uniNum(_ v: V) -> Double {

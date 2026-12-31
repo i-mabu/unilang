@@ -8,7 +8,7 @@ const kotlinPrelude = `fun uniStr(v: Any?): String {
         is Double -> if (v == Math.floor(v)) v.toLong().toString() else v.toString()
         is String -> v
         is List<*> -> "[" + v.joinToString(", ") { uniStr(it) } + "]"
-        is Map<*, *> -> "{" + v.entries.joinToString(", ") { it.key.toString() + ": " + uniStr(it.value) } + "}"
+        is Map<*, *> -> "{" + v.entries.filter { !it.key.toString().startsWith("_uni_priv_") }.joinToString(", ") { it.key.toString() + ": " + uniStr(it.value) } + "}"
         else -> v.toString()
     }
 }
@@ -75,7 +75,7 @@ func uniStr(_ v: V) -> String {
     if let d = v as? Double { return d == floor(d) ? String(Int64(d)) : String(d) }
     if let s = v as? String { return s }
     if let xs = v as? UniList { return "[" + xs.items.map { uniStr($0) }.joined(separator: ", ") + "]" }
-    if let m = v as? UniDict { return "{" + m.map.keys.sorted().map { $0 + ": " + uniStr(m.map[$0] ?? nil) }.joined(separator: ", ") + "}" }
+    if let m = v as? UniDict { return "{" + m.map.keys.sorted().filter { !$0.hasPrefix("_uni_priv_") }.map { $0 + ": " + uniStr(m.map[$0] ?? nil) }.joined(separator: ", ") + "}" }
     return String(describing: v!)
 }
 func uniNum(_ v: V) -> Double {
@@ -162,7 +162,7 @@ static std::string uniToStr(const V& v) {
         }
         case 5: {
             std::string o = "{";
-            for (size_t i = 0; i < v.map->size(); i++) { if (i) o += ", "; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
+            bool first = true; for (size_t i = 0; i < v.map->size(); i++) { if ((*v.map)[i].first.rfind("_uni_priv_", 0) == 0) continue; if (!first) o += ", "; first = false; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
             return o + "}";
         }
     }
@@ -258,11 +258,14 @@ static V vdict(int n, ...) {
 static char* uniToStr(V v);
 static char* uniJoin(V* xs, int n, const char* sep, int dict, char** keys) {
     size_t cap = 64, len = 0; char* o = (char*)malloc(cap); o[0] = 0;
+    int emitted = 0;
     for (int i = 0; i < n; i++) {
+        if (dict && strncmp(keys[i], "_uni_priv_", 10) == 0) continue;
         char* part = uniToStr(xs[i]);
         size_t need = len + strlen(part) + strlen(sep) + (dict ? strlen(keys[i]) + 2 : 0) + 1;
         while (need > cap) { cap *= 2; o = (char*)realloc(o, cap); }
-        if (i) { strcat(o, sep); len += strlen(sep); }
+        if (emitted) { strcat(o, sep); len += strlen(sep); }
+        emitted++;
         if (dict) { strcat(o, keys[i]); strcat(o, ": "); len += strlen(keys[i]) + 2; }
         strcat(o, part); len += strlen(part); free(part);
     }

@@ -790,9 +790,6 @@ pub fn generate_gen2(prog: &Program, target: &str) -> Result<String, String> {
     if target == "c" {
         lower::check_try_body(prog, target)?;
     }
-    if target == "swift" && lower::has_static_fields(prog) {
-        return Err("swift変換では静的フィールドは未対応です".to_string());
-    }
     let classes = lower::effective_classes(prog);
     let async_ = lower::has_async(prog);
     let prog = lower::lower_classes(prog);
@@ -839,10 +836,13 @@ pub fn generate_gen2(prog: &Program, target: &str) -> Result<String, String> {
             name, global: true, ..
         } = s
         {
-            if target == "kotlin" {
-                g.stmt(s)?;
-            } else if target == "c" || target == "cpp" {
-                g.line(&format!("V {};", name));
+            // 💡 静的フィールドはグローバル変数として宣言し、初期化は
+            // main 内のクラス定義位置で行う（実行順・トップレベル参照を保つ）
+            match target {
+                "kotlin" => g.line(&format!("var {}: Any? = null", name)),
+                "swift" => g.line(&format!("var {}: V = nil", name)),
+                "c" | "cpp" => g.line(&format!("V {};", name)),
+                _ => {}
             }
         }
     }
@@ -892,12 +892,10 @@ pub fn generate_gen2(prog: &Program, target: &str) -> Result<String, String> {
             ..
         } = s
         {
-            if target == "kotlin" {
-                continue;
-            }
-            // 💡 C/C++ はグローバル宣言済みのため初期化代入だけ出す
+            // 💡 グローバル宣言済みのため初期化代入だけ出す
             let v = g.expr(val)?;
-            g.line(&format!("{} = {};", name, v));
+            let semi = g.semi();
+            g.line(&format!("{} = {}{}", name, v, semi));
             continue;
         }
         g.stmt(s)?;

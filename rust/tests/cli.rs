@@ -137,3 +137,34 @@ fn reverse_formats_and_languages() {
     let path3 = f3.path().to_string_lossy().to_string();
     assert!(!run_cli(&["convert", "--from", "python", &path3]).status.success());
 }
+
+#[test]
+fn class_features_all_targets() {
+    // 💡 静的共有・private フィールド/静的/メソッド・多重継承の線形化・
+    // super・フィールド初期化順・初期値なし・トップレベル参照の静的初期化
+    let src = "let base = 5\nclass A {\n  private let secret: int = 40\n  static let count: int = 0\n  private static let hidden = 2\n  let x = 1\n  fn who() { return \"A\" }\n  fn reveal() { return this.secret + A.hidden }\n  fn same(other) { return other.secret }\n  static fn make() { A.count = A.count + 1; return A.count }\n  private fn whisper() { return \"shh\" }\n  fn say() { return this.whisper() }\n  fn get() { return this.secret }\n}\nclass B extends A {\n  let y = this.x + 1\n  fn get() { return super.get() + 1 }\n}\nclass C {\n  fn who() { return \"C\" }\n  fn world() { return \"B\" }\n}\nclass D extends B, C {\n  let label = \"d\"\n  let note\n  fn both() { return this.who() + this.world() + this.label }\n}\nclass S {\n  static let v = base + 1\n  static fn get() { return S.v }\n}\nprint(D.make())\nprint(D.make())\nprint(A.count)\nlet d = D()\nprint(d.both())\nprint(d.reveal())\nprint(d.same(A()))\nprint(d.say())\nprint(d.get())\nprint(d.y)\nprint(d.note)\nd.note = \"n\"\nprint(d.note)\nprint(S.get())\n";
+    let out = run_src(src);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "1\n2\n2\nABd\n42\n40\nshh\n41\n2\nnull\nn\n6\n");
+    let mut f = tempfile_path();
+    f.write_all(src.as_bytes()).unwrap();
+    let path = f.path().to_string_lossy().to_string();
+    for target in [
+        "python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp",
+        "kotlin", "swift", "c", "cpp",
+    ] {
+        let out = run_cli(&["convert", "--to", target, &path]);
+        assert!(out.status.success(), "{}: {}", target, String::from_utf8_lossy(&out.stderr));
+        assert!(!out.stdout.is_empty(), "{}: 空の生成結果", target);
+    }
+    // 💡 private フィールドのクラス外アクセス・型不一致・重複宣言は検査エラー
+    for bad in [
+        "class A { private let secret = 1 }\nprint(A().secret)\n",
+        "class A { let n: int = \"x\" }\nprint(A().n)\n",
+        "class A { let n = 1; fn n() { return 2 } }\nprint(A().n)\n",
+        "class A { let n = 1 }\nprint(A.n)\n",
+    ] {
+        let out = run_src(bad);
+        assert!(!out.status.success(), "検査エラーになるはず: {}", bad);
+    }
+}

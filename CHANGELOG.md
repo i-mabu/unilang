@@ -23,8 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `async fn` / `await` with lazy task semantics.
 - Static members (`static fn`, `static let`), `private` methods, and
   multiple inheritance (linearized mixin lowering) in the interpreter
-  and lowering generators; native-class targets stop with an explicit
-  error for these features.
+  and all 13 generators. Native-class targets
+  (Python/JavaScript/TypeScript/Ruby/PHP) flatten inheritance to
+  preserve linearization, static sharing, and private visibility;
+  Rust static fields use `thread_local!` and Swift static fields use
+  global variables.
+- Declared instance fields in class bodies (`let x = 1`,
+  `private let secret: int = 0`, initializer optional), initialized
+  for the whole inheritance chain before `init`, with private access
+  checked statically and at runtime, in the interpreter and all 13
+  generators.
 - Generics static type checking, type annotations
   (`let x: int`, `fn f<T>(x: T): T`), and type inference, checked on
   `run` and `convert`.

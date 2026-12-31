@@ -33,10 +33,28 @@ pub struct StaticField {
     pub type_: String,
 }
 
+// 💡 InstanceField はクラス内 let によるインスタンスフィールド宣言。
+// val が None の場合は初期値なし（null）で生成される。
+#[derive(Clone, Debug, Default)]
+pub struct InstanceField {
+    pub name: String,
+    pub val: Option<Box<Node>>,
+    pub visibility: String,
+    pub type_: String,
+}
+
+impl InstanceField {
+    pub fn is_private(&self) -> bool {
+        self.visibility == "private"
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ClassDecl {
     pub name: String,
     pub methods: Vec<Rc<FnDecl>>,
+    // 💡 fields は let 宣言によるインスタンスフィールドの一覧
+    pub fields: Vec<Rc<InstanceField>>,
     pub parent: String,
     pub type_params: Vec<String>,
     pub parents: Vec<String>,

@@ -1,5 +1,5 @@
 // 📌 型検査と型推論（ジェネリクス・可視性・静的メンバーの静的検査）
-use crate::ast::{ClassDecl, FnDecl, Node, Program, StaticField};
+use crate::ast::{ClassDecl, FnDecl, InstanceField, Node, Program, StaticField};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -31,8 +31,7 @@ pub fn infer_types(prog: &Program) -> HashMap<String, String> {
 fn is_builtin_type(t: &str) -> bool {
     matches!(
         t,
-        "int" | "float" | "string" | "bool" | "null" | "list" | "dict" | "any" | "unknown"
-            | "void"
+        "int" | "float" | "string" | "bool" | "null" | "list" | "dict" | "any" | "unknown" | "void"
     )
 }
 
@@ -327,6 +326,14 @@ impl Checker {
                     ));
                 }
             }
+            for f in &cls.fields {
+                if !seen.insert(f.name.as_str()) {
+                    return Err(format!(
+                        "クラス {} のメンバー {} が重複しています",
+                        cls.name, f.name
+                    ));
+                }
+            }
             for (i, parent_name) in cls.parent_names().iter().enumerate() {
                 let parent = match self.classes.get(parent_name) {
                     Some(p) => p,
@@ -429,15 +436,27 @@ impl Checker {
     }
 
     // 💡 find_method は継承チェーン上でメソッドを探し、定義クラスも返す
-    fn find_method(
-        &self,
-        cls: &Rc<ClassDecl>,
-        name: &str,
-    ) -> Option<(Rc<FnDecl>, Rc<ClassDecl>)> {
+    fn find_method(&self, cls: &Rc<ClassDecl>, name: &str) -> Option<(Rc<FnDecl>, Rc<ClassDecl>)> {
         for x in self.chain(cls) {
             for m in &x.methods {
                 if m.name == name {
                     return Some((m.clone(), x.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    // 💡 find_instance_field は継承チェーン上でインスタンスフィールドを探し、定義クラスも返す
+    fn find_instance_field(
+        &self,
+        cls: &Rc<ClassDecl>,
+        name: &str,
+    ) -> Option<(Rc<InstanceField>, Rc<ClassDecl>)> {
+        for x in self.chain(cls) {
+            for f in &x.fields {
+                if f.name == name {
+                    return Some((f.clone(), x.clone()));
                 }
             }
         }
@@ -520,7 +539,10 @@ impl Checker {
     ) -> Result<(), String> {
         let param_type = normalize_type(param_type);
         let arg_type = normalize_type(arg_type);
-        if param_type.is_empty() || arg_type.is_empty() || arg_type == "unknown" || arg_type == "any"
+        if param_type.is_empty()
+            || arg_type.is_empty()
+            || arg_type == "unknown"
+            || arg_type == "any"
         {
             return Ok(());
         }
@@ -625,7 +647,9 @@ impl Checker {
     // 💡 walk_stmt は文1件を検査する
     fn walk_stmt(&mut self, s: &Node, sc: &ScopeRef, ctx: &CheckCtx) -> Result<(), String> {
         match s {
-            Node::Let { name, val, type_, .. } => {
+            Node::Let {
+                name, val, type_, ..
+            } => {
                 self.check_type_name(type_, &ctx.type_params)?;
                 let got = self.expr_type(val, sc, ctx)?;
                 if !type_.is_empty() && !self.compatible(type_, &got, &ctx.type_params) {
@@ -729,7 +753,11 @@ impl Checker {
                 self.expr_type(val, sc, ctx)?;
                 Ok(())
             }
-            Node::Try { body, catch_var, catch } => {
+            Node::Try {
+                body,
+                catch_var,
+                catch,
+            } => {
                 self.walk_stmts(body, sc, ctx)?;
                 if !catch_var.is_empty() {
                     scope_set(sc, catch_var, "unknown", false);
@@ -813,6 +841,37 @@ impl Checker {
             self.inferred
                 .insert(format!("{}.{}", cls.name, f.name), typ);
         }
+        for f in &cls.fields {
+            self.check_type_name(&f.type_, &tp)?;
+            // 💡 初期化子はインスタンス文脈（this 可、定義クラスの private 可）
+            let ctx = CheckCtx {
+                caller_class: Some(cls.clone()),
+                in_static: false,
+                type_params: tp.clone(),
+                qual_prefix: cls.name.clone(),
+                ..CheckCtx::default()
+            };
+            let got = match &f.val {
+                Some(v) => self.expr_type(v, outer, &ctx)?,
+                None => "null".to_string(),
+            };
+            if !f.type_.is_empty() && f.val.is_some() && !self.compatible(&f.type_, &got, &tp) {
+                return Err(format!(
+                    "フィールド {}.{} の型注釈 {} と初期値の型 {} が一致しません",
+                    cls.name,
+                    f.name,
+                    normalize_type(&f.type_),
+                    got
+                ));
+            }
+            let typ = if !f.type_.is_empty() {
+                normalize_type(&f.type_)
+            } else {
+                got
+            };
+            self.inferred
+                .insert(format!("{}.{}", cls.name, f.name), typ);
+        }
         for m in &cls.methods {
             let mut mtp = type_param_set(&cls.type_params);
             for p in &m.type_params {
@@ -852,6 +911,14 @@ impl Checker {
             return;
         }
         let mut fields: HashMap<String, String> = HashMap::new();
+        for f in &cls.fields {
+            if !f.type_.is_empty() {
+                fields.insert(f.name.clone(), normalize_type(&f.type_));
+            } else if let Some(v) = &f.val {
+                let t = self.simple_type(v, &HashMap::new());
+                fields.insert(f.name.clone(), t);
+            }
+        }
         for m in &cls.methods {
             if m.static_ {
                 continue;
@@ -937,11 +1004,14 @@ impl Checker {
         if let Some(cls) = self.class_ref(obj, sc) {
             match self.find_static_field(&cls, name) {
                 None => {
-                    if self.find_method(&cls, name).is_some() {
+                    if let Some((_, f_def)) = self.find_instance_field(&cls, name) {
                         return Err(format!(
-                            "メソッド {}.{} へは代入できません",
-                            cls.name, name
+                            "インスタンスフィールド {}.{} へはインスタンス経由でアクセスしてください",
+                            f_def.name, name
                         ));
+                    }
+                    if self.find_method(&cls, name).is_some() {
+                        return Err(format!("メソッド {}.{} へは代入できません", cls.name, name));
                     }
                     return Err(format!(
                         "未定義の静的フィールド: {}.{}（static let で宣言してください）",
@@ -969,16 +1039,44 @@ impl Checker {
                     return Err("this はインスタンスメソッド内でのみ使えます".to_string());
                 }
                 let caller = ctx.caller_class.as_ref().unwrap().clone();
-                if let Some((_, defining)) = self.find_static_field(&caller, name) {
-                    return Err(format!(
-                        "静的フィールド {}.{} へは {}.{} = ... と代入してください",
-                        defining.name, name, defining.name, name
-                    ));
-                }
-                return Ok(());
+                return self.check_instance_field_assign(&caller, name, got, ctx);
             }
         }
-        self.expr_type(obj, sc, ctx)?;
+        let obj_type = self.expr_type(obj, sc, ctx)?;
+        let (base, _) = type_base_args(&obj_type);
+        if let Some(cls) = self.classes.get(&base).cloned() {
+            return self.check_instance_field_assign(&cls, name, got, ctx);
+        }
+        Ok(())
+    }
+
+    // 💡 check_instance_field_assign はインスタンス経由のフィールド代入規則を検査する
+    fn check_instance_field_assign(
+        &self,
+        cls: &Rc<ClassDecl>,
+        name: &str,
+        got: &str,
+        ctx: &CheckCtx,
+    ) -> Result<(), String> {
+        if let Some((f, defining)) = self.find_instance_field(cls, name) {
+            self.check_private_access(&defining, &f.visibility, name, ctx)?;
+            if !f.type_.is_empty() && !self.compatible(&f.type_, got, &ctx.type_params) {
+                return Err(format!(
+                    "フィールド {}.{}（{}）へ {} は代入できません",
+                    defining.name,
+                    name,
+                    normalize_type(&f.type_),
+                    got
+                ));
+            }
+            return Ok(());
+        }
+        if let Some((_, defining)) = self.find_static_field(cls, name) {
+            return Err(format!(
+                "静的フィールド {}.{} へは {}.{} = ... と代入してください",
+                defining.name, name, defining.name, name
+            ));
+        }
         Ok(())
     }
 
@@ -1029,9 +1127,7 @@ impl Checker {
             match name.as_str() {
                 "this" => {
                     if ctx.caller_class.is_none() || ctx.in_static {
-                        return Err(
-                            "this はインスタンスメソッド内でのみ使えます".to_string()
-                        );
+                        return Err("this はインスタンスメソッド内でのみ使えます".to_string());
                     }
                     let caller = ctx.caller_class.as_ref().unwrap().clone();
                     let typ = caller.name.clone();
@@ -1152,11 +1248,18 @@ impl Checker {
             }
             Node::Binary { op, l, r } => self.binary_type(op, l, r, sc, ctx),
             Node::Await(v) => self.expr_type(v, sc, ctx),
-            Node::Call { name, args, type_args } => self.call_type(name, args, type_args, sc, ctx),
+            Node::Call {
+                name,
+                args,
+                type_args,
+            } => self.call_type(name, args, type_args, sc, ctx),
             Node::Member { obj, name } => self.member_type(obj, name, sc, ctx),
-            Node::MethodCall { obj, name, args, type_args } => {
-                self.method_call_type(obj, name, args, type_args, sc, ctx)
-            }
+            Node::MethodCall {
+                obj,
+                name,
+                args,
+                type_args,
+            } => self.method_call_type(obj, name, args, type_args, sc, ctx),
             _ => Ok("unknown".to_string()),
         }
     }
@@ -1294,7 +1397,10 @@ impl Checker {
             return Ok(subst_type(&inferred, &bindings));
         }
         if !type_args.is_empty() {
-            return Err(format!("未定義の関数・クラスへ型引数は書けません: {}", name));
+            return Err(format!(
+                "未定義の関数・クラスへ型引数は書けません: {}",
+                name
+            ));
         }
         Ok("unknown".to_string())
     }
@@ -1332,13 +1438,7 @@ impl Checker {
     }
 
     // 💡 walk_returns は return 文を再帰的に辿って戻り値型を統合する（検査エラーは無視）
-    fn walk_returns(
-        &mut self,
-        stmts: &[Node],
-        sc: &ScopeRef,
-        ctx: &CheckCtx,
-        result: &mut String,
-    ) {
+    fn walk_returns(&mut self, stmts: &[Node], sc: &ScopeRef, ctx: &CheckCtx, result: &mut String) {
         for s in stmts {
             match s {
                 Node::Return { val } => {
@@ -1376,6 +1476,12 @@ impl Checker {
         if let Some(cls) = self.class_ref(obj, sc) {
             match self.find_static_field(&cls, name) {
                 None => {
+                    if let Some((_, f_def)) = self.find_instance_field(&cls, name) {
+                        return Err(format!(
+                            "インスタンスフィールド {}.{} へはインスタンス経由でアクセスしてください",
+                            f_def.name, name
+                        ));
+                    }
                     if let Some((m, m_def)) = self.find_method(&cls, name) {
                         if m.static_ {
                             return Err(format!(
@@ -1408,6 +1514,13 @@ impl Checker {
                     return Err("this はインスタンスメソッド内でのみ使えます".to_string());
                 }
                 let caller = ctx.caller_class.as_ref().unwrap().clone();
+                if let Some((f, defining)) = self.find_instance_field(&caller, name) {
+                    self.check_private_access(&defining, &f.visibility, name, ctx)?;
+                    if !f.type_.is_empty() {
+                        return Ok(normalize_type(&f.type_));
+                    }
+                    return Ok(self.field_type(&caller, name));
+                }
                 if let Some((_, defining)) = self.find_static_field(&caller, name) {
                     return Err(format!(
                         "静的フィールド {}.{} へは {}.{} と参照してください",
@@ -1420,6 +1533,13 @@ impl Checker {
         let obj_type = self.expr_type(obj, sc, ctx)?;
         let (base, args) = type_base_args(&obj_type);
         if let Some(cls) = self.classes.get(&base).cloned() {
+            if let Some((f, defining)) = self.find_instance_field(&cls, name) {
+                self.check_private_access(&defining, &f.visibility, name, ctx)?;
+                if !f.type_.is_empty() {
+                    return Ok(normalize_type(&f.type_));
+                }
+                return Ok(self.field_type(&cls, name));
+            }
             if let Some((_, defining)) = self.find_static_field(&cls, name) {
                 return Err(format!(
                     "静的フィールド {}.{} へは {}.{} と参照してください",
