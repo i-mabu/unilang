@@ -425,6 +425,7 @@ struct RevClass {
 struct RevScope {
     depth_before: i64,
     names: HashMap<String, bool>,
+    class_name: String,
 }
 
 #[derive(Clone, Default)]
@@ -453,6 +454,7 @@ struct FnHeader {
 
 struct RevCtx {
     lang: String,
+    src: String,
     generated: bool,
     out: Vec<String>,
     depth: i64,
@@ -466,6 +468,14 @@ struct RevCtx {
     fn_scopes: Vec<RevScope>,
     loops: Vec<RevLoop>,
     switches: Vec<RevSwitch>,
+    static_inits: HashMap<String, String>,
+    static_init_skip: HashMap<i64, bool>,
+    static_fields: HashMap<String, String>,
+    static_vars: HashMap<String, bool>,
+    static_var_emitted: HashMap<String, bool>,
+    cur_fn: String,
+    ruby_class_out_idx: usize,
+    ruby_inserted: HashMap<usize, usize>,
     skip_lines: HashMap<i64, bool>,
     // 💡 >=0 の間、この深さ以下へ戻るまで読み飛ばす
     skip_depth: i64,
@@ -484,6 +494,7 @@ impl RevCtx {
 fn new_rev_ctx(lang: &str, src: &str) -> RevCtx {
     RevCtx {
         lang: lang.to_string(),
+        src: src.to_string(),
         generated: detect_generated(lang, src),
         out: Vec::new(),
         depth: 0,
@@ -497,6 +508,14 @@ fn new_rev_ctx(lang: &str, src: &str) -> RevCtx {
         fn_scopes: Vec::new(),
         loops: Vec::new(),
         switches: Vec::new(),
+        static_inits: HashMap::new(),
+        static_init_skip: HashMap::new(),
+        static_fields: HashMap::new(),
+        static_vars: HashMap::new(),
+        static_var_emitted: HashMap::new(),
+        cur_fn: String::new(),
+        ruby_class_out_idx: 0,
+        ruby_inserted: HashMap::new(),
         skip_lines: HashMap::new(),
         skip_depth: -1,
         in_for_iter: false,
@@ -2153,6 +2172,31 @@ impl RevCtx {
             s = replace_outside(&s.clone(), "\\bbase\\(", "super.init(");
             s = replace_outside(&s.clone(), "\\bbase\\.(\\w+)\\(", "super.$1(");
         }
+        if self.lang == "php" {
+            s = replace_outside(&s, r"\bself::(\w+)\(", "this.$1(");
+            s = replace_outside(&s, r"\bstatic::(\w+)\(", "this.$1(");
+            s = replace_outside(&s, r"\b([A-Z]\w*)::(\w+)\(", "$1.$2(");
+            s = replace_outside(&s, r"\b([A-Z]\w*)::\$(\w+)", "$1.$2");
+            let mut flats: Vec<(String,String)> = self.static_fields.iter().map(|(k,v)|(k.clone(),v.clone())).collect();
+            flats.sort();
+            for (flat,dotted) in flats { s = replace_outside(&s, &word_re(&flat), &dotted); }
+        }
+        if self.lang == "ruby" {
+            s = re_replace_all_func(r#"\b[A-Z]\w*\.instance_method\("(\w+)"\)\.bind_call\(this(?:,\s*)?"#, &s, &|m:&str| {
+                let mm=re_captures(r#"instance_method\("(\w+)"\)"#,m);
+                let mut name=mm.get(1).cloned().unwrap_or_default();
+                if name=="initialize" { name="init".to_string(); }
+                format!("super.{}(",name)
+            });
+            s = re_replace_all(r#"\bthis\.send\("(\w+)"(?:,\s*)?"#, &s, "this.$1(");
+            s = re_replace_all(r"\bthis\.send\(:(\w+)(?:,\s*)?", &s, "this.$1(");
+            s = re_replace_all(r#"\bsend\("(\w+)"(?:,\s*)?"#, &s, "this.$1(");
+            s = re_replace_all(r"\bsend\(:(\w+)(?:,\s*)?", &s, "this.$1(");
+            s = replace_outside_func(&s, r"\b([A-Z]\w*)\.new\b(\s*\()?", &|m:&str| {
+                let mm=re_captures(r"^([A-Z]\w*)\.new\b(\s*\()?",m);
+                if mm.len()>2 && !mm[2].is_empty() { m.to_string() } else { format!("{}()",mm.get(1).cloned().unwrap_or_default()) }
+            });
+        }
         // 💡 呼び出しの書き換え（組み込み相当・生成ヘルパー）
         let (__t3, __t4) = split_result(self.rewrite_calls(&s.clone()));
         s = __t3;
@@ -2170,12 +2214,7 @@ impl RevCtx {
             return Err(self.errf(format!("{}", err.clone().unwrap_or_default())));
         }
         s = self.rewrite_property_calls(s.clone());
-        // 💡 プロパティ形式の長さ
-        s = replace_outside(
-            &s.clone(),
-            "(\\([^()]*\\)|[\\w]+(?:\\.[\\w]+)*)\\.(?:length|size|count|Count|Length)\\b",
-            "len($1)",
-        );
+        s = self.rewrite_length_property(s.clone());
         // 💡 キャスト・型注釈の除去
         s = self.strip_casts(s.clone());
         // 💡 数値リテラルの正規化
@@ -2274,6 +2313,60 @@ fn php_concat(s: &str) -> String {
     Default::default()
 }
 
+impl RevCtx {
+    fn rewrite_length_property(&mut self, s: String) -> String {
+        let class_fields=self.class_fields.clone();
+        replace_outside_func(&s, r"(\([^()]*\)|[\w]+(?:\.[\w]+)*)\.(length|size|count|Count|Length)\b", &|m:&str| {
+            let mm=re_captures(r"^(\([^()]*\)|[\w]+(?:\.[\w]+)*)\.(length|size|count|Count|Length)$",m);
+            if mm.len()<3 { return m.to_string(); }
+            let recv=mm[1].clone(); let prop=mm[2].clone();
+            if prop=="length" || prop=="Length" {
+                for fields in class_fields.values() {
+                    if fields.get(&prop).copied().unwrap_or(false) && !recv.starts_with('(') {
+                        let parts:Vec<&str>=recv.split('.').collect();
+                        if parts.len()==1 && parts[0].chars().next().map(|c|c.is_ascii_uppercase()).unwrap_or(false) { return m.to_string(); }
+                    }
+                }
+                return format!("len({})",recv);
+            }
+            let parts:Vec<&str>=recv.split('.').collect();
+            let last=parts[parts.len()-1];
+            if last.chars().next().map(|c|c.is_ascii_uppercase()).unwrap_or(false) { return m.to_string(); }
+            if recv=="this" || recv=="super" { return m.to_string(); }
+            for fields in class_fields.values() { if fields.get(&prop).copied().unwrap_or(false) { return m.to_string(); } }
+            format!("len({})",recv)
+        })
+    }
+}
+fn strip_php_casts(s:&str)->String{
+    let mut s=s.to_string();
+    for (name,fnname) in [("string","str"),("int","int"),("integer","int")] {
+        let needle=format!("({})",name);
+        loop {
+            let mut idx:Option<usize>=None;
+            let mut i=0;
+            while i+needle.len()<=s.len() {
+                if s[i..].starts_with(&needle) && !inside_string(&s,i as i64) { idx=Some(i); break; }
+                i+=s[i..].chars().next().map(|c|c.len_utf8()).unwrap_or(1);
+            }
+            let Some(idx)=idx else { break; };
+            let mut j=idx+needle.len();
+            while j<s.len() && s.as_bytes()[j]==b' ' { j+=1; }
+            if j<s.len() && s.as_bytes()[j]==b'(' {
+                let end=matching_close(&s,j as i64);
+                if end<0 { break; }
+                let end=end as usize;
+                s=format!("{}{}({}){}",&s[..idx],fnname,&s[j+1..end],&s[end+1..]);
+            } else {
+                let mut k=j;
+                while k<s.len() { let b=s.as_bytes()[k]; if is_ident_start(b)||b.is_ascii_digit()||b==b'.'||b==b'$' { k+=s[k..].chars().next().map(|c|c.len_utf8()).unwrap_or(1); } else { break; } }
+                if k==j { break; }
+                s=format!("{}{}({}){}",&s[..idx],fnname,&s[j..k],&s[k..]);
+            }
+        }
+    }
+    replace_outside(&s, r"\((?:float|double|bool|boolean|array|object)\)\s*", "")
+}
 // 💡 stripCasts はキャストと型注釈を取り除く
 impl RevCtx {
     #[allow(
@@ -2286,15 +2379,7 @@ impl RevCtx {
     fn strip_casts(&mut self, mut s: String) -> String {
         'sw52: {
             match self.lang.as_str() {
-                "php" => {
-                    s = replace_outside(
-                        &s.clone(),
-                        "\\(string\\)\\s*(\\([^()]*\\)|\\w+)",
-                        "str($1)",
-                    );
-                    s = replace_outside(&s.clone(), "\\(int\\)\\s*(\\([^()]*\\)|\\w+)", "int($1)");
-                    s = replace_outside(&s.clone(), "\\((?:float|double|bool|array)\\)\\s*", "");
-                }
+                "php" => { s = strip_php_casts(&s); }
                 "java" | "csharp" | "c" | "cpp" => {
                     s = replace_outside(&s.clone(), "\\((?:int|long|double|float|bool|boolean|char|String|string|object|Object|auto|size_t|unsigned|short|byte)\\)\\s*", "");
                 }
@@ -2967,7 +3052,29 @@ impl RevCtx {
                 match name {
                     "uniCheckType" | "UniCheckType" | "uni_check_type" => {
                         if !args.is_empty() {
+                            if args.len()>=2 {
+                                let want=args[1].trim().trim_matches('"');
+                                let base=want.split('<').next().unwrap_or("");
+                                if !matches!(base,""|"unknown"|"any"|"int"|"float"|"string"|"bool"|"null"|"void"|"list"|"dict") {
+                                    for key in self.dispatch.keys() { if key.starts_with(&format!("{}.",base)) { return Ok((args[0].clone(),true)); } }
+                                }
+                            }
                             return Ok((format!("uniCheckType({})", args.join(", ")), true));
+                        }
+                    }
+                    "uniCallMember" => {
+                        if args.len()>=3 {
+                            let mut rest=args[2..].to_vec();
+                            if rest.len()==1 {
+                                let a=rest[0].trim().to_string();
+                                if (a.starts_with('[')&&a.ends_with(']')) || (a.starts_with('{')&&a.ends_with('}')) {
+                                    let inner=a[1..a.len()-1].trim().to_string();
+                                    rest=if inner.is_empty() { Vec::new() } else { split_top(&inner,b',') };
+                                }
+                            }
+                            let mut dargs=vec![args[0].clone(),args[1].clone()];
+                            dargs.extend(rest);
+                            return self.resolve_dispatch(&dargs);
                         }
                     }
                     "neg" | "Neg" | "uniNeg" => {
@@ -3317,7 +3424,7 @@ impl RevCtx {
         'sw77: {
             match name {
                 "console.log" | "System.out.println" | "System.out.print" | "Console.WriteLine"
-                | "Console.Write" | "println" | "print" => {
+                | "Console.Write" | "System.Console.WriteLine" | "System.Console.Write" | "println" | "print" => {
                     if ((self.lang.clone() == "c") || (self.lang.clone() == "cpp")) {
                         break 'sw77;
                     }
@@ -3600,47 +3707,13 @@ impl RevCtx {
             );
         }
         let mut rest = args[2 as usize..].to_vec();
-        // 💡 言語ごとの追加引数の包みを外す
-        'sw84: {
-            match self.lang.as_str() {
-                "c" => {
-                    if ((rest.len() as i64) >= 1) {
-                        rest = rest[1 as usize..].to_vec(); // 💡 個数
-                    }
-                }
-                "cpp" | "swift" => {
-                    if ((rest.len() as i64) == 1) {
-                        let mut a = trim_space(&(rest[(0) as usize].clone()));
-                        if (((&a.clone()).starts_with("{") && (&a.clone()).ends_with("}"))
-                            || ((&a.clone()).starts_with("[") && (&a.clone()).ends_with("]")))
-                        {
-                            let mut inner = trim_space(
-                                &(slice_str(&a.clone(), 1, ((a.clone().len() as i64) - 1))),
-                            );
-                            if (inner.clone() == "") {
-                                rest = Vec::new();
-                            } else {
-                                rest = split_top(&inner.clone(), b',');
-                            }
-                        }
-                    }
-                }
-                "rust" => {
-                    if ((rest.len() as i64) == 1) {
-                        let mut a = trim_space(&(rest[(0) as usize].clone()));
-                        if ((&a.clone()).starts_with("[") && (&a.clone()).ends_with("]")) {
-                            let mut inner = trim_space(
-                                &(slice_str(&a.clone(), 1, ((a.clone().len() as i64) - 1))),
-                            );
-                            if (inner.clone() == "") {
-                                rest = Vec::new();
-                            } else {
-                                rest = split_top(&inner.clone(), b',');
-                            }
-                        }
-                    }
-                }
-                _ => {}
+        if self.lang=="c" && !rest.is_empty() && re_match(r"^\d+$", rest[0].trim()) {
+            rest=rest[1..].to_vec();
+        } else if rest.len()==1 {
+            let a=rest[0].trim().to_string();
+            if (a.starts_with('{')&&a.ends_with('}')) || (a.starts_with('[')&&a.ends_with(']')) {
+                let inner=a[1..a.len()-1].trim().to_string();
+                rest=if inner.is_empty() { Vec::new() } else { split_top(&inner,b',') };
             }
         }
         // 💡 クラスを特定する: コンストラクタ呼び出し / 変数のクラス / 一意なメソッド
@@ -3666,6 +3739,18 @@ impl RevCtx {
                     .unwrap_or_default();
             }
         }
+        if fn_name.is_empty() && (obj=="_this"||obj=="this"||obj=="__uniObj") {
+            if let Some(scope)=self.fn_scopes.last() {
+                if !scope.class_name.is_empty() {
+                    fn_name=self.dispatch.get(&format!("{}.{}",scope.class_name,method)).cloned().unwrap_or_default();
+                }
+            }
+            if fn_name.is_empty() {
+                if let Some(cls)=self.class_stack.last() {
+                    fn_name=self.dispatch.get(&format!("{}.{}",cls.name,method)).cloned().unwrap_or_default();
+                }
+            }
+        }
         if (fn_name.clone() == "") {
             let mut cands = self
                 .dispatch_by_method
@@ -3677,6 +3762,12 @@ impl RevCtx {
             }
         }
         if (fn_name.clone() == "") {
+            if obj=="__uniObj" {
+                return Ok((format!("{}.{}({})",obj,method,rest.join(", ")),true));
+            }
+            if self.dispatch_by_method.get(&method).map(|v|v.is_empty()).unwrap_or(true) {
+                return Ok((format!("uniCallMember({}, {:?}, [{}])",obj,method,rest.join(", ")),true));
+            }
             return Err(self.errf(format!(
                 "メソッド {} のクラスを特定できないため逆変換できません",
                 method.clone()
@@ -4623,10 +4714,98 @@ impl RevCtx {
 // 📌 波括弧言語の変換本体
 // 💡 braceToUni は TypeScript/PHP/Rust/Java/C#/Kotlin/Swift/C/C++ の部分集合を変換する
 // 💡 brace_preprocess は async 外枠・静的フィールド形式を通常形へ寄せる
+impl RevCtx {
+    fn prescan_static_inits(&mut self, lines:&[String]) {
+        let mut decl_null: HashMap<String,bool>=HashMap::new();
+        let mut class_field_null: HashMap<String,bool>=HashMap::new();
+        let literal=r#"^(-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|true|false|null|nil|None|\[.*\]|\{.*\}|V::Num\(-?[\d.]+\)|vnum\(-?[\d.]+\))$"#;
+        let mut depth=0i64; let mut cur_class=String::new(); let mut class_depth=-1i64;
+        for (i,raw) in lines.iter().enumerate() {
+            let t=strip_line_comment(raw, vec!["//".to_string()]).trim().to_string();
+            if t.is_empty() { continue; }
+            let m=re_captures(r"^(?:public\s+|private\s+|internal\s+|final\s+|open\s+|abstract\s+|sealed\s+|data\s+)*(?:class|struct|interface|trait)\s+(\w+)",&t);
+            if !m.is_empty() && t.contains('{') { cur_class=m[1].clone(); class_depth=depth; }
+            let m1=re_captures(r"^thread_local!\s*\{\s*static\s+UNI_STATIC_(\w+)\s*:",&t);
+            let m2=re_captures(r"^(?:var|let|val)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(null|nil|None))?;?$",&t);
+            let m3=if self.lang=="typescript" { re_captures(r"^(?:public\s+|private\s+|protected\s+|readonly\s+)*static\s+(\w+)[?!]?(?:\s*:\s*[^=]+)?(?:\s*=\s*(null|nil|undefined))?;?$",&t) } else { Vec::new() };
+            let m4=re_captures(r"^(?:public\s+|private\s+|protected\s+|internal\s+)*(?:static\s+)(?:[\w:<>\[\], ?*&]+\s+)?\$?(\w+)\s*(?:=\s*(null|nil))?;?$",&t);
+            let m5=re_captures(r"^V\s+(\w+)\s*;$",&t);
+            let m6=re_captures(r"^(?:public\s+|private\s+|protected\s+|internal\s+|final\s+|const\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s+(\w+)\s*(?:=\s*(null|nil))?;?$",&t);
+            if !m1.is_empty() {
+                decl_null.insert(m1[1].clone(),true);
+            } else if !m2.is_empty() {
+                if !t.contains('=') || (m2.len()>2 && !m2[2].is_empty()) { decl_null.insert(m2[1].clone(),true); }
+            } else if !m3.is_empty() {
+                let name=m3[1].clone();
+                if !cur_class.is_empty() {
+                    class_field_null.insert(format!("{}.{}",cur_class,name),true);
+                    decl_null.insert(format!("{}_{}",cur_class,name),true);
+                }
+                decl_null.insert(name,true);
+            } else if !m4.is_empty() && !t.contains('(') {
+                let name=m4[1].clone();
+                if !cur_class.is_empty() {
+                    class_field_null.insert(format!("{}.{}",cur_class,name),true);
+                    decl_null.insert(format!("{}_{}",cur_class,name),true);
+                    if self.lang=="php" { self.static_fields.insert(format!("{}_{}",cur_class,name),format!("{}.{}",cur_class,name)); }
+                }
+                decl_null.insert(name,true);
+            } else if !m5.is_empty() {
+                decl_null.insert(m5[1].clone(),true);
+            } else if !m6.is_empty() && !t.contains('(') {
+                if !t.contains('=') || (m6.len()>2 && !m6[2].is_empty()) { decl_null.insert(m6[1].clone(),true); }
+            }
+            if depth<=1 {
+                let ma=re_captures(r"^([A-Z]\w*)\.(\w+)\s*=\s*(.+?);?$",&t);
+                if !ma.is_empty() {
+                    let key=format!("{}.{}",ma[1],ma[2]);
+                    if class_field_null.get(&key).copied().unwrap_or(false) && !self.static_inits.contains_key(&key) && re_match(literal,ma[3].trim()) {
+                        self.static_inits.insert(key,ma[3].trim().to_string());
+                        self.static_init_skip.insert(i as i64,true);
+                    }
+                } else {
+                    let mb=re_captures(r"^(\w+)\s*=\s*(.+?);?$",&t);
+                    if !mb.is_empty() && decl_null.get(&mb[1]).copied().unwrap_or(false) && !self.static_inits.contains_key(&mb[1]) && re_match(literal,mb[2].trim()) {
+                        self.static_inits.insert(mb[1].clone(),mb[2].trim().to_string());
+                        self.static_init_skip.insert(i as i64,true);
+                    }
+                }
+            }
+            depth+=brace_delta(&t);
+            if !cur_class.is_empty() && depth<=class_depth { cur_class=String::new(); class_depth=-1; }
+        }
+    }
+    fn is_import_line(&self, content:&str)->bool { re_match(r"^(import|using|use|package)\s+",content) }
+    fn check_import_line(&self, content:&str)->Result<(),String>{
+        if !self.is_import_line(content) { return Ok(()); }
+        match self.lang.as_str() {
+            "typescript" => {
+                if content.starts_with("import type ") { return Ok(()); }
+                Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がありません）",content)))
+            }
+            "php" => Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がありません）",content))),
+            "rust" => Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がなく、対応する組み込みもありません）",content))),
+            "kotlin" => {
+                let m=re_captures(r"^import\s+[\w.]+\.(\w+)$",content);
+                if !m.is_empty() {
+                    let rest=self.src.replacen(content,"",1);
+                    if re_match(&format!(r"\b{}\b",regex::escape(&m[1])),&rest) {
+                        return Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がなく、{} に対応する組み込みもありません）",content,m[1])));
+                    }
+                }
+                if content.ends_with(".*") {
+                    return Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がありません）",content)));
+                }
+                Ok(())
+            }
+            _ => Ok(())
+        }
+    }
+}
 fn brace_preprocess(lang: &str, src: &str) -> String {
     let mut src = src.to_string();
     if lang == "php" {
-        src = re_replace_all(r"([A-Z]\w*)::\$(\w+)", &src, "$1_$2");
+        src = re_replace_all(r"([A-Z]\w*)::\$(\w+)", &src, "${1}_$2");
         let lines: Vec<String> = src.split('\n').map(|x| x.to_string()).collect();
         let mut out: Vec<String> = Vec::new();
         let mut i = 0usize;
@@ -4793,6 +4972,7 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
     let mut c = new_rev_ctx(lang, src);
     let mut lines = rev_lines(src.to_string(), false);
     c.prescan_dispatch(&lines.clone());
+    c.prescan_static_inits(&lines.clone());
     let mut rewrite = c.prescan_wrappers(&lines.clone());
     c.prescan_generated_try(&lines.clone(), &mut rewrite);
     c.prescan_generated_for(&lines.clone(), &mut rewrite);
@@ -4800,6 +4980,7 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
         let i = i as i64;
         let mut raw = raw;
         c.line_no = (i + 1);
+        if c.static_init_skip.get(&(i)).copied().unwrap_or(false) { continue 'lp116; }
         if c.skip_lines.get(&(i)).copied().unwrap_or(false) {
             if c.skip_depth >= 0 {
                 c.depth += brace_delta(&raw);
@@ -4841,6 +5022,16 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
                 c.skip_depth = (-1);
             }
             continue 'lp116;
+        }
+        {
+            let m=re_captures(r"^thread_local!\s*\{\s*static\s+UNI_STATIC_(\w+)\s*:",&content);
+            if !m.is_empty() {
+                let mut init=c.static_inits.get(&m[1]).cloned().unwrap_or_default();
+                if init.is_empty() { init="null".to_string(); } else { init=c.expr(init)?; }
+                c.declared.insert(m[1].clone(),true);
+                c.emit(&format!("let {} = {}",m[1],init));
+                continue 'lp116;
+            }
         }
         if c.is_prelude_line(&content) {
             if brace_delta(&content) > 0 {
@@ -4970,6 +5161,7 @@ impl RevCtx {
                 == (self.depth - 1)))
         {
             self.fn_scopes.truncate(self.fn_scopes.len() - 1);
+            self.cur_fn = String::new();
         }
         self.depth -= 1;
         self.emit("}");
@@ -5175,6 +5367,8 @@ impl RevCtx {
         if (content.clone() == "") {
             return Ok(());
         }
+        self.check_import_line(&content)?;
+        if self.is_import_line(&content) { return Ok(()); }
         // 💡 ディレクティブ・前置部
         'lp123: for (_, re) in DIRECTIVE_RES.into_iter().enumerate() {
             let mut re = re;
@@ -5905,6 +6099,7 @@ impl RevCtx {
                 .insert(name.clone(), std::collections::HashMap::new());
         }
         self.emit(&header.clone());
+        self.ruby_class_out_idx = self.out.len() - 1;
         self.depth += 1;
         if (inject_init.clone() != "") {
             self.emit(&inject_init.clone());
@@ -6037,12 +6232,22 @@ impl RevCtx {
         let mut scope = RevScope {
             depth_before: self.depth,
             names: std::collections::HashMap::new(),
+            class_name: String::new(),
         };
+        if let Some(i)=name.find('_') {
+            if i>0 && self.dispatch.contains_key(&format!("{}.{}",&name[..i],&name[i+1..])) {
+                scope.class_name=name[..i].to_string();
+            }
+        }
+        if self.in_class_direct() {
+            scope.class_name=self.class_stack.last().map(|c|c.name.clone()).unwrap_or_default();
+        }
         'lp128: for (_, p) in params.clone().into_iter().enumerate() {
             let mut p = p;
             scope.names.insert(p.clone(), true);
         }
         self.fn_scopes.push(scope.clone());
+        self.cur_fn = name.clone();
         self.open_block(header.clone(), None);
         if (h.clone().as_ref().unwrap().inject.clone() != "") {
             self.emit(&(h.clone().as_ref().unwrap().inject.clone()));
@@ -6811,117 +7016,82 @@ impl RevCtx {
         unused_assignments
     )]
     fn process_field(&mut self, content: &str) -> Result<bool, String> {
-        let mut s = strip_semi(content);
-        // 💡 プロパティ形式 C#: public int X { get; set; }
-        let mut m = re_captures("^(?:public|private|protected|internal)\\s+[\\w<>\\[\\]?]+\\s+(\\w+)\\s*\\{\\s*(?:get|set)\\b", content);
-        if !m.clone().is_empty() {
-            if ((self.class_stack.len() as i64) > 0) {
-                let mut cls = self.class_stack[((self.class_stack.len() as i64) - 1) as usize]
-                    .clone()
-                    .name
-                    .clone();
-                if self
-                    .class_fields
-                    .get(&(cls.clone()))
-                    .cloned()
-                    .unwrap_or_default()
-                    .is_empty()
-                {
-                    self.class_fields
-                        .insert(cls.clone(), std::collections::HashMap::new());
-                }
-                self.class_fields
-                    .entry(cls.clone())
-                    .or_default()
-                    .insert(m.clone()[(1) as usize].clone(), true);
+        let s=strip_semi(content);
+        let m=re_captures(r"^(?:public|private|protected|internal)\s+[\w<>\[\]?]+\s+(\w+)\s*\{\s*(?:get|set)\b",content);
+        if !m.is_empty() {
+            if let Some(cls)=self.class_stack.last().map(|c|c.name.clone()) {
+                self.class_fields.entry(cls).or_default().insert(m[1].clone(),true);
             }
             return Ok(true);
         }
-        let mut has_init = (top_level_index(&s.clone(), b'=') >= 0);
-        let mut is_field = false;
-        'sw137: {
-            match self.lang.as_str() {
-                "typescript" => {
-                    is_field = re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*\w+[?!]?\s*:\s*[\w<>\[\]| ]+$", &s)
-                        || re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)+\w+(\s*:\s*[\w<>\[\]| ]+)?$", &s)
-                        || re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*\w+\??\s*(?::\s*[\w<>\[\]| ]+)?\s*=\s*.+$", &s);
-                }
-                "php" => {
-                    is_field = re_match(
-                        "^(?:public|private|protected|var)(?:\\s+\\??[\\w|]+)?\\s+\\$\\w+$",
-                        &s.clone(),
-                    );
-                }
-                "kotlin" => {
-                    is_field = re_match(
-                        "^(?:lateinit\\s+)?(?:var|val)\\s+\\w+\\s*:\\s*[\\w<>\\[\\], ?]+$",
-                        &s.clone(),
-                    );
-                }
-                "swift" => {
-                    is_field = re_match("^(?:public\\s+|private\\s+|internal\\s+|fileprivate\\s+|final\\s+|lazy\\s+)*(?:var|let)\\s+\\w+\\s*:\\s*[\\w<>\\[\\], ?]+$", &s.clone());
-                }
-                "java" | "csharp" | "cpp" => {
-                    is_field = re_match("^(?:public\\s+|private\\s+|protected\\s+|internal\\s+|final\\s+|const\\s+|volatile\\s+|transient\\s+)*[\\w:]+(?:<[^>]*>)?(?:\\[\\])?\\s+\\w+$", &s.clone());
-                }
-                "rust" => {
-                    is_field = re_match(r"^(?:pub\s+)?\w+\s*:\s*[\w<>\[\], &]+$", &s);
-                }
-                _ => {}
+        let (mut fname, mut init, mut has_init, mut is_field)=(String::new(),String::new(),false,false);
+        match self.lang.as_str() {
+            "typescript" => {
+                let m=re_captures(r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+|declare\s+)*(\w+)[?!]?(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",&s);
+                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
             }
+            "php" => {
+                let mut m=re_captures(r"^(?:public|private|protected|var)(?:\s+static)?(?:\s+\??[\w|]+)?\s+\$(\w+)(?:\s*=\s*(.+))?$",&s);
+                if m.is_empty() { m=re_captures(r"^static\s+(?:public|private|protected)?(?:\s+\??[\w|]+)?\s+\$(\w+)(?:\s*=\s*(.+))?$",&s); }
+                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+            }
+            "kotlin" => {
+                let m=re_captures(r"^(?:private\s+|public\s+|protected\s+|internal\s+|lateinit\s+|const\s+|open\s+|final\s+|override\s+)*(?:var|val)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",&s);
+                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+            }
+            "swift" => {
+                let m=re_captures(r"^(?:public\s+|private\s+|internal\s+|fileprivate\s+|final\s+|lazy\s+|static\s+|class\s+|weak\s+|unowned\s+)*(?:var|let)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",&s);
+                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+            }
+            "java"|"csharp"|"c"|"cpp" => {
+                let m=re_captures(r"^(?:public\s+|private\s+|protected\s+|internal\s+|static\s+|final\s+|const\s+|volatile\s+|transient\s+|readonly\s+|sealed\s+|new\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s*\*?\s*&?\s*(\w+)(?:\[\d*\])?(?:\s*=\s*(.+))?$",&s);
+                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+            }
+            "rust" => {
+                let m=re_captures(r"^(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*[\w<>\[\], &]+$",&s);
+                if !m.is_empty() { fname=m[1].clone(); is_field=true; }
+            }
+            _ => {}
         }
-        if is_field {
-            if ((self.class_stack.len() as i64) > 0) {
-                let mut cls = self.class_stack[((self.class_stack.len() as i64) - 1) as usize]
-                    .clone()
-                    .name
-                    .clone();
-                if self
-                    .class_fields
-                    .get(&(cls.clone()))
-                    .cloned()
-                    .unwrap_or_default()
-                    .is_empty()
-                {
-                    self.class_fields
-                        .insert(cls.clone(), std::collections::HashMap::new());
-                }
-                let mut fname = extract_field_name(&s.clone());
-                if (fname.clone() != "") {
-                    self.class_fields
-                        .entry(cls.clone())
-                        .or_default()
-                        .insert(fname.clone(), true);
-                }
+        if !is_field || fname.is_empty() {
+            if top_level_index(&s,b'=')>=0 && re_match(r"^(?:public|private|protected|internal|var|let|val|readonly|final|const|static)\b",&s) && !s.contains('(') {
+                return Err(self.errf(format!("フィールド初期化子の形式が未対応です: {}",content)));
             }
-            let fname = extract_field_name(&s);
-            if !fname.is_empty() {
-                let prefix = if s.starts_with("static ") { "static let " } else { "let " };
-                if has_init {
-                    let init = s[s.find('=').unwrap() + 1..].trim().to_string();
-                    let v = self.expr(init)?;
-                    self.emit(&format!("{}{} = {}", prefix, fname, v));
+            return Ok(false);
+        }
+        let cls=self.class_stack.last().map(|c|c.name.clone()).unwrap_or_default();
+        if !cls.is_empty() { self.class_fields.entry(cls.clone()).or_default().insert(fname.clone(),true); }
+        let is_static=re_match(r"\bstatic\b",&s) || (self.lang=="swift" && re_match(r"\bclass\s+(?:var|let)\b",&s));
+        if is_static && self.lang=="php" && !cls.is_empty() {
+            self.static_fields.insert(format!("{}_{}",cls,fname),format!("{}.{}",cls,fname));
+        }
+        let is_private=re_match(r"\bprivate\b",&s) && !fname.starts_with("_uni_priv");
+        let mut prefix=String::new();
+        if is_private { prefix.push_str("private "); }
+        if is_static { prefix.push_str("static "); }
+        prefix.push_str("let ");
+        let init_trim=init.trim().to_string();
+        let null_init=!has_init || matches!(init_trim.as_str(),"null"|"nil"|"None"|"undefined");
+        if null_init {
+            if is_static {
+                let mut raw=String::new();
+                for key in [format!("{}.{}",cls,fname),format!("{}_{}",cls,fname),fname.clone()] {
+                    if let Some(v)=self.static_inits.get(&key) { if !v.is_empty() { raw=v.clone(); break; } }
+                }
+                if !raw.is_empty() {
+                    let v=self.expr(raw)?;
+                    self.emit(&format!("{}{} = {}",prefix,fname,v));
                 } else {
-                    self.emit(&format!("{}{} = null", prefix, fname));
+                    self.emit(&format!("{}{} = null",prefix,fname));
                 }
+            } else {
+                self.emit(&format!("{}{}",prefix,fname));
             }
             return Ok(true);
         }
-        if has_init {
-            // 💡 初期化子付きフィールドらしき宣言
-            if (re_match(
-                "^(?:public|private|protected|internal|var|let|val|readonly|final|const|static)\\b",
-                &s.clone(),
-            ) && (!(&s.clone()).contains("(")))
-            {
-                return Err(self.errf(format!(
-                    "フィールド初期化子は未対応です（init へ移してください）: {}",
-                    content
-                )));
-            }
-        }
-        return Ok(false);
-        Ok(Default::default())
+        let v=self.decl_rhs(init_trim)?;
+        self.emit(&format!("{}{} = {}",prefix,fname,v));
+        Ok(true)
     }
 }
 
@@ -7063,7 +7233,7 @@ impl RevCtx {
                     if (self.lang.clone() == "cpp") {
                         let mut m =
                             re_captures("^([A-Z]\\w*)\\s+(\\w+)(?:\\((.*)\\))?$", &s.clone());
-                        if !m.clone().is_empty() {
+                        if !m.clone().is_empty() && m[1]!="V" {
                             let mut args = "".to_string();
                             if (m.clone()[(3) as usize].clone() != "") {
                                 let (mut v, mut err) =
@@ -7141,7 +7311,14 @@ impl RevCtx {
                 .names
                 .insert(name.to_string(), true);
         }
-        if (trim_space(rhs) == "") {
+        if matches!(trim_space(rhs).as_str(),""|"null"|"nil"|"None") {
+            if let Some(raw)=self.static_inits.get(name).cloned() {
+                if !raw.is_empty() {
+                    let v=self.expr(raw)?;
+                    self.emit(&format!("let {} = {}",name,v));
+                    return Ok(());
+                }
+            }
             self.emit(&(("let ".to_string() + name) + " = null"));
             return Ok(());
         }
@@ -7548,6 +7725,24 @@ impl RevCtx {
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
+            if self.cur_fn=="init" && v=="null" && !self.class_stack.is_empty() {
+                let mm=re_captures(r"^this\.(\w+)$",&t);
+                if !mm.is_empty() {
+                    let cls=self.class_stack.last().unwrap().name.clone();
+                    let depth_before=self.class_stack.last().unwrap().depth_before;
+                    let entry=self.class_fields.entry(cls).or_default();
+                    if !entry.get(&mm[1]).copied().unwrap_or(false) {
+                        entry.insert(mm[1].clone(),true);
+                        let out_idx=self.ruby_class_out_idx;
+                        let cnt=*self.ruby_inserted.get(&out_idx).unwrap_or(&0);
+                        self.ruby_inserted.insert(out_idx,cnt+1);
+                        let pos=out_idx+1+cnt;
+                        let line=format!("{}let {}","    ".repeat((depth_before+1).max(0) as usize),mm[1]);
+                        self.out.insert(pos,line);
+                    }
+                    return Ok(());
+                }
+            }
             // 💡 PHP/Ruby 的な初出代入は宣言として扱う（PHP）
             if (((self.lang.clone() == "php") && re_match(IDENT_RE, &t.clone()))
                 && (!self.declared.get(&(t.clone())).copied().unwrap_or(false)))
@@ -7696,14 +7891,14 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
         src2 = replace_outside(&src2, r"\buni_str\(", "str(");
         src2 = replace_outside(&src2, r"\buni_await\(", "await (");
         src2 = re_replace_all(
-            r"(?m)^([A-Z]\w*)\.instance_variable_set\(:@(\w+),\s*(.+)\)$",
+            r"(?m)^(\s*)([A-Z]\w*)\.instance_variable_set\(:@(\w+),\s*(.+)\)$",
             &src2,
-            "$1_$2 = $3",
+            "$1${2}_$3 = $4",
         );
         src2 = re_replace_all(
             r"([A-Z]\w*)\.instance_variable_get\(:@(\w+)\)",
             &src2,
-            "$1_$2",
+            "${1}_$2",
         );
         src2 = re_replace_all(
             r"([\w\]]+)\.instance_variable_get\(:@(\w+)\)",
@@ -7711,14 +7906,18 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
             "$1.$2",
         );
         src2 = re_replace_all(
-            r"(?m)^([\w\]]+)\.instance_variable_set\(:@(\w+),\s*(.+)\)$",
+            r"(?m)^(\s*)([\w\]]+)\.instance_variable_set\(:@(\w+),\s*(.+)\)$",
             &src2,
-            "$1.$2 = $3",
+            "$1$2.$3 = $4",
         );
         src2
     };
     let src = src_owned.as_str();
     let mut c = new_rev_ctx("ruby", src);
+    for line in src.split('\n') {
+        let m=re_captures(r"^([A-Z]\w*_\w+)\s*=",line.trim());
+        if !m.is_empty() { c.static_vars.insert(m[1].clone(),true); }
+    }
     let mut lines = rev_lines(src.to_string(), true);
     let mut stack: Vec<String> = Vec::new();
     'lp149: for (i, raw) in lines.clone().into_iter().enumerate() {
@@ -7759,6 +7958,9 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 ) {
                     break 'lp150;
                 }
+                if matches!(u.as_str(),"require"|"require_relative") {
+                    return Err(c.errf(format!("{} は未対応です（UniLangにモジュール機構がありません）: {}",trim_space(&u),content)));
+                }
                 return Err(c.errf(format!("{} は未対応です", trim_space(&u.clone()))));
             }
         }
@@ -7771,7 +7973,44 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
             || (&content.clone()).starts_with("attr_reader"))
             || (&content.clone()).starts_with("attr_writer"))
         {
+            if let Some(sp)=content.find(' ') {
+                for part in content[sp+1..].split(',') {
+                    let name=part.trim().trim_start_matches(':').trim().to_string();
+                    if re_match(IDENT_RE,&name) && !c.class_stack.is_empty() {
+                        let cls=c.class_stack.last().unwrap().name.clone();
+                        let entry=c.class_fields.entry(cls).or_default();
+                        if !entry.get(&name).copied().unwrap_or(false) {
+                            entry.insert(name.clone(),true);
+                            c.emit(&format!("let {}",name));
+                        }
+                    }
+                }
+            }
             continue 'lp149;
+        }
+        {
+            let m=re_captures(r"^(\w+)\s*=\s*(.+)\.(map|select|filter)\s*\{\s*\|(\w+)\|\s*(.+)\}$",&content);
+            if !m.is_empty() {
+                let recv=c.expr(m[2].trim().to_string())?;
+                let body=c.expr(m[5].trim().to_string())?;
+                c.declared.insert(m[4].clone(),true);
+                if !c.declared.get(&m[1]).copied().unwrap_or(false) {
+                    c.declared.insert(m[1].clone(),true);
+                    c.emit(&format!("let {} = []",m[1]));
+                } else {
+                    c.emit(&format!("{} = []",m[1]));
+                }
+                c.open_block(format!("for {} in {} {{",m[4],recv),Some(String::new()));
+                if m[3]=="map" {
+                    c.emit(&format!("{} = push({}, {})",m[1],m[1],body));
+                } else {
+                    c.open_block(format!("if {} {{",body),None);
+                    c.emit(&format!("{} = push({}, {})",m[1],m[1],m[4]));
+                    c.close_block();
+                }
+                c.close_block();
+                continue 'lp149;
+            }
         }
         if ((&content.clone()).contains(" do |") || (&content.clone()).ends_with(" do")) {
             // 💡 xs.each do |x| 形式
@@ -7806,6 +8045,21 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                     stack.truncate(stack.len() - 1);
                     c.close_block();
                 }
+                if stack.last().map(|k| k.as_str())==Some("def") && !c.out.is_empty() {
+                    let last=c.out.last().unwrap().clone();
+                    let trimmed=last.trim().to_string();
+                    let indent_len=last.len()-last.trim_start_matches(' ').len();
+                    if indent_len==(c.depth*4) as usize && trimmed!="}"
+                        && !trimmed.starts_with("return") && !trimmed.starts_with("print(")
+                        && !trimmed.starts_with("let ") && !trimmed.starts_with("if ")
+                        && !trimmed.starts_with("for ") && !trimmed.starts_with("while ")
+                        && !trimmed.starts_with("throw") && trimmed!="break" && trimmed!="continue"
+                        && !trimmed.contains(" = ") {
+                        let indent=" ".repeat(indent_len);
+                        if let Some(l)=c.out.last_mut() { *l=format!("{}return {}",indent,trimmed); }
+                    }
+                }
+                if stack.last().map(|k| k.as_str())==Some("def") { c.cur_fn=String::new(); }
                 stack.truncate(stack.len() - 1);
                 c.close_block();
             } else if re_match("^class\\s+(\\w+)(?:\\s*<\\s*(\\w+))?$", &content.clone()) {
@@ -7820,6 +8074,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                     depth_before: c.depth,
                 });
                 c.emit(&(header.clone() + " {"));
+                c.ruby_class_out_idx = c.out.len() - 1;
                 c.depth += 1;
                 stack.push("class".to_string());
             } else if re_match(r"^(async\s+)?def\s+(?:self\.)?(\w+)(?:\((.*)\))?$", &content) {
@@ -7861,6 +8116,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                     prefix = format!("static {}", prefix);
                 }
                 let prefix = prefix.as_str();
+                c.cur_fn = name.clone();
                 c.open_block(
                     format!("{}{}({}) {{", prefix, name, params.join(", ")),
                     None,
@@ -8249,8 +8505,33 @@ impl RevCtx {
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
+            if self.cur_fn=="init" && v=="null" && !self.class_stack.is_empty() {
+                let m=re_captures(r"^this\.(\w+)$",&t);
+                if !m.is_empty() {
+                    let cls=self.class_stack.last().unwrap().name.clone();
+                    let entry=self.class_fields.entry(cls).or_default();
+                    if !entry.get(&m[1]).copied().unwrap_or(false) {
+                        entry.insert(m[1].clone(),true);
+                        let out_idx=self.ruby_class_out_idx;
+                        let cnt=*self.ruby_inserted.get(&out_idx).unwrap_or(&0);
+                        self.ruby_inserted.insert(out_idx,cnt+1);
+                        let pos=out_idx+1+cnt;
+                        let line=format!("{}let {}","    ".repeat((self.depth-1).max(0) as usize),m[1]);
+                        self.out.insert(pos,line);
+                    }
+                    return Ok(());
+                }
+            }
+            if re_match(IDENT_RE,&t) && self.static_vars.get(&t).copied().unwrap_or(false) && self.depth==0 && !self.static_var_emitted.get(&t).copied().unwrap_or(false) {
+                self.static_var_emitted.insert(t.clone(),true);
+                self.declared.insert(t.clone(),true);
+                self.track_var_class(&t.clone(),v.clone());
+                self.emit(&format!("let {} = {}",t,v));
+                return Ok(());
+            }
             if (re_match(IDENT_RE, &t.clone())
-                && (!self.declared.get(&(t.clone())).copied().unwrap_or(false)))
+                && (!self.declared.get(&(t.clone())).copied().unwrap_or(false))
+                && (!self.static_vars.get(&(t.clone())).copied().unwrap_or(false)))
             {
                 self.declared.insert(t.clone(), true);
                 self.track_var_class(&t.clone(), v.clone());

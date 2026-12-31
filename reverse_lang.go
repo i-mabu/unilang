@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -119,9 +120,19 @@ func pythonToUni(src string) (string, error) {
 		}
 		src = strings.Join(kept, "\n")
 	}
-	unsupported := []string{"import ", "from ", "yield", "with ", "global ", "nonlocal ", "assert ", "del ", "@"}
+	unsupported := []string{"yield", "with ", "global ", "nonlocal ", "assert ", "del "}
+	pendingStatic := false
+	compSeq := 0
 	declared := map[string]bool{}
-	type frame struct{ indent, parent int }
+	type frame struct {
+		indent, parent int
+		kind           string
+		name           string
+		outIdx         int
+	}
+	pyStaticFields := map[string]map[string]bool{}
+	pyNullFields := map[string]bool{}
+	pyInserted := map[int]int{}
 	var stack []frame
 	var out []string
 	lines := strings.Split(src, "\n")
@@ -153,11 +164,29 @@ func pythonToUni(src string) (string, error) {
 		}
 		for _, u := range unsupported {
 			if strings.HasPrefix(content, u) {
-				return "", fmt.Errorf("python逆変換: %d行目: %q は未対応です", lineNo, strings.TrimSpace(u))
+				return "", fmt.Errorf("python逆変換: %d行目: %q は未対応です（UniLangに対応する機構がありません）", lineNo, strings.TrimSpace(u))
 			}
 		}
-		if strings.Contains(content, " for ") && strings.HasPrefix(content, "[") {
-			return "", fmt.Errorf("python逆変換: %d行目: 内包表記は未対応です", lineNo)
+		// 💡 デコレータ
+		if strings.HasPrefix(content, "@") {
+			switch content {
+			case "@staticmethod", "@classmethod":
+				pendingStatic = true
+				continue
+			default:
+				return "", fmt.Errorf("python逆変換: %d行目: デコレータ %s は未対応です（staticmethod/classmethod のみ対応）", lineNo, content)
+			}
+		}
+		// 💡 import: 未使用・型注釈用は落とし、使用されるものは明示エラー
+		if strings.HasPrefix(content, "import ") || strings.HasPrefix(content, "from ") {
+			if err := checkPythonImport(content, src, lineNo); err != nil {
+				return "", err
+			}
+			continue
+		}
+		// 💡 f文字列の書式指定は明示エラー
+		if regexp.MustCompile(`(?:^|[\s(=,])f['"][^'"]*\{[^{}]*[:!][^{}]*\}`).MatchString(content) {
+			return "", fmt.Errorf("python逆変換: %d行目: 書式指定付き f文字列は未対応です", lineNo)
 		}
 		indent := len(trimmedRight) - len(strings.TrimLeft(trimmedRight, " "))
 		if strings.Contains(trimmedRight[:len(trimmedRight)-len(strings.TrimLeft(trimmedRight, " \t"))], "\t") {
@@ -182,15 +211,75 @@ func pythonToUni(src string) (string, error) {
 				out = append(out, strings.Repeat(" ", indent)+"}")
 			}
 		}
+		// 💡 内包表記（代入・return・print 形）をループへ展開する
+		if lines2, ok, err := expandPythonComprehension(content, declared, &compSeq); err != nil {
+			return "", fmt.Errorf("python逆変換: %d行目: %v", lineNo, err)
+		} else if ok {
+			for _, l := range lines2 {
+				out = append(out, strings.Repeat(" ", indent)+l)
+			}
+			pendingStatic = false
+			continue
+		}
 		conv, opens, err := pythonLine(content, declared, lineNo)
 		if err != nil {
 			return "", err
+		}
+		if pendingStatic && strings.HasPrefix(conv, "fn ") {
+			conv = "static " + conv
+		}
+		pendingStatic = false
+		// 💡 クラス直下の代入は静的フィールドとして扱う
+		if len(stack) > 0 && stack[len(stack)-1].kind == "class" && indent == stack[len(stack)-1].parent+4 &&
+			strings.HasPrefix(conv, "let ") {
+			conv = "static " + conv
+			if m := regexp.MustCompile(`^static let\s+(\w+)`).FindStringSubmatch(conv); m != nil {
+				cls := stack[len(stack)-1].name
+				if pyStaticFields[cls] == nil {
+					pyStaticFields[cls] = map[string]bool{}
+				}
+				pyStaticFields[cls][m[1]] = true
+			}
+		}
+		// 💡 __init__ 内の this.x = null はクラス直下の let x へ寄せる
+		// （null 代入でフィールド型が null に固定されるのを防ぐ）
+		if m := regexp.MustCompile(`^this\.(\w+) = null$`).FindStringSubmatch(conv); m != nil {
+			for fi := len(stack) - 1; fi >= 0; fi-- {
+				if stack[fi].kind == "def" && stack[fi].name != "init" {
+					break
+				}
+				if stack[fi].kind == "class" {
+					key := stack[fi].name + "." + m[1]
+					if !pyNullFields[key] {
+						pyNullFields[key] = true
+						pos := stack[fi].outIdx + 1 + pyInserted[stack[fi].outIdx]
+						pyInserted[stack[fi].outIdx]++
+						line := strings.Repeat(" ", stack[fi].parent+4) + "let " + m[1]
+						out = append(out, "")
+						copy(out[pos+1:], out[pos:])
+						out[pos] = line
+					}
+					conv = ""
+					break
+				}
+			}
 		}
 		if conv != "" {
 			out = append(out, strings.Repeat(" ", indent)+conv)
 		}
 		if opens {
-			stack = append(stack, frame{indent: indent + 1, parent: indent})
+			kind := ""
+			className := ""
+			if strings.HasPrefix(conv, "class ") {
+				kind = "class"
+				if m := regexp.MustCompile(`^class\s+(\w+)`).FindStringSubmatch(conv); m != nil {
+					className = m[1]
+				}
+			} else if m := regexp.MustCompile(`^(?:static\s+|async\s+)*fn\s+(\w+)`).FindStringSubmatch(conv); m != nil {
+				kind = "def"
+				className = m[1]
+			}
+			stack = append(stack, frame{indent: indent + 1, parent: indent, kind: kind, name: className, outIdx: len(out) - 1})
 			// 💡 次行のインデントがこの値より大きい間ブロック内とみなすため
 			// 実際の子インデントで上書きする
 			stack[len(stack)-1].indent = indent + 4
@@ -199,6 +288,14 @@ func pythonToUni(src string) (string, error) {
 	for len(stack) > 0 {
 		stack = stack[:len(stack)-1]
 		out = append(out, "}")
+	}
+	// 💡 this.<静的フィールド> は Class.<フィールド> へ寄せる
+	for cls, fields := range pyStaticFields {
+		for field := range fields {
+			for i, line := range out {
+				out[i] = replaceOutsideStrings(line, regexp.MustCompile(`\bthis\.`+field+`\b`), cls+"."+field)
+			}
+		}
 	}
 	// 💡 クラス外の静的フィールド代入 Counter.make = v を
 	// グローバル変数 Counter_make へ寄せ、参照も置き換える
@@ -216,6 +313,172 @@ func pythonToUni(src string) (string, error) {
 		}
 	}
 	return strings.Join(out, "\n") + "\n", nil
+}
+
+// 💡 checkPythonImport は import を判定する。型注釈用のみ落とし、
+// それ以外は UniLang にモジュール機構がないため明示エラーにする
+func checkPythonImport(content, src string, lineNo int) error {
+	if strings.HasPrefix(content, "from typing import") || strings.HasPrefix(content, "import typing") ||
+		strings.HasPrefix(content, "from __future__ import") {
+		return nil
+	}
+	return fmt.Errorf("python逆変換: %d行目: %s は未対応です（UniLangにモジュール機構がなく、対応する組み込みもありません）", lineNo, content)
+}
+
+// 💡 expandPythonComprehension は [expr for v in iter if cond] 等を展開する
+func expandPythonComprehension(content string, declared map[string]bool, seq *int) ([]string, bool, error) {
+	// 💡 対象形: name = [.. for ..] / name = {.. for ..} / return [..] / print([..]) / name = sum(.. for ..)
+	var target, rhs, prefix string
+	if m := regexp.MustCompile(`^(\w+)\s*=\s*(.+)$`).FindStringSubmatch(content); m != nil {
+		target, rhs = m[1], strings.TrimSpace(m[2])
+	} else if strings.HasPrefix(content, "return ") {
+		rhs = strings.TrimSpace(strings.TrimPrefix(content, "return "))
+		prefix = "return "
+	} else if m := regexp.MustCompile(`^print\((.+)\)$`).FindStringSubmatch(content); m != nil {
+		rhs = strings.TrimSpace(m[1])
+		prefix = "print"
+	} else {
+		return nil, false, nil
+	}
+	isSum := false
+	inner := ""
+	kind := ""
+	if strings.HasPrefix(rhs, "sum(") && strings.HasSuffix(rhs, ")") {
+		isSum = true
+		inner = strings.TrimSpace(rhs[4 : len(rhs)-1])
+		kind = "sum"
+	} else if strings.HasPrefix(rhs, "[") && strings.HasSuffix(rhs, "]") {
+		inner = strings.TrimSpace(rhs[1 : len(rhs)-1])
+		kind = "list"
+	} else if strings.HasPrefix(rhs, "{") && strings.HasSuffix(rhs, "}") {
+		inner = strings.TrimSpace(rhs[1 : len(rhs)-1])
+		kind = "dict"
+	} else {
+		return nil, false, nil
+	}
+	// 💡 最上位の " for " で分ける
+	forIdx := -1
+	depth := 0
+	for i := 0; i+5 <= len(inner); i++ {
+		c := inner[i]
+		if c == '"' || c == '\'' {
+			i++
+			for i < len(inner) && inner[i] != c {
+				i++
+			}
+			continue
+		}
+		switch c {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		default:
+			if depth == 0 && strings.HasPrefix(inner[i:], " for ") {
+				forIdx = i
+			}
+		}
+		if forIdx >= 0 {
+			break
+		}
+	}
+	if forIdx < 0 {
+		return nil, false, nil
+	}
+	elemExpr := strings.TrimSpace(inner[:forIdx])
+	rest := strings.TrimSpace(inner[forIdx+5:])
+	m := regexp.MustCompile(`^(\w+)\s+in\s+(.+)$`).FindStringSubmatch(rest)
+	if m == nil {
+		return nil, false, fmt.Errorf("内包表記の形式が未対応です: %s", content)
+	}
+	varName, iterCond := m[1], strings.TrimSpace(m[2])
+	iter, cond := iterCond, ""
+	// 💡 最上位の " if " で条件を分ける
+	depth = 0
+	for i := 0; i+4 <= len(iterCond); i++ {
+		c := iterCond[i]
+		if c == '"' || c == '\'' {
+			i++
+			for i < len(iterCond) && iterCond[i] != c {
+				i++
+			}
+			continue
+		}
+		switch c {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		default:
+			if depth == 0 && strings.HasPrefix(iterCond[i:], " if ") {
+				iter = strings.TrimSpace(iterCond[:i])
+				cond = strings.TrimSpace(iterCond[i+4:])
+				i = len(iterCond)
+			}
+		}
+	}
+	if strings.Contains(iter, " for ") || strings.Contains(cond, " for ") {
+		return nil, false, fmt.Errorf("多重の内包表記は未対応です: %s", content)
+	}
+	*seq++
+	tmp := target
+	var lines []string
+	if prefix != "" {
+		tmp = fmt.Sprintf("__comp%d", *seq)
+	}
+	declared[varName] = true
+	switch kind {
+	case "list":
+		if target != "" && declared[target] {
+			lines = append(lines, tmp+" = []")
+		} else {
+			lines = append(lines, "let "+tmp+" = []")
+			declared[tmp] = true
+		}
+	case "dict":
+		if target != "" && declared[target] {
+			lines = append(lines, tmp+" = {}")
+		} else {
+			lines = append(lines, "let "+tmp+" = {}")
+			declared[tmp] = true
+		}
+	case "sum":
+		if target != "" && declared[target] {
+			lines = append(lines, tmp+" = 0")
+		} else {
+			lines = append(lines, "let "+tmp+" = 0")
+			declared[tmp] = true
+		}
+	}
+	lines = append(lines, "for "+varName+" in "+pythonExpr(iter)+" {")
+	bodyIndent := "    "
+	if cond != "" {
+		lines = append(lines, bodyIndent+"if "+pythonExpr(cond)+" {")
+		bodyIndent = "        "
+	}
+	switch kind {
+	case "list":
+		lines = append(lines, bodyIndent+tmp+" = push("+tmp+", "+pythonExpr(elemExpr)+")")
+	case "dict":
+		kv := strings.SplitN(elemExpr, ":", 2)
+		if len(kv) != 2 {
+			return nil, false, fmt.Errorf("辞書内包表記の形式が未対応です: %s", content)
+		}
+		lines = append(lines, bodyIndent+tmp+"["+pythonExpr(strings.TrimSpace(kv[0]))+"] = "+pythonExpr(strings.TrimSpace(kv[1])))
+	case "sum":
+		lines = append(lines, bodyIndent+tmp+" = "+tmp+" + "+pythonExpr(elemExpr))
+	}
+	if cond != "" {
+		lines = append(lines, "    }")
+	}
+	lines = append(lines, "}")
+	_ = isSum
+	if prefix == "return " {
+		lines = append(lines, "return "+tmp)
+	} else if prefix == "print" {
+		lines = append(lines, "print("+tmp+")")
+	}
+	return lines, true, nil
 }
 
 // 💡 pythonPushExpr は fs + [x] 形式を push(fs, x) へ戻す
@@ -237,8 +500,107 @@ func pythonPushExpr(s string) string {
 	return s
 }
 
+// 💡 convertPythonFStrings は f'hi {n}' 形式を連結式へ変換する。
+// 書式指定付きは呼び出し側で明示エラーにする
+func convertPythonFStrings(s string) string {
+	var out strings.Builder
+	i := 0
+	for i < len(s) {
+		if (s[i] == 'f' || s[i] == 'F') && i+1 < len(s) && (s[i+1] == '\'' || s[i+1] == '"') &&
+			(i == 0 || !(isIdentStart(s[i-1]) || (s[i-1] >= '0' && s[i-1] <= '9'))) {
+			quote := s[i+1]
+			j := i + 2
+			var parts []string
+			litStart := j
+			flush := func(upto int) {
+				if upto > litStart {
+					lit := strings.ReplaceAll(strings.ReplaceAll(s[litStart:upto], "{{", "{"), "}}", "}")
+					parts = append(parts, strconv.Quote(lit))
+				}
+			}
+			ok := true
+			for j < len(s) && s[j] != quote {
+				if s[j] == '\\' {
+					j += 2
+					continue
+				}
+				if s[j] == '{' {
+					if j+1 < len(s) && s[j+1] == '{' {
+						j += 2
+						continue
+					}
+					flush(j)
+					end := matchingClose(s, j)
+					if end < 0 {
+						ok = false
+						break
+					}
+					inner := s[j+1 : end]
+					// 💡 変換指定 !r / 書式指定 :... は呼び出し側で弾く
+					parts = append(parts, "str("+pythonExpr(inner)+")")
+					j = end + 1
+					litStart = j
+					continue
+				}
+				if s[j] == '}' && j+1 < len(s) && s[j+1] == '}' {
+					j += 2
+					continue
+				}
+				j++
+			}
+			if !ok || j >= len(s) {
+				out.WriteString(s[i:])
+				return out.String()
+			}
+			flush(j)
+			if len(parts) == 0 {
+				out.WriteString(strconv.Quote(""))
+			} else if len(parts) == 1 {
+				out.WriteString(parts[0])
+			} else {
+				out.WriteString("(" + strings.Join(parts, " + ") + ")")
+			}
+			i = j + 1
+			continue
+		}
+		if s[i] == '"' || s[i] == '\'' {
+			j := i + 1
+			for j < len(s) && s[j] != s[i] {
+				if s[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			out.WriteString(s[i:j])
+			i = j
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
 func pythonExpr(s string) string {
+	s = convertPythonFStrings(s)
 	s = pythonPushExpr(s)
+	// 💡 list(range(n)) → range(n)
+	for {
+		idx := strings.Index(s, "list(range(")
+		if idx < 0 {
+			break
+		}
+		open := idx + len("list")
+		end := matchingClose(s, open)
+		if end < 0 {
+			break
+		}
+		s = s[:idx] + s[open+1:end] + s[end+1:]
+	}
+	s = replaceOutsideStrings(s, regexp.MustCompile(`\basyncio\.run\(`), "await (")
 	s = replaceOutsideStrings(s, wordRe("True"), "true")
 	s = replaceOutsideStrings(s, wordRe("False"), "false")
 	s = replaceOutsideStrings(s, wordRe("None"), "null")
@@ -378,6 +740,104 @@ func pythonLine(content string, declared map[string]bool, lineNo int) (string, b
 	}
 }
 
+// 💡 convertJSMathTrunc は Math.trunc(Number(x)) / Math.trunc(x) を int(x) へ変換する
+func convertJSMathTrunc(s string) string {
+	for _, needle := range []string{"Math.trunc(", "Math.floor("} {
+		for {
+			idx := strings.Index(s, needle)
+			if idx < 0 {
+				break
+			}
+			open := idx + len(needle) - 1
+			end := matchingClose(s, open)
+			if end < 0 {
+				break
+			}
+			inner := strings.TrimSpace(s[open+1 : end])
+			if strings.HasPrefix(inner, "Number(") && strings.HasSuffix(inner, ")") &&
+				matchingClose(inner, len("Number")) == len(inner)-1 {
+				inner = inner[len("Number(") : len(inner)-1]
+			}
+			s = s[:idx] + "int(" + inner + ")" + s[end+1:]
+		}
+	}
+	return s
+}
+
+// 💡 convertJSTemplates は `hi ${n}` 形式を連結式へ変換する
+func convertJSTemplates(s string) (string, error) {
+	var out strings.Builder
+	i := 0
+	for i < len(s) {
+		if s[i] == '"' || s[i] == '\'' {
+			j := i + 1
+			for j < len(s) && s[j] != s[i] {
+				if s[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			out.WriteString(s[i:j])
+			i = j
+			continue
+		}
+		if s[i] == '`' {
+			j := i + 1
+			var parts []string
+			litStart := j
+			flush := func(upto int) {
+				if upto > litStart {
+					lit := s[litStart:upto]
+					lit = strings.ReplaceAll(lit, "\\`", "`")
+					lit = strings.ReplaceAll(lit, "\\$", "$")
+					parts = append(parts, strconv.Quote(lit))
+				}
+			}
+			for j < len(s) && s[j] != '`' {
+				if s[j] == '\\' {
+					j += 2
+					continue
+				}
+				if s[j] == '$' && j+1 < len(s) && s[j+1] == '{' {
+					flush(j)
+					end := matchingClose(s, j+1)
+					if end < 0 {
+						return "", fmt.Errorf("javascript逆変換: テンプレートリテラルが閉じていません")
+					}
+					inner, err := convertJSTemplates(s[j+2 : end])
+					if err != nil {
+						return "", err
+					}
+					parts = append(parts, "str("+inner+")")
+					j = end + 1
+					litStart = j
+					continue
+				}
+				j++
+			}
+			if j >= len(s) {
+				return "", fmt.Errorf("javascript逆変換: テンプレートリテラルが閉じていません")
+			}
+			flush(j)
+			if len(parts) == 0 {
+				out.WriteString(strconv.Quote(""))
+			} else if len(parts) == 1 {
+				out.WriteString(parts[0])
+			} else {
+				out.WriteString("(" + strings.Join(parts, " + ") + ")")
+			}
+			i = j + 1
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String(), nil
+}
+
 // 📌 JavaScript 部分集合
 func jsToUni(src string) (string, error) {
 	// 💡 生成コードの async IIFE 外枠を外す
@@ -392,8 +852,13 @@ func jsToUni(src string) (string, error) {
 		}
 		src = strings.Join(kept, "\n")
 	}
-	if strings.Contains(src, "`") {
-		return "", fmt.Errorf("javascript逆変換: テンプレートリテラルは未対応です")
+	// 💡 テンプレートリテラルを連結式へ変換する
+	{
+		converted, err := convertJSTemplates(src)
+		if err != nil {
+			return "", err
+		}
+		src = converted
 	}
 
 	var out []string
@@ -402,6 +867,8 @@ func jsToUni(src string) (string, error) {
 	inClass := 0
 	switchDepth := -1
 	armOpen := false
+	armHasBody := false
+	armVals := ""
 	classDepth := 0
 	for idx, raw := range strings.Split(src, "\n") {
 		lineNo := idx + 1
@@ -409,10 +876,18 @@ func jsToUni(src string) (string, error) {
 		if content == "" || strings.HasPrefix(content, "//") {
 			continue
 		}
-		for _, u := range []string{"import ", "export ", "do {"} {
-			if strings.HasPrefix(content, u) {
-				return "", fmt.Errorf("javascript逆変換: %d行目: %q は未対応です", lineNo, strings.TrimSpace(u))
+		if strings.HasPrefix(content, "import ") || strings.HasPrefix(content, "export ") {
+			// 💡 型のみの import/export は落とす
+			if strings.HasPrefix(content, "import type ") || strings.HasPrefix(content, "export type ") {
+				continue
 			}
+			return "", fmt.Errorf("javascript逆変換: %d行目: %s は未対応です（UniLangにモジュール機構がありません）", lineNo, content)
+		}
+		if strings.Contains(content, "require(") {
+			return "", fmt.Errorf("javascript逆変換: %d行目: require は未対応です（UniLangにモジュール機構がありません）: %s", lineNo, content)
+		}
+		if strings.HasPrefix(content, "do {") {
+			return "", fmt.Errorf("javascript逆変換: %d行目: do-while は未対応です", lineNo)
 		}
 		indent := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
 		if skipDepth >= 0 {
@@ -438,6 +913,8 @@ func jsToUni(src string) (string, error) {
 		}
 		s = replaceOutsideStrings(s, regexp.MustCompile(`\bconsole\.log\(`), "print(")
 		s = replaceOutsideStrings(s, regexp.MustCompile(`\buni_str\(`), "str(")
+		s = replaceOutsideStrings(s, regexp.MustCompile(`\bString\(`), "str(")
+		s = convertJSMathTrunc(s)
 		s = replaceOutsideStrings(s, regexp.MustCompile(`\((\w+)\)\.length\b`), "len($1)")
 		s = replaceOutsideStrings(s, regexp.MustCompile(`(\w+)\.length\b`), "len($1)")
 		s = replaceOutsideStrings(s, regexp.MustCompile(`===`), "==")
@@ -449,46 +926,119 @@ func jsToUni(src string) (string, error) {
 		s = regexp.MustCompile(`^async\s+function\s+`).ReplaceAllString(s, "async fn ")
 		s = regexp.MustCompile(`^function\s+`).ReplaceAllString(s, "fn ")
 		// 💡 for-of
-		if m := regexp.MustCompile(`^for\s*\(\s*(?:let|const|var)\s+(\w+)\s+of\s+([^)]+)\)\s*\{(.*)$`).FindStringSubmatch(s); m != nil {
-			s = "for " + m[1] + " in " + strings.TrimSpace(m[2]) + " {" + m[3]
+		if m := regexp.MustCompile(`^for\s*\(\s*(?:let|const|var)\s+(\w+)\s+of\s+(.+)\)\s*\{(.*)$`).FindStringSubmatch(s); m != nil {
+			iter := strings.TrimSpace(m[2])
+			if am := regexp.MustCompile(`^Array\.from\(\{length:\s*(.+)\},\s*\(_.*,\s*\w+\)\s*=>\s*\w+\)$`).FindStringSubmatch(iter); am != nil {
+				iter = "range(" + strings.TrimSpace(am[1]) + ")"
+			}
+			s = "for " + m[1] + " in " + iter + " {" + m[3]
 		}
 		// 💡 catch (e) → catch e
 		s = regexp.MustCompile(`catch\s*\(\s*(\w+)\s*\)`).ReplaceAllString(s, "catch $1")
 		// 💡 クラス内フィールド宣言 name = value;
 		if inClass > 0 && classDepth == 1 {
-			if m := regexp.MustCompile(`^(?:static\s+)?(\w+)\s*=\s*(.+);$`).FindStringSubmatch(content); m != nil {
-				out = append(out, indent+"let "+m[1]+" = "+m[2])
+			if m := regexp.MustCompile(`^(static\s+)?(#?\w+)\s*=\s*(.+);$`).FindStringSubmatch(content); m != nil {
+				prefix := "let "
+				if m[1] != "" {
+					prefix = "static let "
+				}
+				name := m[2]
+				if strings.HasPrefix(name, "#") {
+					prefix = "private " + prefix
+					name = name[1:]
+				}
+				val := strings.TrimSpace(m[3])
+				if val == "null" || val == "undefined" {
+					if m[1] != "" {
+						out = append(out, indent+prefix+name+" = null")
+					} else {
+						out = append(out, indent+prefix+name)
+					}
+				} else {
+					out = append(out, indent+prefix+name+" = "+val)
+				}
 				continue
 			}
-			if m := regexp.MustCompile(`^(?:static\s+)?(\w+);$`).FindStringSubmatch(content); m != nil {
-				out = append(out, indent+"let "+m[1])
+			if m := regexp.MustCompile(`^(static\s+)?(#?\w+);$`).FindStringSubmatch(content); m != nil {
+				prefix := "let "
+				if m[1] != "" {
+					prefix = "static let "
+				}
+				name := m[2]
+				if strings.HasPrefix(name, "#") {
+					prefix = "private " + prefix
+					name = name[1:]
+				}
+				if m[1] != "" {
+					out = append(out, indent+prefix+name+" = null")
+				} else {
+					out = append(out, indent+prefix+name)
+				}
 				continue
 			}
 		}
 		// 💡 クラス内メソッド
 		if inClass > 0 {
-			if m := regexp.MustCompile(`^(async\s+)?(\w+)\s*\(([^)]*)\)\s*\{(.*)\}$`).FindStringSubmatch(s); m != nil && strings.TrimSpace(m[4]) != "" {
-				name := m[2]
+			if m := regexp.MustCompile(`^(static\s+)?(async\s+)?(?:get\s+|set\s+)?(#?\w+)\s*\(([^)]*)\)\s*\{(.*)\}$`).FindStringSubmatch(s); m != nil && strings.TrimSpace(m[5]) != "" {
+				name := m[3]
 				if name == "constructor" {
 					name = "init"
 				}
 				prefix := "fn "
-				if m[1] != "" {
+				if m[2] != "" {
 					prefix = "async fn "
 				}
-				body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[4]), ";"))
-				s = prefix + name + "(" + m[3] + ") { " + body + " }"
-			} else if m := regexp.MustCompile(`^(async\s+)?(\w+)\s*\(([^)]*)\)\s*\{$`).FindStringSubmatch(s); m != nil {
-				name := m[2]
+				if m[1] != "" {
+					prefix = "static " + prefix
+				}
+				if strings.HasPrefix(name, "#") {
+					prefix = "private " + prefix
+					name = name[1:]
+				}
+				body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[5]), ";"))
+				s = prefix + name + "(" + m[4] + ") { " + body + " }"
+			} else if m := regexp.MustCompile(`^(static\s+)?(async\s+)?(?:get\s+|set\s+)?(#?\w+)\s*\(([^)]*)\)\s*\{$`).FindStringSubmatch(s); m != nil {
+				name := m[3]
 				if name == "constructor" {
 					name = "init"
 				}
 				prefix := "fn "
-				if m[1] != "" {
+				if m[2] != "" {
 					prefix = "async fn "
 				}
-				s = prefix + name + "(" + m[3] + ") {"
+				if m[1] != "" {
+					prefix = "static " + prefix
+				}
+				if strings.HasPrefix(name, "#") {
+					prefix = "private " + prefix
+					name = name[1:]
+				}
+				s = prefix + name + "(" + m[4] + ") {"
 			}
+		}
+		// 💡 this.#field → this.field
+		s = replaceOutsideStrings(s, regexp.MustCompile(`\bthis\.#(\w+)`), "this.$1")
+		// 💡 map/filter 代入をループへ展開する
+		if m := regexp.MustCompile(`^(?:let|const|var)\s+(\w+)\s*=\s*(.+?)\.(map|filter)\s*\(\s*(?:\((\w+)\)|(\w+))\s*=>\s*(.+)\)\s*;?$`).FindStringSubmatch(content); m != nil {
+			param := m[4]
+			if param == "" {
+				param = m[5]
+			}
+			body := strings.TrimSuffix(strings.TrimSpace(m[6]), ";")
+			recv := strings.TrimSpace(m[2])
+			// 💡 レシーバ側の簡易変換
+			recv = replaceOutsideStrings(recv, regexp.MustCompile(`\bString\(`), "str(")
+			out = append(out, indent+"let "+m[1]+" = []")
+			out = append(out, indent+"for "+param+" in "+recv+" {")
+			if m[3] == "map" {
+				out = append(out, indent+"    "+m[1]+" = push("+m[1]+", "+body+")")
+			} else {
+				out = append(out, indent+"    if "+body+" {")
+				out = append(out, indent+"        "+m[1]+" = push("+m[1]+", "+param+")")
+				out = append(out, indent+"    }")
+			}
+			out = append(out, indent+"}")
+			continue
 		}
 		// 💡 アロー関数代入 → 名前付き関数
 		if m := regexp.MustCompile(`^(?:let|const|var)\s+(\w+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>\s*(.+)$`).FindStringSubmatch(content); m != nil {
@@ -501,30 +1051,48 @@ func jsToUni(src string) (string, error) {
 			out = append(out, indent+s)
 			continue
 		}
-		// 💡 switch/case/default
+		// 💡 switch/case/default（fallthrough は複数値 case へ寄せる）
 		if m := regexp.MustCompile(`^switch\s*\((.+)\)\s*\{$`).FindStringSubmatch(s); m != nil {
 			switchDepth = 0
+			armOpen = false
+			armHasBody = false
 			s = "switch " + m[1] + " {"
 		} else if switchDepth >= 0 {
 			if m := regexp.MustCompile(`^case\s+(.+):$`).FindStringSubmatch(s); m != nil {
+				if armOpen && !armHasBody && armVals != "" {
+					// 💡 空の fallthrough arm を統合する
+					armVals = armVals + ", " + strings.TrimSpace(m[1])
+					out[len(out)-1] = indent + "case " + armVals + " {"
+					continue
+				}
 				if armOpen {
 					out = append(out, indent+"}")
 				}
-				s = "case " + m[1] + " {"
+				armVals = strings.TrimSpace(m[1])
+				s = "case " + armVals + " {"
 				armOpen = true
+				armHasBody = false
 			} else if s == "default:" {
 				if armOpen {
 					out = append(out, indent+"}")
 				}
+				armVals = ""
 				s = "default {"
 				armOpen = true
+				armHasBody = false
 			} else if s == "}" && switchDepth == 0 {
 				if armOpen {
 					out = append(out, indent+"}")
 					armOpen = false
 				}
 				switchDepth = -1
+			} else if (s == "break;" || s == "break") && switchDepth == 0 && armOpen {
+				// 💡 switch を抜けるだけの break は落とす
+				continue
 			} else {
+				if armOpen {
+					armHasBody = true
+				}
 				switchDepth += strings.Count(s, "{") - strings.Count(s, "}")
 			}
 		}
@@ -661,12 +1229,26 @@ func goToUni(src string) (string, error) {
 			continue
 		}
 		if strings.HasPrefix(content, "import ") {
+			// 💡 fmt 以外の import は、使用されていれば明示エラー
+			if m := regexp.MustCompile(`^import\s+(?:(\w+)\s+)?"([\w./]+)"`).FindStringSubmatch(content); m != nil {
+				pkg := m[1]
+				if pkg == "" {
+					parts := strings.Split(m[2], "/")
+					pkg = parts[len(parts)-1]
+				}
+				if pkg != "fmt" && regexp.MustCompile(`\b`+regexp.QuoteMeta(pkg)+`\.`).MatchString(src) {
+					return "", fmt.Errorf("go逆変換: %d行目: import %q は未対応です（UniLangにモジュール機構がなく、%s に対応する組み込みもありません）", lineNo, m[2], pkg)
+				}
+			}
 			continue
 		}
 		for _, u := range []string{"go ", "defer ", "select", "chan "} {
 			if strings.HasPrefix(content, u) {
-				return "", fmt.Errorf("go逆変換: %d行目: %q は未対応です", lineNo, strings.TrimSpace(u))
+				return "", fmt.Errorf("go逆変換: %d行目: %q は未対応です（UniLangに goroutine/channel 相当の並行実行機構がありません）", lineNo, strings.TrimSpace(u))
 			}
+		}
+		if strings.Contains(content, "make(chan") || strings.Contains(content, "<-") {
+			return "", fmt.Errorf("go逆変換: %d行目: channel は未対応です（UniLangに goroutine/channel 相当の並行実行機構がありません）: %s", lineNo, content)
 		}
 		opens := strings.Count(content, "{") - strings.Count(content, "}")
 		// 💡 func main の外枠を外す
@@ -844,7 +1426,17 @@ func goToUni(src string) (string, error) {
 // 💡 goPrescanGenerated は生成Goコードのヘルパー除去と try 形への並べ替えを行う
 
 // 💡 rewriteGoHelperCalls は生成Goヘルパー呼び出しを UniLang 式へ戻す
+type goRevCtx struct {
+	dispatch map[string]string
+	varClass map[string]string
+	curClass string
+}
+
 func rewriteGoHelperCalls(s string) string {
+	return rewriteGoHelperCallsCtx(s, &goRevCtx{dispatch: map[string]string{}, varClass: map[string]string{}})
+}
+
+func rewriteGoHelperCallsCtx(s string, ctx *goRevCtx) string {
 	ops := map[string]string{
 		"uniAdd": "+", "uniSub": "-", "uniMul": "*", "uniDiv": "/", "uniMod": "%",
 		"uniEq": "==", "uniNe": "!=", "uniLt": "<", "uniLe": "<=", "uniGt": ">", "uniGe": ">=",
@@ -869,7 +1461,7 @@ func rewriteGoHelperCalls(s string) string {
 			continue
 		}
 		matched := false
-		for _, name := range []string{"uniCheckType", "uniAwait", "uniSetIndex", "uniCallMethod", "uniTruthy", "uniIndex", "uniPrint", "uniList", "uniLen", "uniStr", "uniInt", "uniNot", "uniAdd", "uniSub", "uniMul", "uniDiv", "uniMod", "uniEq", "uniNe", "uniLt", "uniLe", "uniGt", "uniGe", "uniAnd", "uniOr", "append"} {
+		for _, name := range []string{"uniCheckType", "uniAwait", "uniSetIndex", "uniCallMember", "uniCallMethod", "uniTruthy", "uniIndex", "uniPrint", "uniList", "uniRange", "uniPush", "uniNeg", "uniLen", "uniStr", "uniInt", "uniNot", "uniAdd", "uniSub", "uniMul", "uniDiv", "uniMod", "uniEq", "uniNe", "uniLt", "uniLe", "uniGt", "uniGe", "uniAnd", "uniOr", "append"} {
 			if !strings.HasPrefix(s[i:], name+"(") {
 				continue
 			}
@@ -909,7 +1501,7 @@ func rewriteGoHelperCalls(s string) string {
 			var args []string
 			if strings.TrimSpace(inner) != "" {
 				for _, a := range splitTop(inner, ',') {
-					args = append(args, rewriteGoHelperCalls(strings.TrimSpace(a)))
+					args = append(args, rewriteGoHelperCallsCtx(strings.TrimSpace(a), ctx))
 				}
 			}
 			switch {
@@ -918,7 +1510,90 @@ func rewriteGoHelperCalls(s string) string {
 			case name == "uniAwait" && len(args) == 1:
 				out.WriteString("(await " + args[0] + ")")
 			case name == "uniCheckType" && len(args) >= 1:
-				out.WriteString("uniCheckType(" + strings.Join(args, ", ") + ")")
+				// 💡 lowering 先のクラス型検査は辞書表現では通らないため外す
+				stripped := false
+				if len(args) >= 2 {
+					want := strings.Trim(strings.TrimSpace(args[1]), "\"")
+					base := want
+					if i := strings.Index(base, "<"); i >= 0 {
+						base = base[:i]
+					}
+					switch base {
+					case "", "unknown", "any", "int", "float", "string", "bool", "null", "void", "list", "dict":
+					default:
+						for key := range ctx.dispatch {
+							if strings.HasPrefix(key, base+".") {
+								stripped = true
+							}
+						}
+					}
+				}
+				if stripped {
+					out.WriteString(args[0])
+				} else {
+					out.WriteString("uniCheckType(" + strings.Join(args, ", ") + ")")
+				}
+			case (name == "uniCallMethod" || name == "uniCallMember") && len(args) >= 2:
+				obj := strings.TrimSpace(args[0])
+				method := strings.Trim(strings.TrimSpace(args[1]), "\"")
+				rest := args[2:]
+				if name == "uniCallMember" && len(rest) == 1 {
+					a := strings.TrimSpace(rest[0])
+					a = strings.TrimPrefix(a, "[]any")
+					if strings.HasPrefix(a, "{") && strings.HasSuffix(a, "}") {
+						inner := strings.TrimSpace(a[1 : len(a)-1])
+						if inner == "" {
+							rest = nil
+						} else {
+							rest = splitTop(inner, ',')
+						}
+					} else if strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]") {
+						inner := strings.TrimSpace(a[1 : len(a)-1])
+						if inner == "" {
+							rest = nil
+						} else {
+							rest = splitTop(inner, ',')
+						}
+					}
+				}
+				fnName := ""
+				if m := regexp.MustCompile(`^([A-Z]\w*)\s*\(`).FindStringSubmatch(obj); m != nil {
+					fnName = ctx.dispatch[m[1]+"."+method]
+				}
+				if fnName == "" {
+					if cls, ok := ctx.varClass[obj]; ok {
+						fnName = ctx.dispatch[cls+"."+method]
+					}
+				}
+				if fnName == "" && (obj == "_this" || obj == "this" || obj == "__uniObj") && ctx.curClass != "" {
+					fnName = ctx.dispatch[ctx.curClass+"."+method]
+				}
+				if fnName == "" {
+					// 💡 一意な候補があれば使う
+					var cands []string
+					for key, fn := range ctx.dispatch {
+						if strings.HasSuffix(key, "."+method) {
+							cands = append(cands, fn)
+						}
+					}
+					if len(cands) == 1 {
+						fnName = cands[0]
+					}
+				}
+				if fnName != "" {
+					all := append([]string{obj}, rest...)
+					out.WriteString(fnName + "(" + strings.Join(all, ", ") + ")")
+				} else if obj == "__uniObj" {
+					out.WriteString(obj + "." + method + "(" + strings.Join(rest, ", ") + ")")
+				} else {
+					out.WriteString("uniCallMember(" + obj + ", \"" + method + "\", []any{" + strings.Join(rest, ", ") + "})")
+				}
+			case name == "uniNeg" && len(args) == 1:
+				out.WriteString("(-" + args[0] + ")")
+			case name == "uniRange" && len(args) == 1:
+				out.WriteString("range(" + args[0] + ")")
+			case name == "uniPush" && len(args) == 2:
+				out.WriteString("push(" + args[0] + ", " + args[1] + ")")
 			case name == "uniTruthy" && len(args) == 1:
 				out.WriteString(args[0])
 			case name == "uniNot" && len(args) == 1:
@@ -992,7 +1667,44 @@ func goPrescanGeneratedOnce(src string) string {
 	dispatch := map[string]string{}
 	for _, t := range trimmed {
 		if m := regexp.MustCompile(`^case\s+"(\w+)\.(\w+)":`).FindStringSubmatch(t); m != nil {
-			dispatch[m[2]] = m[1] + "_" + m[2]
+			dispatch[m[1]+"."+m[2]] = m[1] + "_" + m[2]
+		}
+	}
+	// 💡 変数のクラスと静的変数の初期化子を集める
+	varClass := map[string]string{}
+	declNullLine := map[string]int{}
+	for i, t := range trimmed {
+		if m := regexp.MustCompile(`^(?:var\s+)?(\w+)(?:\s+[\w\[\]<>., ]+?)?\s*(?::=|=)\s*(?:uniCheckType\()?([A-Z]\w*)\s*\(`).FindStringSubmatch(t); m != nil {
+			varClass[m[1]] = m[2]
+		}
+		if m := regexp.MustCompile(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+)?$`).FindStringSubmatch(t); m != nil && !strings.Contains(t, "=") {
+			declNullLine[m[1]] = i
+		}
+	}
+	// 💡 var X any + main 内 X = リテラル を初期化子へ寄せる
+	{
+		depth := 0
+		inMain := false
+		mainDepth := -1
+		literal := regexp.MustCompile(`^(-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|true|false|nil)$`)
+		for i, t := range trimmed {
+			if regexp.MustCompile(`^func\s+main\s*\(\s*\)\s*\{$`).MatchString(t) {
+				inMain = true
+				mainDepth = depth
+			}
+			if inMain && depth == mainDepth+1 {
+				if m := regexp.MustCompile(`^(\w+)\s*=\s*(.+)$`).FindStringSubmatch(t); m != nil {
+					if declIdx, ok := declNullLine[m[1]]; ok && literal.MatchString(strings.TrimSpace(m[2])) {
+						rewrite[declIdx] = strings.TrimSpace(lines[declIdx]) + " = " + strings.TrimSpace(m[2])
+						skip[i] = true
+						delete(declNullLine, m[1])
+					}
+				}
+			}
+			depth += strings.Count(t, "{") - strings.Count(t, "}")
+			if inMain && depth <= mainDepth {
+				inMain = false
+			}
 		}
 	}
 	for i, t := range trimmed {
@@ -1077,21 +1789,34 @@ func goPrescanGeneratedOnce(src string) string {
 		}
 	}
 	var out []string
+	curClass := ""
 	for i, l := range lines {
 		if skip[i] {
 			continue
 		}
+		if m := regexp.MustCompile(`^func\s+(\w+)\s*\(`).FindStringSubmatch(trimmed[i]); m != nil {
+			curClass = ""
+			if j := strings.Index(m[1], "_"); j > 0 {
+				if _, ok := dispatch[m[1][:j]+"."+m[1][j+1:]]; ok {
+					curClass = m[1][:j]
+				}
+			}
+		}
 		if r, ok := rewrite[i]; ok {
 			l = r
 		}
-		l = rewriteGoHelperCalls(l)
+		if !regexp.MustCompile(`^func\s+uni\w+\s*\(`).MatchString(trimmed[i]) {
+			l = rewriteGoHelperCallsCtx(l, &goRevCtx{dispatch: dispatch, varClass: varClass, curClass: curClass})
+		}
 		// 💡 生成ヘルパー呼び出しの書き戻し（行単位・単純形）
 		for {
 			prev := l
 			l = regexp.MustCompile(`uniCallMethod\((\w+),\s*"(\w+)"\)`).ReplaceAllStringFunc(l, func(m string) string {
 				mm := regexp.MustCompile(`uniCallMethod\((\w+),\s*"(\w+)"\)`).FindStringSubmatch(m)
-				if fn, ok := dispatch[mm[2]]; ok {
-					return fn + "(" + mm[1] + ")"
+				if cls, ok := varClass[mm[1]]; ok {
+					if fn, ok := dispatch[cls+"."+mm[2]]; ok {
+						return fn + "(" + mm[1] + ")"
+					}
 				}
 				return mm[1] + "." + mm[2] + "()"
 			})

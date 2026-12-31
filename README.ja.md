@@ -92,7 +92,11 @@ print(total(scores))
 ## 未対応範囲
 
 - 逆変換は全13言語の部分集合に対応し、範囲外の構文は明示エラーで
-  停止します。
+  停止します。import/require、goroutine/channel、スレッド生成は、
+  UniLangにモジュール機構やgoroutine/channel相当の並行実行機構が
+  ないため明示エラーです。Python内包表記、JavaScriptテンプレート
+  リテラルやmap/filter代入形など、意味を保てる手書き構文は
+  ループ・連結式へ展開します。
 - 非同期生成は全13ターゲット対応です（`async fn init` はlowering系
   9ターゲットで明示エラー）。ジェネリクスは静的型検査に加え、
   型引数に対する実行時検査も行います。静的型付けターゲットでは

@@ -379,3 +379,91 @@ fin-break
         assert!(!run_src(bad).status.success(), "検査エラーになるはず: {}", bad);
     }
 }
+
+#[test]
+fn reverse_round_trip_all_targets() {
+    let cases: [(&str, &str); 10] = [
+        ("hello", "let scores = [80, 90, 100]\nfn total(xs) { let s = 0\nfor x in xs { s = s + x }\nreturn s }\nprint(total(scores))\nprint(\"n=\" + str(len(scores)))\n"),
+        ("match_multi", "let x = 2\nmatch x {\n 2, 3 => { print(\"a\") }\n _ => { print(\"b\") }\n}\nlet y = 5\nswitch y {\n case 1, 2 { print(\"low\") }\n case 5, 6 { print(\"mid\") }\n default { print(\"other\") }\n}\n"),
+        ("fields", "class A {\n private let secret: int = 40\n static let count: int = 0\n let x = 1\n let note\n fn reveal() { return this.secret }\n fn get() { return this.x }\n}\nclass B extends A {\n let y = this.x + 1\n}\nlet b = B()\nprint(b.get())\nprint(b.y)\nprint(b.note)\nprint(b.reveal())\nprint(A.count)\n"),
+        ("class_basic", "class Point {\n let x\n let y\n fn init(a, b) { this.x = a\n this.y = b }\n fn sum() { return this.x + this.y }\n}\nlet p = Point(3, 4)\nprint(p.sum())\np.x = 10\nprint(p.x)\n"),
+        ("inherit", "class Animal {\n fn init(name) { this.name = name }\n fn speak() { return this.name + \" speaks\" }\n}\nclass Dog extends Animal {\n fn speak() { return super.speak() + \" (wan)\" }\n}\nprint(Dog(\"Pochi\").speak())\n"),
+        ("generics", "fn id<T>(x: T): T { return x }\nclass Box<T> {\n let v\n fn init(x: T) { this.v = x }\n fn get(): T { return this.v }\n}\nprint(id<int>(42))\nprint(Box<string>(\"hi\").get())\n"),
+        ("static_private", "class A { fn hello() { return \"A\" } }\nclass C extends A {\n static let count: int = 0\n private fn secret() { return 42 }\n static fn make() { C.count = C.count + 1\n return C.count }\n fn reveal() { return this.secret() }\n}\nprint(C.make())\nprint(C.make())\nprint(C().hello())\nprint(C().reveal())\n"),
+        ("multi_inherit", "class A { fn hello() { return \"A\" } }\nclass B { fn world() { return \"B\" } }\nclass C extends A, B {\n fn both() { return this.hello() + this.world() }\n}\nprint(C().both())\n"),
+        ("arith", "print(7 + 2)\nprint(7 - 2)\nprint(7 * 2)\nprint(7 / 2)\nprint(7 % 3)\nprint(-5)\nprint(1.5 + 2.25)\nprint(\"a\" + \"b\")\nprint(str(42))\nprint(int(\"7\") + 1)\n"),
+        ("for_range", "for i in range(3) { print(i) }\nlet xs = [10, 20]\nfor x in xs { print(x) }\n"),
+    ];
+    for (name, src) in cases {
+        let want = stdout(&run_src(src));
+        let mut f = tempfile_path();
+        f.write_all(src.as_bytes()).unwrap();
+        let path = f.path().to_string_lossy().to_string();
+        for target in ["python","javascript","typescript","go","ruby","php","rust","java","csharp","kotlin","swift","c","cpp"] {
+            let gen = run_cli(&["convert","--to",target,&path]);
+            assert!(gen.status.success(), "{}/{}生成: {}", name, target, String::from_utf8_lossy(&gen.stderr));
+            let mut gf = tempfile_path();
+            gf.write_all(&gen.stdout).unwrap();
+            let gpath = gf.path().to_string_lossy().to_string();
+            let rev = run_cli(&["convert","--from",target,&gpath]);
+            assert!(rev.status.success(), "{}/{}逆変換: {}", name, target, String::from_utf8_lossy(&rev.stderr));
+            assert!(!stdout(&rev).contains("uniTruthy"), "{}/{}: uniTruthy残留", name, target);
+            let rerun = run_src(&stdout(&rev));
+            assert!(rerun.status.success(), "{}/{}往復実行: {}", name, target, String::from_utf8_lossy(&rerun.stderr));
+            assert_eq!(stdout(&rerun), want, "{}/{}往復不一致", name, target);
+        }
+    }
+}
+
+#[test]
+fn reverse_handwritten_expansion() {
+    let cases: [(&str,&str,&str); 18] = [
+        ("python","xs = [x * 2 for x in [1, 2, 3]]\nprint(xs)\n","[2, 4, 6]\n"),
+        ("python","xs = [x for x in [1, 2, 3] if x > 1]\nprint(xs)\n","[2, 3]\n"),
+        ("python","d = {x: x * 2 for x in [1, 2]}\nprint(d)\n","{1: 2, 2: 4}\n"),
+        ("python","s = sum(x for x in [1, 2, 3])\nprint(s)\n","6\n"),
+        ("python","n = 'mabu'\nprint(f'hi {n} {1 + 2}')\n","hi mabu 3\n"),
+        ("python","class C:\n    count = 0\n    @staticmethod\n    def make():\n        C.count = C.count + 1\n        return C.count\nprint(C.make())\nprint(C.make())\n","1\n2\n"),
+        ("python","for i in list(range(3)):\n    print(i)\n","0\n1\n2\n"),
+        ("javascript","let xs = [1, 2, 3].map(x => x * 2);\nconsole.log(xs);\n","[2, 4, 6]\n"),
+        ("javascript","let xs = [1, 2, 3].filter(x => x > 1);\nconsole.log(xs);\n","[2, 3]\n"),
+        ("javascript","let n = 'mabu';\nconsole.log(`hi ${n} ${1 + 2}`);\n","hi mabu 3\n"),
+        ("javascript","class C {\n  static make() {\n    C.count = C.count + 1;\n    return C.count;\n  }\n}\nC.count = 0;\nconsole.log(C.make());\nconsole.log(C.make());\n","1\n2\n"),
+        ("javascript","let x = 2;\nswitch (x) {\n  case 2:\n  case 3:\n    console.log('a');\n    break;\n  default:\n    console.log('b');\n}\n","a\n"),
+        ("javascript","for (let i of Array.from({length: 3}, (_, i) => i)) {\n  console.log(i);\n}\n","0\n1\n2\n"),
+        ("typescript","class A {\n  x = 1;\n  name = 'mabu';\n  static count: any;\n  get() { return this.x; }\n}\nA.count = 0;\nconsole.log(new A().get());\nconsole.log(new A().name);\nconsole.log(A.count);\n","1\nmabu\n0\n"),
+        ("php","<?php\nclass A {\n  public $x = 1;\n  public static $count = 0;\n  public static function make() {\n    A::$count = A::$count + 1;\n    return A::$count;\n  }\n  public function get() { return $this->x; }\n}\necho (new A())->get() . \"\\n\";\necho A::make() . \"\\n\";\necho A::make() . \"\\n\";\n","1\n1\n2\n"),
+        ("ruby","xs = [1, 2, 3].map { |x| x * 2 }\nputs xs\n","[2, 4, 6]\n"),
+        ("ruby","class A\n  attr_accessor :x\n  def initialize\n    @x = 1\n  end\n  def get\n    @x\n  end\nend\nputs A.new.get\n","1\n"),
+        ("go","package main\nimport \"fmt\"\nfunc main() {\n  x := 2\n  switch x {\n  case 2, 3:\n    fmt.Println(\"a\")\n  default:\n    fmt.Println(\"b\")\n  }\n}\n","a\n"),
+    ];
+    for (lang, src, want) in cases {
+        let mut f = tempfile_path();
+        f.write_all(src.as_bytes()).unwrap();
+        let path = f.path().to_string_lossy().to_string();
+        let rev = run_cli(&["convert","--from",lang,&path]);
+        assert!(rev.status.success(), "{}逆変換: {}", lang, String::from_utf8_lossy(&rev.stderr));
+        let rerun = run_src(&stdout(&rev));
+        assert!(rerun.status.success(), "{}往復実行: {}", lang, String::from_utf8_lossy(&rerun.stderr));
+        assert_eq!(stdout(&rerun), want, "{}出力不一致", lang);
+    }
+    let bad: [(&str,&str); 11] = [
+        ("python","import math\nprint(math.sqrt(9))\n"),
+        ("python","from math import sqrt\nprint(sqrt(9))\n"),
+        ("javascript","import fs from 'fs';\nconsole.log(1);\n"),
+        ("javascript","const fs = require('fs');\nconsole.log(1);\n"),
+        ("typescript","import { x } from './m';\nconsole.log(x);\n"),
+        ("php","<?php\nuse Foo\\Bar;\necho 1;\n"),
+        ("rust","use std::collections::HashMap;\nfn main() { println!(\"{}\", 1); }\n"),
+        ("kotlin","import kotlin.math.sqrt\nfun main() { println(sqrt(9.0)) }\n"),
+        ("ruby","require 'json'\nputs 1\n"),
+        ("go","package main\nfunc f() {}\nfunc main() { go f() }\n"),
+        ("go","package main\nfunc main() { ch := make(chan int); println(ch) }\n"),
+    ];
+    for (lang, src) in bad {
+        let mut f = tempfile_path();
+        f.write_all(src.as_bytes()).unwrap();
+        let path = f.path().to_string_lossy().to_string();
+        assert!(!run_cli(&["convert","--from",lang,&path]).status.success(), "{}: 明示エラーになるはず", lang);
+    }
+}

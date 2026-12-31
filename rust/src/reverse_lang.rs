@@ -56,6 +56,12 @@ pub fn from_language(lang: &str, src: &str) -> Result<String, String> {
     Ok(out)
 }
 
+// 💡 正規表現キャッシュ
+fn re_cached(pat:&str)->Regex{
+    thread_local!{ static CACHE: std::cell::RefCell<std::collections::HashMap<String,Regex>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
+    CACHE.with(|c|{ let mut c=c.borrow_mut(); if let Some(r)=c.get(pat){return r.clone();} let r=Regex::new(pat).unwrap(); c.insert(pat.to_string(),r.clone()); r })
+}
+
 // 💡 replace_outside_strings は文字列リテラル外だけ正規表現置換する
 fn replace_outside_strings(s: &str, re: &Regex, repl: &str) -> String {
     let bytes = s.as_bytes();
@@ -116,6 +122,25 @@ fn split_top(s: &str) -> Vec<String> {
     parts
 }
 
+// 💡 matching_close は開き括弧に対応する閉じ括弧位置を返す
+fn matching_close(s: &str, open: usize) -> Option<usize> {
+    let b=s.as_bytes(); if open>=b.len() { return None; }
+    let (o,c)=match b[open] { b'('=>(b'(',b')'), b'['=>(b'[',b']'), b'{'=>(b'{',b'}'), _=>return None };
+    let mut depth=0i32; let mut i=open;
+    while i<b.len() {
+        if b[i]==b'"' || b[i]==b'\'' || b[i]==b'`' { let q=b[i]; i+=1; while i<b.len() && b[i]!=q { if b[i]==b'\\' { i+=1; } i+=1; } i+=1; continue; }
+        if b[i]==o { depth+=1; } else if b[i]==c { depth-=1; if depth==0 { return Some(i); } }
+        i+=1;
+    }
+    None
+}
+fn is_ident_start_byte(b:u8)->bool { b==b'_' || b.is_ascii_alphabetic() || b>=0x80 }
+fn quote_go_str(s:&str)->String {
+    let mut out=String::from("\"");
+    for c in s.chars() { match c { '"'=>out.push_str("\\\""), '\\'=>out.push_str("\\\\"), '\n'=>out.push_str("\\n"), '\r'=>out.push_str("\\r"), '\t'=>out.push_str("\\t"), c if (c as u32)<0x20=>out.push_str(&format!("\\x{:02x}",c as u32)), c=>out.push(c) } }
+    out.push('"'); out
+}
+
 // 📌 Python 部分集合
 static_re!(py_true_re, r"\bTrue\b");
 static_re!(py_false_re, r"\bFalse\b");
@@ -161,19 +186,14 @@ fn python_to_uni(src: &str) -> Result<String, String> {
         kept.join("\n")
     };
     let src = src_owned.as_str();
-    let unsupported = [
-        "import ",
-        "from ",
-        "yield",
-        "with ",
-        "global ",
-        "nonlocal ",
-        "assert ",
-        "del ",
-        "@",
-    ];
+    let unsupported = ["yield", "with ", "global ", "nonlocal ", "assert ", "del "];
+    let mut pending_static = false;
+    let mut comp_seq = 0usize;
+    let mut py_static_fields: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut declared: HashSet<String> = HashSet::new();
-    let mut stack: Vec<(usize, usize)> = Vec::new(); // (indent, parent)
+    let mut stack: Vec<(usize, usize, String, String, usize)> = Vec::new();
+    let mut py_null_fields: HashSet<String> = HashSet::new();
+    let mut py_inserted: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let mut out: Vec<String> = Vec::new();
     let mut skip_indent: i64 = -1;
     for (idx, raw) in src.split('\n').enumerate() {
@@ -201,17 +221,24 @@ fn python_to_uni(src: &str) -> Result<String, String> {
         for u in unsupported {
             if content.starts_with(u) {
                 return Err(format!(
-                    "python逆変換: {}行目: \"{}\" は未対応です",
+                    "python逆変換: {}行目: \"{}\" は未対応です（UniLangに対応する機構がありません）",
                     line_no,
                     u.trim()
                 ));
             }
         }
-        if content.contains(" for ") && content.starts_with('[') {
-            return Err(format!(
-                "python逆変換: {}行目: 内包表記は未対応です",
-                line_no
-            ));
+        if content.starts_with('@') {
+            match content {
+                "@staticmethod" | "@classmethod" => { pending_static = true; continue; }
+                _ => return Err(format!("python逆変換: {}行目: デコレータ {} は未対応です（staticmethod/classmethod のみ対応）", line_no, content)),
+            }
+        }
+        if content.starts_with("import ") || content.starts_with("from ") {
+            check_python_import(content, line_no)?;
+            continue;
+        }
+        if re_cached(r#"(?:^|[\s(=,])f['"][^'"]*\{[^{}]*[:!][^{}]*\}"#).is_match(content) {
+            return Err(format!("python逆変換: {}行目: 書式指定付き f文字列は未対応です", line_no));
         }
         let mut indent = trimmed_right.len() - trimmed_right.trim_start_matches(' ').len();
         let leading_len =
@@ -226,14 +253,14 @@ fn python_to_uni(src: &str) -> Result<String, String> {
             || content.starts_with("case ");
         if is_branch {
             // 💡 対応するブロックだけ閉じる（外側は残す）
-            while let Some(&(_, parent)) = stack.last() {
+            while let Some(&(_, parent, _, _, _)) = stack.last() {
                 if parent <= indent {
                     break;
                 }
                 stack.pop();
                 out.push(format!("{}}}", " ".repeat(indent)));
             }
-            if let Some(&(_, parent)) = stack.last() {
+            if let Some(&(_, parent, _, _, _)) = stack.last() {
                 if parent == indent {
                     stack.pop();
                     out.push(format!("{}}}", " ".repeat(indent)));
@@ -241,7 +268,7 @@ fn python_to_uni(src: &str) -> Result<String, String> {
             }
         } else {
             // 💡 ブロックを閉じる
-            while let Some(&(top, _)) = stack.last() {
+            while let Some(&(top, _, _, _, _)) = stack.last() {
                 if indent >= top {
                     break;
                 }
@@ -249,18 +276,67 @@ fn python_to_uni(src: &str) -> Result<String, String> {
                 out.push(format!("{}}}", " ".repeat(indent)));
             }
         }
-        let (conv, opens) = python_line(content, &mut declared, line_no)?;
+        if let Some(lines2) = expand_python_comprehension(content, &mut declared, &mut comp_seq).map_err(|e| format!("python逆変換: {}行目: {}", line_no, e))? {
+            for l in lines2 { out.push(format!("{}{}", " ".repeat(indent), l)); }
+            pending_static = false;
+            continue;
+        }
+        let (mut conv, opens) = python_line(content, &mut declared, line_no)?;
+        if pending_static && conv.starts_with("fn ") { conv = format!("static {}", conv); }
+        pending_static = false;
+        if let Some((_, parent, kind, name, _)) = stack.last().cloned() {
+            if kind == "class" && indent == parent + 4 && conv.starts_with("let ") {
+                conv = format!("static {}", conv);
+                if let Some(m) = re_cached(r"^static let\s+(\w+)").captures(&conv) {
+                    py_static_fields.entry(name).or_default().push(cap(&m,1));
+                }
+            }
+        }
+        {
+            let m=re_cached(r"^this\.(\w+) = null$").captures(&conv);
+            if let Some(m)=m {
+                let field=cap(&m,1);
+                for fi in (0..stack.len()).rev() {
+                    if stack[fi].2=="def" && stack[fi].3!="init" { break; }
+                    if stack[fi].2=="class" {
+                        let key=format!("{}.{}",stack[fi].3,field);
+                        if !py_null_fields.contains(&key) {
+                            py_null_fields.insert(key);
+                            let out_idx=stack[fi].4;
+                            let cnt=*py_inserted.get(&out_idx).unwrap_or(&0);
+                            py_inserted.insert(out_idx,cnt+1);
+                            let pos=out_idx+1+cnt;
+                            let line=format!("{}let {}"," ".repeat(stack[fi].1+4),field);
+                            out.insert(pos,line);
+                        }
+                        conv=String::new();
+                        break;
+                    }
+                }
+            }
+        }
         if !conv.is_empty() {
             out.push(format!("{}{}", " ".repeat(indent), conv));
         }
         if opens {
-            // 💡 次行のインデントがこの値より大きい間ブロック内とみなすため
-            // 💡 実際の子インデントで上書きする
-            stack.push((indent + 4, indent));
+            let (kind, class_name) = if conv.starts_with("class ") {
+                let n = re_cached(r"^class\s+(\w+)").captures(&conv).map(|m| cap(&m,1)).unwrap_or_default();
+                ("class".to_string(), n)
+            } else if let Some(m)=re_cached(r"^(?:static\s+|async\s+)*fn\s+(\w+)").captures(&conv) {
+                ("def".to_string(), cap(&m,1))
+            } else { (String::new(), String::new()) };
+            let out_idx=out.len().saturating_sub(1);
+            stack.push((indent + 4, indent, kind, class_name, out_idx));
         }
     }
     while stack.pop().is_some() {
         out.push("}".to_string());
+    }
+    for (cls, fields) in &py_static_fields {
+        for field in fields {
+            let re = re_cached(&format!(r"\bthis\.{}\b", field));
+            for line in out.iter_mut() { *line = replace_outside_strings(line, &re, &format!("{}.{}", cls, field)); }
+        }
     }
     // 💡 クラス外の静的フィールド代入をグローバル変数へ寄せる
     let mut statics: Vec<(String, String)> = Vec::new();
@@ -271,12 +347,91 @@ fn python_to_uni(src: &str) -> Result<String, String> {
         }
     }
     for (cls, field) in &statics {
-        let re = Regex::new(&format!(r"\b{}\.{}\b", cls, field)).unwrap();
+        let re = re_cached(&format!(r"\b{}\.{}\b", cls, field));
         for line in out.iter_mut() {
             *line = replace_outside_strings(line, &re, &format!("{}_{}", cls, field));
         }
     }
     Ok(out.join("\n") + "\n")
+}
+
+fn check_python_import(content:&str, line_no:usize)->Result<(),String>{
+    if content.starts_with("from typing import") || content.starts_with("import typing") || content.starts_with("from __future__ import") { return Ok(()); }
+    Err(format!("python逆変換: {}行目: {} は未対応です（UniLangにモジュール機構がなく、対応する組み込みもありません）", line_no, content))
+}
+fn expand_python_comprehension(content:&str, declared:&mut HashSet<String>, seq:&mut usize)->Result<Option<Vec<String>>,String>{
+    let (mut target, rhs, prefix) = if let Some(m)=re_cached(r"^(\w+)\s*=\s*(.+)$").captures(content) { (cap(&m,1), cap(&m,2).trim().to_string(), String::new()) }
+    else if let Some(r)=content.strip_prefix("return ") { (String::new(), r.trim().to_string(), "return ".to_string()) }
+    else if let Some(m)=re_cached(r"^print\((.+)\)$").captures(content) { (String::new(), cap(&m,1).trim().to_string(), "print".to_string()) }
+    else { return Ok(None); };
+    let (inner,kind)=if rhs.starts_with("sum(") && rhs.ends_with(')') { (rhs[4..rhs.len()-1].trim().to_string(),"sum") }
+    else if rhs.starts_with('[') && rhs.ends_with(']') { (rhs[1..rhs.len()-1].trim().to_string(),"list") }
+    else if rhs.starts_with('{') && rhs.ends_with('}') { (rhs[1..rhs.len()-1].trim().to_string(),"dict") }
+    else { return Ok(None); };
+    let b=inner.as_bytes(); let mut for_idx:Option<usize>=None; let mut depth=0i32; let mut i=0;
+    while i+5<=inner.len() {
+        if b[i]==b'"' || b[i]==b'\'' { let q=b[i]; i+=1; while i<inner.len() && b[i]!=q { i+=1; } i+=1; continue; }
+        match b[i] { b'(' | b'[' | b'{' => depth+=1, b')' | b']' | b'}' => depth-=1, _ => if depth==0 && inner[i..].starts_with(" for ") { for_idx=Some(i); break; } }
+        i+=1;
+    }
+    let Some(for_idx)=for_idx else { return Ok(None); };
+    let elem=inner[..for_idx].trim().to_string();
+    let rest=inner[for_idx+5..].trim().to_string();
+    let Some(m)=re_cached(r"^(\w+)\s+in\s+(.+)$").captures(&rest) else { return Err(format!("内包表記の形式が未対応です: {}",content)); };
+    let var=cap(&m,1); let iter_cond=cap(&m,2).trim().to_string();
+    let (mut iter, mut cond)=(iter_cond.clone(), String::new());
+    { let b=iter_cond.as_bytes(); let mut depth=0i32; let mut i=0; while i+4<=iter_cond.len() {
+        if b[i]==b'"' || b[i]==b'\'' { let q=b[i]; i+=1; while i<iter_cond.len() && b[i]!=q { i+=1; } i+=1; continue; }
+        match b[i] { b'(' | b'[' | b'{' => depth+=1, b')' | b']' | b'}' => depth-=1, _ => if depth==0 && iter_cond[i..].starts_with(" if ") { iter=iter_cond[..i].trim().to_string(); cond=iter_cond[i+4..].trim().to_string(); break; } }
+        i+=1; } }
+    if iter.contains(" for ") || cond.contains(" for ") { return Err(format!("多重の内包表記は未対応です: {}",content)); }
+    *seq+=1;
+    let tmp=if !prefix.is_empty() { format!("__comp{}",seq) } else { target.clone() };
+    declared.insert(var.clone());
+    let mut lines=Vec::new();
+    let init=match kind { "list"=>"[]", "dict"=>"{}", _=>"0" };
+    if !target.is_empty() && declared.contains(&target) { lines.push(format!("{} = {}",tmp,init)); }
+    else { lines.push(format!("let {} = {}",tmp,init)); declared.insert(tmp.clone()); }
+    lines.push(format!("for {} in {} {{",var,python_expr(&iter)));
+    let mut body_indent="    ".to_string();
+    if !cond.is_empty() { lines.push(format!("{}if {} {{",body_indent,python_expr(&cond))); body_indent="        ".to_string(); }
+    match kind {
+        "list"=>lines.push(format!("{}{} = push({}, {})",body_indent,tmp,tmp,python_expr(&elem))),
+        "dict"=>{ let kv:Vec<&str>=elem.splitn(2,':').collect(); if kv.len()!=2 { return Err(format!("辞書内包表記の形式が未対応です: {}",content)); } lines.push(format!("{}{}[{}] = {}",body_indent,tmp,python_expr(kv[0].trim()),python_expr(kv[1].trim()))); }
+        _=>lines.push(format!("{}{} = {} + {}",body_indent,tmp,tmp,python_expr(&elem))),
+    }
+    if !cond.is_empty() { lines.push("    }".to_string()); }
+    lines.push("}".to_string());
+    if prefix=="return " { lines.push(format!("return {}",tmp)); } else if prefix=="print" { lines.push(format!("print({})",tmp)); }
+    let _=&mut target;
+    Ok(Some(lines))
+}
+fn convert_python_fstrings(s:&str)->String{
+    let b=s.as_bytes(); let mut out=String::new(); let mut i=0;
+    while i<s.len() {
+        if (b[i]==b'f'||b[i]==b'F') && i+1<s.len() && (b[i+1]==b'\''||b[i+1]==b'"') && (i==0 || !(is_ident_start_byte(b[i-1])||b[i-1].is_ascii_digit())) {
+            let quote=b[i+1]; let mut j=i+2; let mut parts:Vec<String>=Vec::new(); let mut lit_start=j; let mut ok=true;
+            while j<s.len() && b[j]!=quote {
+                if b[j]==b'\\' { j+=2; continue; }
+                if b[j]==b'{' {
+                    if j+1<s.len() && b[j+1]==b'{' { j+=2; continue; }
+                    if j>lit_start { let lit=s[lit_start..j].replace("{{","{").replace("}}","}"); parts.push(quote_go_str(&lit)); }
+                    let Some(end)=matching_close(s,j) else { ok=false; break; };
+                    parts.push(format!("str({})",python_expr(&s[j+1..end])));
+                    j=end+1; lit_start=j; continue;
+                }
+                if b[j]==b'}' && j+1<s.len() && b[j+1]==b'}' { j+=2; continue; }
+                j+=1;
+            }
+            if !ok || j>=s.len() { out.push_str(&s[i..]); return out; }
+            if j>lit_start { let lit=s[lit_start..j].replace("{{","{").replace("}}","}"); parts.push(quote_go_str(&lit)); }
+            if parts.is_empty() { out.push_str(&quote_go_str("")); } else if parts.len()==1 { out.push_str(&parts[0]); } else { out.push_str(&format!("({})",parts.join(" + "))); }
+            i=j+1; continue;
+        }
+        if b[i]==b'"' || b[i]==b'\'' { let q=b[i]; let mut j=i+1; while j<s.len() && b[j]!=q { if b[j]==b'\\' { j+=1; } j+=1; } if j<s.len() { j+=1; } out.push_str(&s[i..j]); i=j; continue; }
+        let l=s[i..].chars().next().map(|c|c.len_utf8()).unwrap_or(1); out.push_str(&s[i..i+l]); i+=l;
+    }
+    out
 }
 
 // 💡 python_push_expr は fs + [x] 形式を push(fs, x) へ戻す
@@ -300,7 +455,14 @@ fn python_push_expr(s: &str) -> String {
 }
 
 fn python_expr(s: &str) -> String {
-    let s = python_push_expr(s);
+    let s = convert_python_fstrings(s);
+    let mut s = python_push_expr(&s);
+    loop {
+        let Some(idx)=s.find("list(range(") else { break; };
+        let open=idx+4; let Some(end)=matching_close(&s,open) else { break; };
+        s=format!("{}{}{}",&s[..idx],&s[open+1..end],&s[end+1..]);
+    }
+    let s = replace_outside_strings(&s, &re_cached(r"\basyncio\.run\("), "await (");
     let s = replace_outside_strings(&s, py_true_re(), "true");
     let s = replace_outside_strings(&s, py_false_re(), "false");
     let s = replace_outside_strings(&s, py_none_re(), "null");
@@ -476,7 +638,7 @@ static_re!(js_async_fn_re, r"^async\s+function\s+");
 static_re!(js_fn_re, r"^function\s+");
 static_re!(
     js_for_of_re,
-    r"^for\s*\(\s*(?:let|const|var)\s+(\w+)\s+of\s+([^)]+)\)\s*\{(.*)$"
+    r"^for\s*\(\s*(?:let|const|var)\s+(\w+)\s+of\s+(.+)\)\s*\{(.*)$"
 );
 static_re!(js_catch_re, r"catch\s*\(\s*(\w+)\s*\)");
 static_re!(
@@ -499,6 +661,54 @@ static_re!(js_uni_str_re, r"\buni_str\(");
 static_re!(js_len_paren_re, r"\((\w+)\)\.length\b");
 static_re!(js_len_re, r"(\w+)\.length\b");
 
+fn convert_js_math_trunc(s:&str)->String{
+    let mut s=s.to_string();
+    for needle in ["Math.trunc(","Math.floor("] {
+        loop {
+            let Some(idx)=s.find(needle) else { break; };
+            let open=idx+needle.len()-1;
+            let Some(end)=matching_close(&s,open) else { break; };
+            let mut inner=s[open+1..end].trim().to_string();
+            if inner.starts_with("Number(") && inner.ends_with(')') && matching_close(&inner,6)==Some(inner.len()-1) {
+                inner=inner[7..inner.len()-1].to_string();
+            }
+            s=format!("{}int({}){}",&s[..idx],inner,&s[end+1..]);
+        }
+    }
+    s
+}
+fn convert_js_templates(s:&str)->Result<String,String>{
+    let b=s.as_bytes(); let mut out=String::new(); let mut i=0;
+    while i<s.len() {
+        if b[i]==b'"' || b[i]==b'\'' {
+            let q=b[i]; let mut j=i+1;
+            while j<s.len() && b[j]!=q { if b[j]==b'\\' { j+=1; } j+=1; }
+            if j<s.len() { j+=1; }
+            out.push_str(&s[i..j]); i=j; continue;
+        }
+        if b[i]==b'`' {
+            let mut j=i+1; let mut parts:Vec<String>=Vec::new(); let mut lit_start=j;
+            while j<s.len() && b[j]!=b'`' {
+                if b[j]==b'\\' { j+=2; continue; }
+                if b[j]==b'$' && j+1<s.len() && b[j+1]==b'{' {
+                    if j>lit_start { let lit=s[lit_start..j].replace("\\`","`").replace("\\$","$"); parts.push(quote_go_str(&lit)); }
+                    let Some(end)=matching_close(s,j+1) else { return Err("javascript逆変換: テンプレートリテラルが閉じていません".to_string()); };
+                    let inner=convert_js_templates(&s[j+2..end])?;
+                    parts.push(format!("str({})",inner));
+                    j=end+1; lit_start=j; continue;
+                }
+                j+=1;
+            }
+            if j>=s.len() { return Err("javascript逆変換: テンプレートリテラルが閉じていません".to_string()); }
+            if j>lit_start { let lit=s[lit_start..j].replace("\\`","`").replace("\\$","$"); parts.push(quote_go_str(&lit)); }
+            if parts.is_empty() { out.push_str(&quote_go_str("")); } else if parts.len()==1 { out.push_str(&parts[0]); } else { out.push_str(&format!("({})",parts.join(" + "))); }
+            i=j+1; continue;
+        }
+        let l=s[i..].chars().next().map(|c|c.len_utf8()).unwrap_or(1); out.push_str(&s[i..i+l]); i+=l;
+    }
+    Ok(out)
+}
+
 fn js_to_uni(src: &str) -> Result<String, String> {
     // 💡 生成コードの async IIFE 外枠を外す
     let src_owned: String = src
@@ -509,16 +719,16 @@ fn js_to_uni(src: &str) -> Result<String, String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let src_owned = convert_js_templates(&src_owned)?;
     let src = src_owned.as_str();
-    if src.contains('`') {
-        return Err("javascript逆変換: テンプレートリテラルは未対応です".to_string());
-    }
     let mut out: Vec<String> = Vec::new();
     let mut skip_depth: i32 = -1;
     let mut depth: i32 = 0;
     let mut in_class: i32 = 0;
     let mut switch_depth: i32 = -1;
     let mut arm_open = false;
+    let mut arm_has_body = false;
+    let mut arm_vals = String::new();
     let mut class_depth: i32 = 0;
     for (idx, raw) in src.split('\n').enumerate() {
         let line_no = idx + 1;
@@ -526,14 +736,15 @@ fn js_to_uni(src: &str) -> Result<String, String> {
         if content.is_empty() || content.starts_with("//") {
             continue;
         }
-        for u in ["import ", "export ", "do {"] {
-            if content.starts_with(u) {
-                return Err(format!(
-                    "javascript逆変換: {}行目: \"{}\" は未対応です",
-                    line_no,
-                    u.trim()
-                ));
-            }
+        if content.starts_with("import ") || content.starts_with("export ") {
+            if content.starts_with("import type ") || content.starts_with("export type ") { continue; }
+            return Err(format!("javascript逆変換: {}行目: {} は未対応です（UniLangにモジュール機構がありません）", line_no, content));
+        }
+        if content.contains("require(") {
+            return Err(format!("javascript逆変換: {}行目: require は未対応です（UniLangにモジュール機構がありません）: {}", line_no, content));
+        }
+        if content.starts_with("do {") {
+            return Err(format!("javascript逆変換: {}行目: do-while は未対応です", line_no));
         }
         let indent = &raw[..raw.len() - raw.trim_start_matches([' ', '\t']).len()];
         if skip_depth >= 0 {
@@ -555,6 +766,8 @@ fn js_to_uni(src: &str) -> Result<String, String> {
         }
         s = replace_outside_strings(&s, js_console_re(), "print(");
         s = replace_outside_strings(&s, js_uni_str_re(), "str(");
+        s = replace_outside_strings(&s, &re_cached(r"\bString\("), "str(");
+        s = convert_js_math_trunc(&s);
         s = replace_outside_strings(&s, js_len_paren_re(), "len($1)");
         s = replace_outside_strings(&s, js_len_re(), "len($1)");
         s = replace_outside_strings(&s, js_strict_eq_re(), "==");
@@ -567,61 +780,70 @@ fn js_to_uni(src: &str) -> Result<String, String> {
         s = js_fn_re().replace_all(&s, "fn ").into_owned();
         // 💡 for-of
         if let Some(m) = js_for_of_re().captures(&s) {
-            s = format!(
-                "for {} in {} {{{}",
-                cap(&m, 1),
-                cap(&m, 2).trim(),
-                cap(&m, 3)
-            );
+            let mut iter = cap(&m,2).trim().to_string();
+            if let Some(am)=re_cached(r"^Array\.from\(\{length:\s*(.+)\},\s*\(_.*,\s*\w+\)\s*=>\s*\w+\)$").captures(&iter) {
+                iter=format!("range({})",cap(&am,1).trim());
+            }
+            s = format!("for {} in {} {{{}", cap(&m,1), iter, cap(&m,3));
         }
         // 💡 catch (e) → catch e
         s = js_catch_re().replace_all(&s, "catch $1").into_owned();
         // 💡 クラス内フィールド宣言 name = value;
         if in_class > 0 && class_depth == 1 {
-            if let Some(m) = js_field_init_re().captures(content) {
-                out.push(format!("{}let {} = {}", indent, cap(&m, 1), cap(&m, 2)));
+            if let Some(m) = re_cached(r"^(static\s+)?(#?\w+)\s*=\s*(.+);$").captures(content) {
+                let mut prefix=if cap(&m,1).is_empty() { "let ".to_string() } else { "static let ".to_string() };
+                let mut name=cap(&m,2);
+                if let Some(n)=name.strip_prefix('#') { prefix=format!("private {}",prefix); name=n.to_string(); }
+                let val=cap(&m,3).trim().to_string();
+                if val=="null" || val=="undefined" {
+                    if !cap(&m,1).is_empty() { out.push(format!("{}{}{} = null",indent,prefix,name)); } else { out.push(format!("{}{}{}",indent,prefix,name)); }
+                } else { out.push(format!("{}{}{} = {}",indent,prefix,name,val)); }
                 continue;
             }
-            if let Some(m) = js_field_re().captures(content) {
-                out.push(format!("{}let {}", indent, cap(&m, 1)));
+            if let Some(m) = re_cached(r"^(static\s+)?(#?\w+);$").captures(content) {
+                let mut prefix=if cap(&m,1).is_empty() { "let ".to_string() } else { "static let ".to_string() };
+                let mut name=cap(&m,2);
+                if let Some(n)=name.strip_prefix('#') { prefix=format!("private {}",prefix); name=n.to_string(); }
+                if !cap(&m,1).is_empty() { out.push(format!("{}{}{} = null",indent,prefix,name)); } else { out.push(format!("{}{}{}",indent,prefix,name)); }
                 continue;
             }
         }
         // 💡 クラス内メソッド
         if in_class > 0 {
-            let body_match = js_method_body_re()
-                .captures(&s)
-                .filter(|m| !cap(m, 4).trim().is_empty());
-            if let Some(m) = body_match {
-                let mut name = cap(&m, 2);
-                if name == "constructor" {
-                    name = "init".to_string();
-                }
-                let prefix = if cap(&m, 1).is_empty() {
-                    "fn "
-                } else {
-                    "async fn "
-                };
-                let body_src = cap(&m, 4);
-                let body_trimmed = body_src.trim();
-                let body = body_trimmed
-                    .strip_suffix(';')
-                    .unwrap_or(body_trimmed)
-                    .trim()
-                    .to_string();
-                s = format!("{}{}({}) {{ {} }}", prefix, name, cap(&m, 3), body);
-            } else if let Some(m) = js_method_open_re().captures(&s) {
-                let mut name = cap(&m, 2);
-                if name == "constructor" {
-                    name = "init".to_string();
-                }
-                let prefix = if cap(&m, 1).is_empty() {
-                    "fn "
-                } else {
-                    "async fn "
-                };
-                s = format!("{}{}({}) {{", prefix, name, cap(&m, 3));
+            let body_re=re_cached(r"^(static\s+)?(async\s+)?(?:get\s+|set\s+)?(#?\w+)\s*\(([^)]*)\)\s*\{(.*)\}$");
+            let open_re=re_cached(r"^(static\s+)?(async\s+)?(?:get\s+|set\s+)?(#?\w+)\s*\(([^)]*)\)\s*\{$");
+            if let Some(m)=body_re.captures(&s).filter(|m| !cap(m,5).trim().is_empty()) {
+                let mut name=cap(&m,3); if name=="constructor" { name="init".to_string(); }
+                let mut prefix=if cap(&m,2).is_empty() { "fn ".to_string() } else { "async fn ".to_string() };
+                if !cap(&m,1).is_empty() { prefix=format!("static {}",prefix); }
+                if let Some(n)=name.clone().strip_prefix('#') { prefix=format!("private {}",prefix); name=n.to_string(); }
+                let body_src=cap(&m,5); let body=body_src.trim().strip_suffix(';').unwrap_or(body_src.trim()).trim().to_string();
+                s=format!("{}{}({}) {{ {} }}",prefix,name,cap(&m,4),body);
+            } else if let Some(m)=open_re.captures(&s) {
+                let mut name=cap(&m,3); if name=="constructor" { name="init".to_string(); }
+                let mut prefix=if cap(&m,2).is_empty() { "fn ".to_string() } else { "async fn ".to_string() };
+                if !cap(&m,1).is_empty() { prefix=format!("static {}",prefix); }
+                if let Some(n)=name.clone().strip_prefix('#') { prefix=format!("private {}",prefix); name=n.to_string(); }
+                s=format!("{}{}({}) {{",prefix,name,cap(&m,4));
             }
+        }
+        s = replace_outside_strings(&s, &re_cached(r"\bthis\.#(\w+)"), "this.$1");
+        // 💡 map/filter 代入をループへ展開する
+        if let Some(m)=re_cached(r"^(?:let|const|var)\s+(\w+)\s*=\s*(.+?)\.(map|filter)\s*\(\s*(?:\((\w+)\)|(\w+))\s*=>\s*(.+)\)\s*;?$").captures(content) {
+            let param=if !cap(&m,4).is_empty() { cap(&m,4) } else { cap(&m,5) };
+            let body_src=cap(&m,6); let body=body_src.trim().strip_suffix(';').unwrap_or(body_src.trim()).to_string();
+            let recv=replace_outside_strings(cap(&m,2).trim(), &re_cached(r"\bString\("), "str(");
+            out.push(format!("{}let {} = []",indent,cap(&m,1)));
+            out.push(format!("{}for {} in {} {{",indent,param,recv));
+            if cap(&m,3)=="map" {
+                out.push(format!("{}    {} = push({}, {})",indent,cap(&m,1),cap(&m,1),body));
+            } else {
+                out.push(format!("{}    if {} {{",indent,body));
+                out.push(format!("{}        {} = push({}, {})",indent,cap(&m,1),cap(&m,1),param));
+                out.push(format!("{}    }}",indent));
+            }
+            out.push(format!("{}}}",indent));
+            continue;
         }
         // 💡 アロー関数代入 → 名前付き関数
         if let Some(m) = js_arrow_re().captures(content) {
@@ -637,28 +859,31 @@ fn js_to_uni(src: &str) -> Result<String, String> {
         }
         // 💡 switch/case/default
         if let Some(m) = js_switch_re().captures(&s) {
-            switch_depth = 0;
+            switch_depth = 0; arm_open=false; arm_has_body=false;
             s = format!("switch {} {{", cap(&m, 1));
         } else if switch_depth >= 0 {
             if let Some(m) = js_case_re().captures(&s) {
-                if arm_open {
-                    out.push(format!("{}}}", indent));
+                if arm_open && !arm_has_body && !arm_vals.is_empty() {
+                    arm_vals=format!("{}, {}",arm_vals,cap(&m,1).trim());
+                    if let Some(last)=out.last_mut() { *last=format!("{}case {} {{",indent,arm_vals); }
+                    continue;
                 }
-                s = format!("case {} {{", cap(&m, 1));
-                arm_open = true;
+                if arm_open { out.push(format!("{}}}", indent)); }
+                arm_vals=cap(&m,1).trim().to_string();
+                s = format!("case {} {{", arm_vals);
+                arm_open = true; arm_has_body=false;
             } else if s == "default:" {
-                if arm_open {
-                    out.push(format!("{}}}", indent));
-                }
+                if arm_open { out.push(format!("{}}}", indent)); }
+                arm_vals=String::new();
                 s = "default {".to_string();
-                arm_open = true;
+                arm_open = true; arm_has_body=false;
             } else if s == "}" && switch_depth == 0 {
-                if arm_open {
-                    out.push(format!("{}}}", indent));
-                    arm_open = false;
-                }
+                if arm_open { out.push(format!("{}}}", indent)); arm_open = false; }
                 switch_depth = -1;
+            } else if (s=="break;" || s=="break") && switch_depth==0 && arm_open {
+                continue;
             } else {
+                if arm_open { arm_has_body=true; }
                 switch_depth += s.matches('{').count() as i32 - s.matches('}').count() as i32;
             }
         }
@@ -685,7 +910,7 @@ fn js_to_uni(src: &str) -> Result<String, String> {
         }
     }
     for (cls, field) in &statics {
-        let re = Regex::new(&format!(r"\b{}\.{}\b", cls, field)).unwrap();
+        let re = re_cached(&format!(r"\b{}\.{}\b", cls, field));
         for line in out.iter_mut() {
             *line = replace_outside_strings(line, &re, &format!("{}_{}", cls, field));
         }
@@ -820,16 +1045,22 @@ fn go_to_uni(src: &str) -> Result<String, String> {
             continue;
         }
         if content.starts_with("import ") {
+            if let Some(m)=re_cached(r#"^import\s+(?:(\w+)\s+)?"([\w./]+)""#).captures(content) {
+                let mut pkg=cap(&m,1);
+                if pkg.is_empty() { pkg=cap(&m,2).rsplit('/').next().unwrap_or("").to_string(); }
+                if pkg!="fmt" && re_cached(&format!(r"\b{}\.", regex::escape(&pkg))).is_match(src) {
+                    return Err(format!("go逆変換: {}行目: import {:?} は未対応です（UniLangにモジュール機構がなく、{} に対応する組み込みもありません）", line_no, cap(&m,2), pkg));
+                }
+            }
             continue;
         }
         for u in ["go ", "defer ", "select", "chan "] {
             if content.starts_with(u) {
-                return Err(format!(
-                    "go逆変換: {}行目: \"{}\" は未対応です",
-                    line_no,
-                    u.trim()
-                ));
+                return Err(format!("go逆変換: {}行目: {:?} は未対応です（UniLangに goroutine/channel 相当の並行実行機構がありません）", line_no, u.trim()));
             }
+        }
+        if content.contains("make(chan") || content.contains("<-") {
+            return Err(format!("go逆変換: {}行目: channel は未対応です（UniLangに goroutine/channel 相当の並行実行機構がありません）: {}", line_no, content));
         }
         let opens = content.matches('{').count() as i32 - content.matches('}').count() as i32;
         // 💡 func main の外枠を外す
@@ -939,6 +1170,7 @@ fn go_to_uni(src: &str) -> Result<String, String> {
             ));
             continue;
         }
+        s = re_cached(r"(?m)^(\s*)panic\((.*)\)$").replace_all(&s, "${1}throw $2").into_owned();
         s = replace_outside_strings(&s, go_println_re(), "print(");
         s = replace_outside_strings(&s, go_nil_re(), "null");
         s = convert_go_composite_literals(&s);
@@ -1025,13 +1257,15 @@ fn go_to_uni(src: &str) -> Result<String, String> {
 
 
 // 💡 rewrite_go_helper_calls は生成Goヘルパー呼び出しを UniLang 式へ戻す
-fn rewrite_go_helper_calls(s: &str) -> String {
+struct GoRevCtx { dispatch: std::collections::HashMap<String,String>, var_class: std::collections::HashMap<String,String>, cur_class: String }
+fn rewrite_go_helper_calls(s: &str) -> String { rewrite_go_helper_calls_ctx(s, &GoRevCtx{dispatch:Default::default(),var_class:Default::default(),cur_class:String::new()}) }
+fn rewrite_go_helper_calls_ctx(s: &str, ctx:&GoRevCtx) -> String {
     let ops: std::collections::HashMap<&str, &str> = [
         ("uniAdd", "+"), ("uniSub", "-"), ("uniMul", "*"), ("uniDiv", "/"), ("uniMod", "%"),
         ("uniEq", "=="), ("uniNe", "!="), ("uniLt", "<"), ("uniLe", "<="), ("uniGt", ">"), ("uniGe", ">="),
         ("uniAnd", "&&"), ("uniOr", "||"),
     ].into_iter().collect();
-    let names = ["uniCheckType", "uniAwait", "uniSetIndex", "uniCallMethod", "uniTruthy", "uniIndex", "uniPrint", "uniList", "uniLen", "uniStr", "uniInt", "uniNot", "uniAdd", "uniSub", "uniMul", "uniDiv", "uniMod", "uniEq", "uniNe", "uniLt", "uniLe", "uniGt", "uniGe", "uniAnd", "uniOr", "append"];
+    let names = ["uniCheckType", "uniAwait", "uniSetIndex", "uniCallMember", "uniCallMethod", "uniTruthy", "uniIndex", "uniPrint", "uniList", "uniRange", "uniPush", "uniNeg", "uniLen", "uniStr", "uniInt", "uniNot", "uniAdd", "uniSub", "uniMul", "uniDiv", "uniMod", "uniEq", "uniNe", "uniLt", "uniLe", "uniGt", "uniGe", "uniAnd", "uniOr", "append"];
     let b = s.as_bytes();
     let mut out = String::new();
     let mut i = 0usize;
@@ -1079,7 +1313,7 @@ fn rewrite_go_helper_calls(s: &str) -> String {
             let args: Vec<String> = if inner.trim().is_empty() {
                 Vec::new()
             } else {
-                split_top(inner).iter().map(|a| rewrite_go_helper_calls(a.trim())).collect()
+                split_top(inner).iter().map(|a| rewrite_go_helper_calls_ctx(a.trim(),ctx)).collect()
             };
             if let Some(op) = ops.get(name) {
                 if args.len() == 2 {
@@ -1089,7 +1323,53 @@ fn rewrite_go_helper_calls(s: &str) -> String {
             }
             match (name, args.len()) {
                 ("uniAwait", 1) => out.push_str(&format!("(await {})", args[0])),
-                ("uniCheckType", _) if !args.is_empty() => out.push_str(&format!("uniCheckType({})", args.join(", "))),
+                ("uniCheckType", _) if !args.is_empty() => {
+                    let mut stripped=false;
+                    if args.len()>=2 {
+                        let want=args[1].trim().trim_matches('"');
+                        let base=want.split('<').next().unwrap_or("");
+                        if !matches!(base,""|"unknown"|"any"|"int"|"float"|"string"|"bool"|"null"|"void"|"list"|"dict") {
+                            for key in ctx.dispatch.keys() { if key.starts_with(&format!("{}.",base)) { stripped=true; } }
+                        }
+                    }
+                    if stripped { out.push_str(&args[0]); } else { out.push_str(&format!("uniCheckType({})", args.join(", "))); }
+                }
+                ("uniCallMethod", _) | ("uniCallMember", _) if args.len()>=2 => {
+                    let obj=args[0].trim().to_string();
+                    let method=args[1].trim().trim_matches('"').to_string();
+                    let mut rest:Vec<String>=args[2..].to_vec();
+                    if name=="uniCallMember" && rest.len()==1 {
+                        let mut a=rest[0].trim().to_string();
+                        if let Some(x)=a.strip_prefix("[]any") { a=x.to_string(); }
+                        if (a.starts_with('{')&&a.ends_with('}')) || (a.starts_with('[')&&a.ends_with(']')) {
+                            let inner=a[1..a.len()-1].trim().to_string();
+                            rest=if inner.is_empty() { Vec::new() } else { split_top(&inner).iter().map(|x|x.trim().to_string()).collect() };
+                        }
+                    }
+                    let mut fn_name=String::new();
+                    if let Some(m)=re_cached(r"^([A-Z]\w*)\s*\(").captures(&obj) {
+                        if let Some(f)=ctx.dispatch.get(&format!("{}.{}",cap(&m,1),method)) { fn_name=f.clone(); }
+                    }
+                    if fn_name.is_empty() { if let Some(cls)=ctx.var_class.get(&obj) { if let Some(f)=ctx.dispatch.get(&format!("{}.{}",cls,method)) { fn_name=f.clone(); } } }
+                    if fn_name.is_empty() && (obj=="_this"||obj=="this"||obj=="__uniObj") && !ctx.cur_class.is_empty() {
+                        if let Some(f)=ctx.dispatch.get(&format!("{}.{}",ctx.cur_class,method)) { fn_name=f.clone(); }
+                    }
+                    if fn_name.is_empty() {
+                        let cands:Vec<String>=ctx.dispatch.iter().filter(|(k,_)| k.ends_with(&format!(".{}",method))).map(|(_,v)|v.clone()).collect();
+                        if cands.len()==1 { fn_name=cands[0].clone(); }
+                    }
+                    if !fn_name.is_empty() {
+                        let mut all=vec![obj]; all.extend(rest);
+                        out.push_str(&format!("{}({})",fn_name,all.join(", ")));
+                    } else if obj=="__uniObj" {
+                        out.push_str(&format!("{}.{}({})",obj,method,rest.join(", ")));
+                    } else {
+                        out.push_str(&format!("uniCallMember({}, {:?}, []any{{{}}})",obj,method,rest.join(", ")));
+                    }
+                }
+                ("uniNeg",1) => out.push_str(&format!("(-{})",args[0])),
+                ("uniRange",1) => out.push_str(&format!("range({})",args[0])),
+                ("uniPush",2) => out.push_str(&format!("push({}, {})",args[0],args[1])),
                 ("uniTruthy", 1) => out.push_str(&args[0]),
                 ("uniNot", 1) => out.push_str(&format!("(!{})", args[0])),
                 ("uniIndex", 2) => out.push_str(&format!("{}[{}]", args[0], args[1])),
@@ -1147,15 +1427,47 @@ fn go_prescan_generated_once(src: &str) -> String {
     };
     // 💡 uniCallMethod のディスパッチ表（case "Box.get":）を読む
     let mut dispatch: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let case_re = Regex::new(r#"^case\s+"(\w+)\.(\w+)":"#).unwrap();
+    let case_re = re_cached(r#"^case\s+"(\w+)\.(\w+)":"#);
     for t in &trimmed {
         if let Some(m) = case_re.captures(t) {
-            dispatch.insert(cap(&m, 2), format!("{}_{}", cap(&m, 1), cap(&m, 2)));
+            dispatch.insert(format!("{}.{}",cap(&m,1),cap(&m,2)), format!("{}_{}", cap(&m, 1), cap(&m, 2)));
         }
     }
-    let uni_fn_re = Regex::new(r"^func\s+(uni\w+)\s*\(").unwrap();
-    let catch_var_re = Regex::new(r"^var\s+(\w+)\s+any\s*=\s*_r").unwrap();
-    let async_chan_re = Regex::new(r"^func\s+(\w+)(\[[^\]]*\])?\s*\((.*)\)\s+chan any\s*\{$").unwrap();
+    let mut var_class: std::collections::HashMap<String,String> = std::collections::HashMap::new();
+    let mut decl_null_line: std::collections::HashMap<String,usize> = std::collections::HashMap::new();
+    for (i,t) in trimmed.iter().enumerate() {
+        if let Some(m)=re_cached(r"^(?:var\s+)?(\w+)(?:\s+[\w\[\]<>., ]+?)?\s*(?::=|=)\s*(?:uniCheckType\()?([A-Z]\w*)\s*\(").captures(t) {
+            var_class.insert(cap(&m,1),cap(&m,2));
+        }
+        if !t.contains('=') {
+            if let Some(m)=re_cached(r"^var\s+(\w+)(?:\s+[\w\[\]<>., ]+)?$").captures(t) {
+                decl_null_line.insert(cap(&m,1),i);
+            }
+        }
+    }
+    {
+        let mut depth=0i32; let mut in_main=false; let mut main_depth=-1i32;
+        let literal=re_cached(r#"^(-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|true|false|nil)$"#);
+        for (i,t) in trimmed.iter().enumerate() {
+            if re_cached(r"^func\s+main\s*\(\s*\)\s*\{$").is_match(t) { in_main=true; main_depth=depth; }
+            if in_main && depth==main_depth+1 {
+                if let Some(m)=re_cached(r"^(\w+)\s*=\s*(.+)$").captures(t) {
+                    if let Some(&decl_idx)=decl_null_line.get(&cap(&m,1)) {
+                        if literal.is_match(cap(&m,2).trim()) {
+                            rewrite.insert(decl_idx, format!("{} = {}",lines[decl_idx].trim(),cap(&m,2).trim()));
+                            skip.insert(i);
+                            decl_null_line.remove(&cap(&m,1));
+                        }
+                    }
+                }
+            }
+            depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+            if in_main && depth<=main_depth { in_main=false; }
+        }
+    }
+    let uni_fn_re = re_cached(r"^func\s+(uni\w+)\s*\(");
+    let catch_var_re = re_cached(r"^var\s+(\w+)\s+any\s*=\s*_r");
+    let async_chan_re = re_cached(r"^func\s+(\w+)(\[[^\]]*\])?\s*\((.*)\)\s+chan any\s*\{$");
     for (i, t) in trimmed.iter().enumerate() {
         if skip.contains(&i) {
             continue;
@@ -1243,35 +1555,43 @@ fn go_prescan_generated_once(src: &str) -> String {
     }
     // 💡 生成ヘルパー呼び出しの書き戻し（行単位・単純形）
     let res: Vec<(Regex, &str)> = vec![
-        (Regex::new(r"uniTruthy\(([^()]*(?:\([^()]*\))?[^()]*)\)").unwrap(), "$1"),
+        (re_cached(r"uniTruthy\(([^()]*(?:\([^()]*\))?[^()]*)\)"), "$1"),
         (
-            Regex::new(r"uniEq\(([^,()]+),\s*([^()]*)\)").unwrap(),
+            re_cached(r"uniEq\(([^,()]+),\s*([^()]*)\)"),
             "($1 == $2)",
         ),
         (
-            Regex::new(r#"uniSetIndex\((\w+),\s*("[^"]*"),\s*([^()]*)\)"#).unwrap(),
+            re_cached(r#"uniSetIndex\((\w+),\s*("[^"]*"),\s*([^()]*)\)"#),
             "$1[$2] = $3",
         ),
         (
-            Regex::new(r#"uniIndex\((\w+),\s*("[^"]*")\)"#).unwrap(),
+            re_cached(r#"uniIndex\((\w+),\s*("[^"]*")\)"#),
             "$1[$2]",
         ),
-        (Regex::new(r"\.\([A-Z]\)").unwrap(), ""),
+        (re_cached(r"\.\([A-Z]\)"), ""),
         (
-            Regex::new(r"\.\((?:map\[string\]any|float64|string|bool|\[\]any)\)").unwrap(),
+            re_cached(r"\.\((?:map\[string\]any|float64|string|bool|\[\]any)\)"),
             "",
         ),
-        (Regex::new(r"(?m)^(\s*)panic\((.*)\)$").unwrap(), "${1}throw $2"),
+        (re_cached(r"(?m)^(\s*)panic\((.*)\)$"), "${1}throw $2"),
     ];
-    let call_re = Regex::new(r#"uniCallMethod\((\w+),\s*"(\w+)"\)"#).unwrap();
+    let call_re = re_cached(r#"uniCallMethod\((\w+),\s*"(\w+)"\)"#);
     let mut out: Vec<String> = Vec::new();
+    let mut cur_class = String::new();
     for (i, l) in lines.iter().enumerate() {
         if skip.contains(&i) {
             continue;
         }
+        if let Some(m)=re_cached(r"^func\s+(\w+)\s*\(").captures(trimmed[i]) {
+            cur_class=String::new();
+            let fname=cap(&m,1);
+            if let Some(j)=fname.find('_') {
+                if j>0 && dispatch.contains_key(&format!("{}.{}",&fname[..j],&fname[j+1..])) { cur_class=fname[..j].to_string(); }
+            }
+        }
         let mut l = rewrite.get(&i).cloned().unwrap_or_else(|| l.to_string());
-        if l.contains("uni") || l.contains("append(") {
-            l = rewrite_go_helper_calls(&l);
+        if !re_cached(r"^func\s+uni\w+\s*\(").is_match(trimmed[i]) {
+            l = rewrite_go_helper_calls_ctx(&l, &GoRevCtx{dispatch:dispatch.clone(),var_class:var_class.clone(),cur_class:cur_class.clone()});
         }
         loop {
             let prev = l.clone();
@@ -1280,10 +1600,12 @@ fn go_prescan_generated_once(src: &str) -> String {
                 .replace_all(&l, |caps: &Captures<'_>| {
                     let obj = cap(caps, 1);
                     let method = cap(caps, 2);
-                    match dispatch.get(&method) {
-                        Some(fn_name) => format!("{}({})", fn_name, obj),
-                        None => format!("{}.{}()", obj, method),
+                    if let Some(cls)=var_class.get(&obj) {
+                        if let Some(fn_name)=dispatch.get(&format!("{}.{}",cls,method)) {
+                            return format!("{}({})",fn_name,obj);
+                        }
                     }
+                    format!("{}.{}()", obj, method)
                 })
                 .into_owned();
             for (idx, (re, repl)) in res.iter().enumerate() {

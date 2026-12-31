@@ -495,7 +495,7 @@ func (c *revCtx) rewriteCalls(s string, handler callHandler) (string, error) {
 					// 💡 メソッド呼び出しは後段で扱うため、既知の修飾名だけ取り込む
 					rest := s[j+1:]
 					known := false
-					for _, p := range []string{"out.println", "out.print", "WriteLine", "Write", "trunc", "valueOf", "parseInt", "parseDouble", "to_string", "stoi", "stod", "floor", "log", "println", "print", "ToString"} {
+					for _, p := range []string{"out.println", "out.print", "Console.WriteLine", "Console.Write", "WriteLine", "Write", "trunc", "valueOf", "parseInt", "parseDouble", "to_string", "stoi", "stod", "floor", "log", "println", "print", "ToString"} {
 						if strings.HasPrefix(rest, p) {
 							known = true
 						}
@@ -809,6 +809,7 @@ func insideString(s string, pos int) bool {
 
 type revCtx struct {
 	lang             string
+	src              string
 	generated        bool
 	out              []string
 	depth            int
@@ -822,6 +823,14 @@ type revCtx struct {
 	fnScopes         []revScope
 	loops            []revLoop
 	switches         []revSwitch
+	staticInits      map[string]string
+	staticInitSkip   map[int]bool
+	staticFields     map[string]string
+	staticVars       map[string]bool
+	staticVarEmitted map[string]bool
+	curFn            string
+	rubyClassOutIdx  int
+	rubyInserted     map[int]int
 	skipLines        map[int]bool
 	skipDepth        int // 💡 >=0 の間、この深さ以下へ戻るまで読み飛ばす
 	inForIter        bool
@@ -836,6 +845,7 @@ type revClass struct {
 type revScope struct {
 	depthBefore int
 	names       map[string]bool
+	className   string
 }
 
 type revSwitch struct {
@@ -948,6 +958,40 @@ func (c *revCtx) expr(s string) (string, error) {
 		s = replaceOutside(s, regexp.MustCompile(`\bbase\(`), "super.init(")
 		s = replaceOutside(s, regexp.MustCompile(`\bbase\.(\w+)\(`), "super.$1(")
 	}
+	if c.lang == "php" {
+		// 💡 C::make() / C::$count / self::make() を通常のメンバー参照へ戻す
+		s = replaceOutside(s, regexp.MustCompile(`\bself::(\w+)\(`), "this.$1(")
+		s = replaceOutside(s, regexp.MustCompile(`\bstatic::(\w+)\(`), "this.$1(")
+		s = replaceOutside(s, regexp.MustCompile(`\b([A-Z]\w*)::(\w+)\(`), "$1.$2(")
+		s = replaceOutside(s, regexp.MustCompile(`\b([A-Z]\w*)::\$(\w+)`), "$1.$2")
+		for flat, dotted := range c.staticFields {
+			s = replaceOutside(s, wordRe(flat), dotted)
+		}
+	}
+	if c.lang == "ruby" {
+		// 💡 Animal.instance_method("speak").bind_call(this, a) → super.speak(a)
+		s = regexp.MustCompile(`\b[A-Z]\w*\.instance_method\("(\w+)"\)\.bind_call\(this(?:,\s*)?`).ReplaceAllStringFunc(s, func(m string) string {
+			mm := regexp.MustCompile(`instance_method\("(\w+)"\)`).FindStringSubmatch(m)
+			name := mm[1]
+			if name == "initialize" {
+				name = "init"
+			}
+			return "super." + name + "("
+		})
+		// 💡 this.send("name", a) / send(:name) → this.name(a)
+		s = regexp.MustCompile(`\bthis\.send\("(\w+)"(?:,\s*)?`).ReplaceAllString(s, "this.$1(")
+		s = regexp.MustCompile(`\bthis\.send\(:(\w+)(?:,\s*)?`).ReplaceAllString(s, "this.$1(")
+		s = regexp.MustCompile(`\bsend\("(\w+)"(?:,\s*)?`).ReplaceAllString(s, "this.$1(")
+		s = regexp.MustCompile(`\bsend\(:(\w+)(?:,\s*)?`).ReplaceAllString(s, "this.$1(")
+		// 💡 A.new（括弧なし）→ A()
+		s = replaceOutsideFunc(s, regexp.MustCompile(`\b([A-Z]\w*)\.new\b(\s*\()?`), func(m string) string {
+			mm := regexp.MustCompile(`^([A-Z]\w*)\.new\b(\s*\()?`).FindStringSubmatch(m)
+			if mm[2] != "" {
+				return m
+			}
+			return mm[1] + "()"
+		})
+	}
 	// 💡 呼び出しの書き換え（組み込み相当・生成ヘルパー）
 	s, err = c.rewriteCalls(s, c.callHandler)
 	if err != nil {
@@ -961,8 +1005,8 @@ func (c *revCtx) expr(s string) (string, error) {
 		return "", c.errf("%v", err)
 	}
 	s = c.rewritePropertyCalls(s)
-	// 💡 プロパティ形式の長さ
-	s = replaceOutside(s, regexp.MustCompile(`(\([^()]*\)|[\w]+(?:\.[\w]+)*)\.(?:length|size|count|Count|Length)\b`), "len($1)")
+	// 💡 プロパティ形式の長さ（クラス名・既知フィールドの count 等は除く）
+	s = c.rewriteLengthProperty(s)
 	// 💡 キャスト・型注釈の除去
 	s = c.stripCasts(s)
 	// 💡 数値リテラルの正規化
@@ -1035,12 +1079,90 @@ func phpConcat(s string) string {
 }
 
 // 💡 stripCasts はキャストと型注釈を取り除く
+// 💡 rewriteLengthProperty は xs.length 等を len(xs) へ戻す。A.count のような
+// 静的フィールドや既知フィールド名は長さとして扱わない
+func (c *revCtx) rewriteLengthProperty(s string) string {
+	re := regexp.MustCompile(`(\([^()]*\)|[\w]+(?:\.[\w]+)*)\.(length|size|count|Count|Length)\b`)
+	return replaceOutsideFunc(s, re, func(m string) string {
+		mm := re.FindStringSubmatch(m)
+		recv, prop := mm[1], mm[2]
+		if prop == "length" || prop == "Length" {
+			// 💡 length はフィールド名としても使われ得るが、生成コードでは長さが主
+			for _, fields := range c.classFields {
+				if fields[prop] && !strings.HasPrefix(recv, "(") {
+					parts := strings.Split(recv, ".")
+					if len(parts) == 1 && len(parts[0]) > 0 && parts[0][0] >= 'A' && parts[0][0] <= 'Z' {
+						return m
+					}
+				}
+			}
+			return "len(" + recv + ")"
+		}
+		parts := strings.Split(recv, ".")
+		last := parts[len(parts)-1]
+		if len(last) > 0 && last[0] >= 'A' && last[0] <= 'Z' {
+			return m
+		}
+		if recv == "this" || recv == "super" {
+			return m
+		}
+		for _, fields := range c.classFields {
+			if fields[prop] {
+				return m
+			}
+		}
+		return "len(" + recv + ")"
+	})
+}
+
+// 💡 stripPhpCasts は (string)(expr) / (int)(expr) 等のキャストを変換する
+func stripPhpCasts(s string) string {
+	for _, cast := range []struct{ name, fn string }{
+		{"string", "str"}, {"int", "int"}, {"integer", "int"},
+	} {
+		needle := "(" + cast.name + ")"
+		for {
+			idx := -1
+			for i := 0; i+len(needle) <= len(s); i++ {
+				if strings.HasPrefix(s[i:], needle) && !insideString(s, i) {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				break
+			}
+			j := idx + len(needle)
+			for j < len(s) && s[j] == ' ' {
+				j++
+			}
+			if j < len(s) && s[j] == '(' {
+				end := matchingClose(s, j)
+				if end < 0 {
+					break
+				}
+				s = s[:idx] + cast.fn + "(" + s[j+1:end] + ")" + s[end+1:]
+			} else {
+				k := j
+				for k < len(s) && (isIdentStart(s[k]) || (s[k] >= '0' && s[k] <= '9') || s[k] == '.' || s[k] == '$') {
+					k++
+				}
+				if k == j {
+					break
+				}
+				s = s[:idx] + cast.fn + "(" + s[j:k] + ")" + s[k:]
+			}
+		}
+	}
+	// 💡 float/double/bool/array キャストは値そのものとして扱う
+	s = replaceOutside(s, regexp.MustCompile(`\((?:float|double|bool|boolean|array|object)\)\s*`), "")
+	return s
+}
+
 func (c *revCtx) stripCasts(s string) string {
 	switch c.lang {
 	case "php":
-		s = replaceOutside(s, regexp.MustCompile(`\(string\)\s*(\([^()]*\)|\w+)`), "str($1)")
-		s = replaceOutside(s, regexp.MustCompile(`\(int\)\s*(\([^()]*\)|\w+)`), "int($1)")
-		s = replaceOutside(s, regexp.MustCompile(`\((?:float|double|bool|array)\)\s*`), "")
+		s = stripPhpCasts(s)
 	case "java", "csharp", "c", "cpp":
 		s = replaceOutside(s, regexp.MustCompile(`\((?:int|long|double|float|bool|boolean|char|String|string|object|Object|auto|size_t|unsigned|short|byte)\)\s*`), "")
 	case "rust", "kotlin", "swift":
@@ -1466,7 +1588,44 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 		switch name {
 		case "uniCheckType", "UniCheckType", "uni_check_type":
 			if len(args) >= 1 {
+				// 💡 lowering 先のクラス型検査は辞書表現では通らないため外す。
+				// 実クラス（TS/PHP 等）の検査は残す
+				if len(args) >= 2 {
+					want := strings.Trim(strings.TrimSpace(args[1]), "\"")
+					base := want
+					if i := strings.Index(base, "<"); i >= 0 {
+						base = base[:i]
+					}
+					switch base {
+					case "", "unknown", "any", "int", "float", "string", "bool", "null", "void", "list", "dict":
+					default:
+						for key := range c.dispatch {
+							if strings.HasPrefix(key, base+".") {
+								return args[0], true, nil
+							}
+						}
+					}
+				}
 				return "uniCheckType(" + join() + ")", true, nil
+			}
+		case "uniCallMember":
+			if len(args) >= 3 {
+				rest := args[2:]
+				// 💡 第3引数のリスト包みを外す
+				if len(rest) == 1 {
+					a := strings.TrimSpace(rest[0])
+					if (strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]")) ||
+						(strings.HasPrefix(a, "{") && strings.HasSuffix(a, "}")) {
+						inner := strings.TrimSpace(a[1 : len(a)-1])
+						if inner == "" {
+							rest = nil
+						} else {
+							rest = splitTop(inner, ',')
+						}
+					}
+				}
+				dargs := append([]string{args[0], args[1]}, rest...)
+				return c.resolveDispatch(dargs)
 			}
 		case "neg", "Neg", "uniNeg":
 			if len(args) == 1 {
@@ -1646,7 +1805,7 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 	// 💡 各言語の組み込み相当
 	switch name {
 	case "console.log", "System.out.println", "System.out.print",
-		"Console.WriteLine", "Console.Write", "println", "print":
+		"Console.WriteLine", "Console.Write", "System.Console.WriteLine", "System.Console.Write", "println", "print":
 		if c.lang == "c" || c.lang == "cpp" {
 			break
 		}
@@ -1819,34 +1978,17 @@ func (c *revCtx) resolveDispatch(args []string) (string, bool, error) {
 	}
 	rest := args[2:]
 	// 💡 言語ごとの追加引数の包みを外す
-	switch c.lang {
-	case "c":
-		if len(rest) >= 1 {
-			rest = rest[1:] // 💡 個数
-		}
-	case "cpp", "swift":
-		if len(rest) == 1 {
-			a := strings.TrimSpace(rest[0])
-			if (strings.HasPrefix(a, "{") && strings.HasSuffix(a, "}")) ||
-				(strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]")) {
-				inner := strings.TrimSpace(a[1 : len(a)-1])
-				if inner == "" {
-					rest = nil
-				} else {
-					rest = splitTop(inner, ',')
-				}
-			}
-		}
-	case "rust":
-		if len(rest) == 1 {
-			a := strings.TrimSpace(rest[0])
-			if strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]") {
-				inner := strings.TrimSpace(a[1 : len(a)-1])
-				if inner == "" {
-					rest = nil
-				} else {
-					rest = splitTop(inner, ',')
-				}
+	if c.lang == "c" && len(rest) >= 1 && regexp.MustCompile(`^\d+$`).MatchString(strings.TrimSpace(rest[0])) {
+		rest = rest[1:] // 💡 個数
+	} else if len(rest) == 1 {
+		a := strings.TrimSpace(rest[0])
+		if (strings.HasPrefix(a, "{") && strings.HasSuffix(a, "}")) ||
+			(strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]")) {
+			inner := strings.TrimSpace(a[1 : len(a)-1])
+			if inner == "" {
+				rest = nil
+			} else {
+				rest = splitTop(inner, ',')
 			}
 		}
 	}
@@ -1860,12 +2002,32 @@ func (c *revCtx) resolveDispatch(args []string) (string, bool, error) {
 			fnName = c.dispatch[cls+"."+method]
 		}
 	}
+	// 💡 _this / this は囲む lowering 関数（C_both 等）のクラスで特定する
+	if fnName == "" && (obj == "_this" || obj == "this" || obj == "__uniObj") {
+		if len(c.fnScopes) > 0 {
+			if cls := c.fnScopes[len(c.fnScopes)-1].className; cls != "" {
+				fnName = c.dispatch[cls+"."+method]
+			}
+		}
+		if fnName == "" && len(c.classStack) > 0 {
+			cls := c.classStack[len(c.classStack)-1].name
+			fnName = c.dispatch[cls+"."+method]
+		}
+	}
 	if fnName == "" {
 		if cands := c.dispatchByMethod[method]; len(cands) == 1 {
 			fnName = cands[0]
 		}
 	}
 	if fnName == "" {
+		// 💡 ヘルパー定義内（__uniObj）は通常のメンバー呼び出しへ。
+		// ラムダフィールド等は uniCallMember のまま残し、ヘルパーに委ねる
+		if obj == "__uniObj" {
+			return obj + "." + method + "(" + strings.Join(rest, ", ") + ")", true, nil
+		}
+		if len(c.dispatchByMethod[method]) == 0 {
+			return "uniCallMember(" + obj + ", \"" + method + "\", [" + strings.Join(rest, ", ") + "])", true, nil
+		}
 		return "", false, c.errf("メソッド %s のクラスを特定できないため逆変換できません", method)
 	}
 	all := append([]string{obj}, rest...)
@@ -2559,15 +2721,100 @@ func (c *revCtx) prescanGeneratedFor(lines []string, rewrite map[int]string) {
 func newRevCtx(lang, src string) *revCtx {
 	return &revCtx{
 		lang:             lang,
+		src:              src,
 		generated:        detectGenerated(lang, src),
 		declared:         map[string]bool{},
 		varClass:         map[string]string{},
 		dispatch:         map[string]string{},
 		dispatchByMethod: map[string][]string{},
 		skipLines:        map[int]bool{},
+		staticInits:      map[string]string{},
+		staticInitSkip:   map[int]bool{},
+		staticFields:     map[string]string{},
+		staticVars:       map[string]bool{},
+		staticVarEmitted: map[string]bool{},
+		rubyInserted:     map[int]int{},
 		skipDepth:        -1,
 		classFields:      map[string]map[string]bool{},
 		classMethods:     map[string]map[string]bool{},
+	}
+}
+
+// 💡 prescanStaticInits は null/無初期化で宣言された静的・グローバル変数へ、
+// 後続のリテラル代入（A.count = 0 等）を初期化子として寄せる。
+// 型検査で null と数値の加算にならないようにするため
+func (c *revCtx) prescanStaticInits(lines []string) {
+	declNull := map[string]bool{}
+	classFieldNull := map[string]bool{}
+	literal := regexp.MustCompile(`^(-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|true|false|null|nil|None|\[.*\]|\{.*\}|V::Num\(-?[\d.]+\)|vnum\(-?[\d.]+\))$`)
+	depth := 0
+	curClass := ""
+	classDepth := -1
+	for i, raw := range lines {
+		t := strings.TrimSpace(stripLineComment(raw, "//"))
+		if t == "" {
+			continue
+		}
+		if m := regexp.MustCompile(`^(?:public\s+|private\s+|internal\s+|final\s+|open\s+|abstract\s+|sealed\s+|data\s+)*(?:class|struct|interface|trait)\s+(\w+)`).FindStringSubmatch(t); m != nil && strings.Contains(t, "{") {
+			curClass = m[1]
+			classDepth = depth
+		}
+		// 💡 宣言（null / 無初期化）
+		if m := regexp.MustCompile(`^thread_local!\s*\{\s*static\s+UNI_STATIC_(\w+)\s*:`).FindStringSubmatch(t); m != nil {
+			declNull[m[1]] = true
+		} else if m := regexp.MustCompile(`^(?:var|let|val)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(null|nil|None))?;?$`).FindStringSubmatch(t); m != nil {
+			// 💡 初期化子なし、または null 初期化の宣言
+			if !strings.Contains(t, "=") || m[2] != "" {
+				declNull[m[1]] = true
+			}
+		} else if m := regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)*static\s+(\w+)[?!]?(?:\s*:\s*[^=]+)?(?:\s*=\s*(null|nil|undefined))?;?$`).FindStringSubmatch(t); m != nil && c.lang == "typescript" {
+			name := m[1]
+			if curClass != "" {
+				classFieldNull[curClass+"."+name] = true
+				declNull[curClass+"_"+name] = true
+				if c.lang == "php" {
+					c.staticFields[curClass+"_"+name] = curClass + "." + name
+				}
+			}
+			declNull[name] = true
+		} else if m := regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|internal\s+)*(?:static\s+)(?:[\w:<>\[\], ?*&]+\s+)?\$?(\w+)\s*(?:=\s*(null|nil))?;?$`).FindStringSubmatch(t); m != nil && !strings.Contains(t, "(") {
+			// 💡 static フィールド宣言（TS: static count: any; / PHP: public static $count; 等）
+			name := m[1]
+			if curClass != "" {
+				classFieldNull[curClass+"."+name] = true
+				declNull[curClass+"_"+name] = true
+				if c.lang == "php" {
+					c.staticFields[curClass+"_"+name] = curClass + "." + name
+				}
+			}
+			declNull[name] = true
+		} else if m := regexp.MustCompile(`^V\s+(\w+)\s*;$`).FindStringSubmatch(t); m != nil {
+			declNull[m[1]] = true
+		} else if m := regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|internal\s+|final\s+|const\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s+(\w+)\s*(?:=\s*(null|nil))?;?$`).FindStringSubmatch(t); m != nil && !strings.Contains(t, "(") {
+			if !strings.Contains(t, "=") || m[2] != "" {
+				declNull[m[1]] = true
+			}
+		}
+		// 💡 代入（最上位 / main 直下のみ、リテラルのみ寄せる）
+		if depth <= 1 {
+			if m := regexp.MustCompile(`^([A-Z]\w*)\.(\w+)\s*=\s*(.+?);?$`).FindStringSubmatch(t); m != nil {
+				key := m[1] + "." + m[2]
+				if classFieldNull[key] && c.staticInits[key] == "" && literal.MatchString(strings.TrimSpace(m[3])) {
+					c.staticInits[key] = strings.TrimSpace(m[3])
+					c.staticInitSkip[i] = true
+				}
+			} else if m := regexp.MustCompile(`^(\w+)\s*=\s*(.+?);?$`).FindStringSubmatch(t); m != nil {
+				if declNull[m[1]] && c.staticInits[m[1]] == "" && literal.MatchString(strings.TrimSpace(m[2])) {
+					c.staticInits[m[1]] = strings.TrimSpace(m[2])
+					c.staticInitSkip[i] = true
+				}
+			}
+		}
+		depth += braceDelta(t)
+		if curClass != "" && depth <= classDepth {
+			curClass = ""
+			classDepth = -1
+		}
 	}
 }
 
@@ -2575,7 +2822,7 @@ func newRevCtx(lang, src string) *revCtx {
 func braceToUni(lang, src string) (string, error) {
 	if lang == "php" {
 		// 💡 Counter::$make 形式をグローバル変数へ寄せる
-		src = regexp.MustCompile(`([A-Z]\w*)::\$(\w+)`).ReplaceAllString(src, "$1_$2")
+		src = regexp.MustCompile(`([A-Z]\w*)::\$(\w+)`).ReplaceAllString(src, "${1}_$2")
 		// 💡 async 本体の UniTask 外枠を外す
 		lines := strings.Split(src, "\n")
 		var out []string
@@ -2700,11 +2947,15 @@ func braceToUni(lang, src string) (string, error) {
 	c := newRevCtx(lang, src)
 	lines := revLines(src, false)
 	c.prescanDispatch(lines)
+	c.prescanStaticInits(lines)
 	rewrite := c.prescanWrappers(lines)
 	c.prescanGeneratedTry(lines, rewrite)
 	c.prescanGeneratedFor(lines, rewrite)
 	for i, raw := range lines {
 		c.lineNo = i + 1
+		if c.staticInitSkip[i] {
+			continue
+		}
 		if c.skipLines[i] {
 			if c.skipDepth >= 0 {
 				c.depth += braceDelta(raw)
@@ -2743,6 +2994,22 @@ func braceToUni(lang, src string) (string, error) {
 			if c.depth <= c.skipDepth {
 				c.skipDepth = -1
 			}
+			continue
+		}
+		if m := regexp.MustCompile(`^thread_local!\s*\{\s*static\s+UNI_STATIC_(\w+)\s*:`).FindStringSubmatch(content); m != nil {
+			// 💡 Rust の静的フィールド宣言をグローバル変数として出す
+			init := c.staticInits[m[1]]
+			if init == "" {
+				init = "null"
+			} else {
+				v, err := c.expr(init)
+				if err != nil {
+					return "", err
+				}
+				init = v
+			}
+			c.declared[m[1]] = true
+			c.emit("let " + m[1] + " = " + init)
 			continue
 		}
 		if c.isPreludeLine(content) {
@@ -2815,6 +3082,7 @@ func (c *revCtx) closeBlock() {
 	}
 	if len(c.fnScopes) > 0 && c.fnScopes[len(c.fnScopes)-1].depthBefore == c.depth-1 {
 		c.fnScopes = c.fnScopes[:len(c.fnScopes)-1]
+		c.curFn = ""
 	}
 	c.depth--
 	c.emit("}")
@@ -2953,10 +3221,55 @@ func (c *revCtx) isPreludeLine(content string) bool {
 	return false
 }
 
+// 💡 isImportLine は import/using/use/package 行か調べる
+func (c *revCtx) isImportLine(content string) bool {
+	return regexp.MustCompile(`^(import|using|use|package)\s+`).MatchString(content)
+}
+
+// 💡 checkImportLine は import 行を判定する
+func (c *revCtx) checkImportLine(content string) error {
+	if !c.isImportLine(content) {
+		return nil
+	}
+	switch c.lang {
+	case "typescript":
+		if strings.HasPrefix(content, "import type ") {
+			return nil
+		}
+		return c.errf("%s は未対応です（UniLangにモジュール機構がありません）", content)
+	case "php":
+		return c.errf("%s は未対応です（UniLangにモジュール機構がありません）", content)
+	case "rust":
+		return c.errf("%s は未対応です（UniLangにモジュール機構がなく、対応する組み込みもありません）", content)
+	case "kotlin":
+		// 💡 import kotlin.math.sqrt 等、使われる名前に対応する組み込みがなければ明示エラー
+		if m := regexp.MustCompile(`^import\s+[\w.]+\.(\w+)$`).FindStringSubmatch(content); m != nil {
+			rest := strings.Replace(c.src, content, "", 1)
+			if regexp.MustCompile(`\b` + regexp.QuoteMeta(m[1]) + `\b`).MatchString(rest) {
+				return c.errf("%s は未対応です（UniLangにモジュール機構がなく、%s に対応する組み込みもありません）", content, m[1])
+			}
+		}
+		if strings.HasSuffix(content, ".*") {
+			return c.errf("%s は未対応です（UniLangにモジュール機構がありません）", content)
+		}
+		return nil
+	default:
+		// 💡 Java/C#/Swift/C/C++ の生成コード import は既知の組み込みへ寄せ済み
+		return nil
+	}
+}
+
 // 💡 processLine は波括弧言語の1行（論理行）を変換する
 func (c *revCtx) processLine(content string) error {
 	content = strings.TrimSpace(content)
 	if content == "" {
+		return nil
+	}
+	// 💡 import 系: 型のみ・生成コードの既知 import は落とし、それ以外は明示エラー
+	if err := c.checkImportLine(content); err != nil {
+		return err
+	}
+	if c.isImportLine(content) {
 		return nil
 	}
 	// 💡 ディレクティブ・前置部
@@ -3518,6 +3831,7 @@ func (c *revCtx) processClass(content string) (bool, error) {
 		c.classMethods[name] = map[string]bool{}
 	}
 	c.emit(header)
+	c.rubyClassOutIdx = len(c.out) - 1
 	c.depth++
 	if injectInit != "" {
 		c.emit(injectInit)
@@ -3606,10 +3920,20 @@ func (c *revCtx) processFn(content string) (bool, error) {
 		return true, nil
 	}
 	scope := revScope{depthBefore: c.depth, names: map[string]bool{}}
+	// 💡 lowering 関数 C_both 等はクラス C の文脈として覚える
+	if i := strings.Index(name, "_"); i > 0 {
+		if _, ok := c.dispatch[name[:i]+"."+name[i+1:]]; ok {
+			scope.className = name[:i]
+		}
+	}
+	if c.inClassDirect() {
+		scope.className = c.classStack[len(c.classStack)-1].name
+	}
 	for _, p := range params {
 		scope.names[p] = true
 	}
 	c.fnScopes = append(c.fnScopes, scope)
+	c.curFn = name
 	c.openBlock(header, nil)
 	if h.inject != "" {
 		c.emit(h.inject)
@@ -4053,7 +4377,9 @@ func (c *revCtx) processFor(content string) error {
 
 // 📌 フィールド・宣言
 
-// 💡 processField はクラス直下のフィールド宣言を処理する
+// 💡 processField はクラス直下のフィールド宣言を処理する。
+// 初期化子は保持し、null 初期化は無初期化宣言へ戻す（型検査で
+// null 型に固定されないようにするため）
 func (c *revCtx) processField(content string) (bool, error) {
 	s := stripSemi(content)
 	// 💡 プロパティ形式 C#: public int X { get; set; }
@@ -4067,42 +4393,84 @@ func (c *revCtx) processField(content string) (bool, error) {
 		}
 		return true, nil
 	}
-	hasInit := topLevelIndex(s, '=') >= 0
+	var fname, init string
+	hasInit := false
 	isField := false
 	switch c.lang {
 	case "typescript":
-		isField = regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*\w+[?!]?\s*:\s*[\w<>\[\]| ]+$`).MatchString(s) ||
-			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)+\w+(\s*:\s*[\w<>\[\]| ]+)?$`).MatchString(s) ||
-			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*\w+\??\s*(?::\s*[\w<>\[\]| ]+)?\s*=\s*.+$`).MatchString(s)
-	case "php":
-		isField = regexp.MustCompile(`^(?:public|private|protected|var)(?:\s+\??[\w|]+)?\s+\$\w+$`).MatchString(s)
-	case "kotlin":
-		isField = regexp.MustCompile(`^(?:lateinit\s+)?(?:var|val)\s+\w+\s*:\s*[\w<>\[\], ?]+$`).MatchString(s)
-	case "swift":
-		isField = regexp.MustCompile(`^(?:public\s+|private\s+|internal\s+|fileprivate\s+|final\s+|lazy\s+)*(?:var|let)\s+\w+\s*:\s*[\w<>\[\], ?]+$`).MatchString(s)
-	case "java", "csharp", "cpp":
-		isField = regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|internal\s+|final\s+|const\s+|volatile\s+|transient\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s+\w+$`).MatchString(s)
-	case "rust":
-		isField = regexp.MustCompile(`^(?:pub\s+)?\w+\s*:\s*[\w<>\[\], &]+$`).MatchString(s)
-	}
-	if isField {
-		if len(c.classStack) > 0 {
-			cls := c.classStack[len(c.classStack)-1].name
-			if c.classFields[cls] == nil {
-				c.classFields[cls] = map[string]bool{}
-			}
-			if fname := extractFieldName(s); fname != "" {
-				c.classFields[cls][fname] = true
-			}
+		if m := regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+|declare\s+)*(\w+)[?!]?(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$`).FindStringSubmatch(s); m != nil {
+			fname, init, isField = m[1], m[2], true
+			hasInit = m[2] != ""
 		}
-		if fname := extractFieldName(s); fname != "" {
-			prefix := "let "
-			if strings.HasPrefix(s, "static ") {
-				prefix = "static let "
+	case "php":
+		if m := regexp.MustCompile(`^(?:public|private|protected|var)(?:\s+static)?(?:\s+\??[\w|]+)?\s+\$(\w+)(?:\s*=\s*(.+))?$`).FindStringSubmatch(s); m != nil {
+			fname, init, isField = m[1], m[2], true
+			hasInit = m[2] != ""
+		} else if m := regexp.MustCompile(`^static\s+(?:public|private|protected)?(?:\s+\??[\w|]+)?\s+\$(\w+)(?:\s*=\s*(.+))?$`).FindStringSubmatch(s); m != nil {
+			fname, init, isField = m[1], m[2], true
+			hasInit = m[2] != ""
+		}
+	case "kotlin":
+		if m := regexp.MustCompile(`^(?:private\s+|public\s+|protected\s+|internal\s+|lateinit\s+|const\s+|open\s+|final\s+|override\s+)*(?:var|val)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$`).FindStringSubmatch(s); m != nil {
+			fname, init, isField = m[1], m[2], true
+			hasInit = m[2] != ""
+		}
+	case "swift":
+		if m := regexp.MustCompile(`^(?:public\s+|private\s+|internal\s+|fileprivate\s+|final\s+|lazy\s+|static\s+|class\s+|weak\s+|unowned\s+)*(?:var|let)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$`).FindStringSubmatch(s); m != nil {
+			fname, init, isField = m[1], m[2], true
+			hasInit = m[2] != ""
+		}
+	case "java", "csharp", "c", "cpp":
+		if m := regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|internal\s+|static\s+|final\s+|const\s+|volatile\s+|transient\s+|readonly\s+|sealed\s+|new\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s*\*?\s*&?\s*(\w+)(?:\[\d*\])?(?:\s*=\s*(.+))?$`).FindStringSubmatch(s); m != nil {
+			fname, init, isField = m[1], m[2], true
+			hasInit = m[2] != ""
+		}
+	case "rust":
+		if m := regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*[\w<>\[\], &]+$`).FindStringSubmatch(s); m != nil {
+			fname, isField = m[1], true
+		}
+	}
+	if !isField || fname == "" {
+		if topLevelIndex(s, '=') >= 0 && regexp.MustCompile(`^(?:public|private|protected|internal|var|let|val|readonly|final|const|static)\b`).MatchString(s) && !strings.Contains(s, "(") {
+			return true, c.errf("フィールド初期化子の形式が未対応です: %s", content)
+		}
+		return false, nil
+	}
+	cls := ""
+	if len(c.classStack) > 0 {
+		cls = c.classStack[len(c.classStack)-1].name
+		if c.classFields[cls] == nil {
+			c.classFields[cls] = map[string]bool{}
+		}
+		c.classFields[cls][fname] = true
+	}
+	isStatic := regexp.MustCompile(`\bstatic\b`).MatchString(s) || (c.lang == "swift" && regexp.MustCompile(`\bclass\s+(?:var|let)\b`).MatchString(s))
+	if isStatic && c.lang == "php" && cls != "" {
+		c.staticFields[cls+"_"+fname] = cls + "." + fname
+	}
+	isPrivate := regexp.MustCompile(`\bprivate\b`).MatchString(s) && !strings.HasPrefix(fname, "_uni_priv")
+	prefix := ""
+	if isPrivate {
+		prefix += "private "
+	}
+	if isStatic {
+		prefix += "static "
+	}
+	prefix += "let "
+	initTrim := strings.TrimSpace(init)
+	nullInit := !hasInit || initTrim == "null" || initTrim == "nil" || initTrim == "None" || initTrim == "undefined"
+	if nullInit {
+		if isStatic {
+			// 💡 後続の静的代入を初期化子として寄せる
+			raw := ""
+			for _, key := range []string{cls + "." + fname, cls + "_" + fname, fname} {
+				if c.staticInits[key] != "" {
+					raw = c.staticInits[key]
+					break
+				}
 			}
-			if hasInit {
-				init := strings.TrimSpace(s[strings.Index(s, "=")+1:])
-				v, err := c.expr(init)
+			if raw != "" {
+				v, err := c.expr(raw)
 				if err != nil {
 					return true, err
 				}
@@ -4110,17 +4478,17 @@ func (c *revCtx) processField(content string) (bool, error) {
 			} else {
 				c.emit(prefix + fname + " = null")
 			}
+		} else {
+			c.emit(prefix + fname)
 		}
 		return true, nil
 	}
-	if hasInit {
-		// 💡 初期化子付きフィールドらしき宣言
-		if regexp.MustCompile(`^(?:public|private|protected|internal|var|let|val|readonly|final|const|static)\b`).MatchString(s) &&
-			!strings.Contains(s, "(") {
-			return true, c.errf("フィールド初期化子は未対応です（init へ移してください）: %s", content)
-		}
+	v, err := c.declRHS(initTrim)
+	if err != nil {
+		return true, err
 	}
-	return false, nil
+	c.emit(prefix + fname + " = " + v)
+	return true, nil
 }
 
 // 💡 extractFieldName はフィールド宣言から名前を取り出す
@@ -4204,7 +4572,7 @@ func (c *revCtx) processDecl(content string) (bool, error) {
 		// 💡 Java/C#/C/C++
 		// 💡 C++ のスタックオブジェクト宣言 Dog dog("Pochi"); / Dog dog;
 		if c.lang == "cpp" {
-			if m := regexp.MustCompile(`^([A-Z]\w*)\s+(\w+)(?:\((.*)\))?$`).FindStringSubmatch(s); m != nil {
+			if m := regexp.MustCompile(`^([A-Z]\w*)\s+(\w+)(?:\((.*)\))?$`).FindStringSubmatch(s); m != nil && m[1] != "V" {
 				args := ""
 				if m[3] != "" {
 					v, err := c.exprList(m[3])
@@ -4243,7 +4611,15 @@ func (c *revCtx) emitDecl(name, rhs string) error {
 	if len(c.fnScopes) > 0 {
 		c.fnScopes[len(c.fnScopes)-1].names[name] = true
 	}
-	if strings.TrimSpace(rhs) == "" {
+	if strings.TrimSpace(rhs) == "" || strings.TrimSpace(rhs) == "null" || strings.TrimSpace(rhs) == "nil" || strings.TrimSpace(rhs) == "None" {
+		if raw := c.staticInits[name]; raw != "" {
+			v, err := c.expr(raw)
+			if err != nil {
+				return err
+			}
+			c.emit("let " + name + " = " + v)
+			return nil
+		}
 		c.emit("let " + name + " = null")
 		return nil
 	}
@@ -4556,6 +4932,25 @@ func (c *revCtx) processStmt(content string) error {
 		if err != nil {
 			return err
 		}
+		// 💡 init 内の this.x = null は let x へ寄せる（型固定防止）
+		if c.curFn == "init" && v == "null" && len(c.classStack) > 0 {
+			if m := regexp.MustCompile(`^this\.(\w+)$`).FindStringSubmatch(t); m != nil {
+				cls := c.classStack[len(c.classStack)-1].name
+				if c.classFields[cls] == nil {
+					c.classFields[cls] = map[string]bool{}
+				}
+				if !c.classFields[cls][m[1]] {
+					c.classFields[cls][m[1]] = true
+					pos := c.rubyClassOutIdx + 1 + c.rubyInserted[c.rubyClassOutIdx]
+					c.rubyInserted[c.rubyClassOutIdx]++
+					line := strings.Repeat("    ", c.classStack[len(c.classStack)-1].depthBefore+1) + "let " + m[1]
+					c.out = append(c.out, "")
+					copy(c.out[pos+1:], c.out[pos:])
+					c.out[pos] = line
+				}
+				return nil
+			}
+		}
 		// 💡 PHP/Ruby 的な初出代入は宣言として扱う（PHP）
 		if c.lang == "php" && identRe.MatchString(t) && !c.declared[t] {
 			c.declared[t] = true
@@ -4660,13 +5055,19 @@ func rubyToUni(src string) (string, error) {
 		src = replaceOutsideStrings(src, regexp.MustCompile(`\buni_str\(`), "str(")
 		src = replaceOutsideStrings(src, regexp.MustCompile(`\buni_await\(`), "await (")
 		// 💡 Counter.instance_variable_set(:@make, v) → Counter_make = v
-		src = regexp.MustCompile(`(?m)^([A-Z]\w*)\.instance_variable_set\(:@(\w+),\s*(.+)\)$`).ReplaceAllString(src, "$1_$2 = $3")
-		src = regexp.MustCompile(`([A-Z]\w*)\.instance_variable_get\(:@(\w+)\)`).ReplaceAllString(src, "$1_$2")
+		src = regexp.MustCompile(`(?m)^(\s*)([A-Z]\w*)\.instance_variable_set\(:@(\w+),\s*(.+)\)$`).ReplaceAllString(src, "$1${2}_$3 = $4")
+		src = regexp.MustCompile(`([A-Z]\w*)\.instance_variable_get\(:@(\w+)\)`).ReplaceAllString(src, "${1}_$2")
 		// 💡 obj.instance_variable_get(:@field) → obj.field
 		src = regexp.MustCompile(`([\w\]]+)\.instance_variable_get\(:@(\w+)\)`).ReplaceAllString(src, "$1.$2")
-		src = regexp.MustCompile(`(?m)^([\w\]]+)\.instance_variable_set\(:@(\w+),\s*(.+)\)$`).ReplaceAllString(src, "$1.$2 = $3")
+		src = regexp.MustCompile(`(?m)^(\s*)([\w\]]+)\.instance_variable_set\(:@(\w+),\s*(.+)\)$`).ReplaceAllString(src, "$1$2.$3 = $4")
 	}
 	c := newRevCtx("ruby", src)
+	// 💡 instance_variable 由来の静的変数はグローバルとして先に宣言扱いにする
+	for _, line := range strings.Split(src, "\n") {
+		if m := regexp.MustCompile(`^([A-Z]\w*_\w+)\s*=`).FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			c.staticVars[m[1]] = true
+		}
+	}
 	lines := revLines(src, true)
 	type frame struct{ kind string }
 	var stack []frame
@@ -4681,6 +5082,9 @@ func rubyToUni(src string) (string, error) {
 				if u == "attr_reader" || u == "attr_writer" || u == "private" || u == "protected" || u == "public" {
 					break
 				}
+				if u == "require" || u == "require_relative" {
+					return "", c.errf("%s は未対応です（UniLangにモジュール機構がありません）: %s", strings.TrimSpace(u), content)
+				}
 				return "", c.errf("%s は未対応です", strings.TrimSpace(u))
 			}
 		}
@@ -4688,6 +5092,50 @@ func rubyToUni(src string) (string, error) {
 			continue
 		}
 		if strings.HasPrefix(content, "attr_accessor") || strings.HasPrefix(content, "attr_reader") || strings.HasPrefix(content, "attr_writer") {
+			// 💡 attr_accessor :x, :y はフィールド宣言として出す
+			rest := strings.TrimSpace(content[strings.Index(content, " ")+1:])
+			for _, part := range strings.Split(rest, ",") {
+				name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), ":"))
+				if identRe.MatchString(name) && len(c.classStack) > 0 {
+					cls := c.classStack[len(c.classStack)-1].name
+					if c.classFields[cls] == nil {
+						c.classFields[cls] = map[string]bool{}
+					}
+					if !c.classFields[cls][name] {
+						c.classFields[cls][name] = true
+						c.emit("let " + name)
+					}
+				}
+			}
+			continue
+		}
+		// 💡 xs = recv.map { |x| expr } / select をループへ展開する
+		if m := regexp.MustCompile(`^(\w+)\s*=\s*(.+)\.(map|select|filter)\s*\{\s*\|(\w+)\|\s*(.+)\}$`).FindStringSubmatch(content); m != nil {
+			recv, err := c.expr(strings.TrimSpace(m[2]))
+			if err != nil {
+				return "", err
+			}
+			body, err := c.expr(strings.TrimSpace(m[5]))
+			if err != nil {
+				return "", err
+			}
+			c.declared[m[4]] = true
+			if !c.declared[m[1]] {
+				c.declared[m[1]] = true
+				c.emit("let " + m[1] + " = []")
+			} else {
+				c.emit(m[1] + " = []")
+			}
+			inc := ""
+			c.openBlock("for "+m[4]+" in "+recv+" {", &inc)
+			if m[3] == "map" {
+				c.emit(m[1] + " = push(" + m[1] + ", " + body + ")")
+			} else {
+				c.openBlock("if "+body+" {", nil)
+				c.emit(m[1] + " = push(" + m[1] + ", " + m[4] + ")")
+				c.closeBlock()
+			}
+			c.closeBlock()
 			continue
 		}
 		if strings.Contains(content, " do |") || strings.HasSuffix(content, " do") {
@@ -4714,6 +5162,27 @@ func rubyToUni(src string) (string, error) {
 				stack = stack[:len(stack)-1]
 				c.closeBlock()
 			}
+			// 💡 Ruby の暗黙 return: def 直下の最後の式文へ return を補う
+			if stack[len(stack)-1].kind == "def" && len(c.out) > 0 {
+				last := c.out[len(c.out)-1]
+				trimmedLast := strings.TrimSpace(last)
+				indent := last[:len(last)-len(strings.TrimLeft(last, " "))]
+				if len(indent) == c.depth*4 && trimmedLast != "}" &&
+					!strings.HasPrefix(trimmedLast, "return") &&
+					!strings.HasPrefix(trimmedLast, "print(") &&
+					!strings.HasPrefix(trimmedLast, "let ") &&
+					!strings.HasPrefix(trimmedLast, "if ") &&
+					!strings.HasPrefix(trimmedLast, "for ") &&
+					!strings.HasPrefix(trimmedLast, "while ") &&
+					!strings.HasPrefix(trimmedLast, "throw") &&
+					trimmedLast != "break" && trimmedLast != "continue" &&
+					!strings.Contains(trimmedLast, " = ") {
+					c.out[len(c.out)-1] = indent + "return " + trimmedLast
+				}
+			}
+			if stack[len(stack)-1].kind == "def" {
+				c.curFn = ""
+			}
 			stack = stack[:len(stack)-1]
 			c.closeBlock()
 		case regexp.MustCompile(`^class\s+(\w+)(?:\s*<\s*(\w+))?$`).MatchString(content):
@@ -4724,6 +5193,7 @@ func rubyToUni(src string) (string, error) {
 			}
 			c.classStack = append(c.classStack, revClass{name: m[1], depthBefore: c.depth})
 			c.emit(header + " {")
+			c.rubyClassOutIdx = len(c.out) - 1
 			c.depth++
 			stack = append(stack, frame{"class"})
 		case regexp.MustCompile(`^(async\s+)?def\s+(?:self\.)?(\w+)(?:\((.*)\))?$`).MatchString(content):
@@ -4750,6 +5220,7 @@ func rubyToUni(src string) (string, error) {
 			if m[2] != "" && len(c.classStack) > 0 {
 				prefix = "static " + prefix
 			}
+			c.curFn = name
 			c.openBlock(prefix+name+"("+strings.Join(params, ", ")+") {", nil)
 			stack = append(stack, frame{"def"})
 		case strings.HasPrefix(content, "def "):
@@ -5038,7 +5509,33 @@ func (c *revCtx) rubyStmt(content string, lines []string, idx int) error {
 		if err != nil {
 			return err
 		}
-		if identRe.MatchString(t) && !c.declared[t] {
+		// 💡 initialize 内の this.x = null は let x へ寄せる（型固定防止）
+		if c.curFn == "init" && v == "null" && len(c.classStack) > 0 {
+			if m := regexp.MustCompile(`^this\.(\w+)$`).FindStringSubmatch(t); m != nil {
+				cls := c.classStack[len(c.classStack)-1].name
+				if c.classFields[cls] == nil {
+					c.classFields[cls] = map[string]bool{}
+				}
+				if !c.classFields[cls][m[1]] {
+					c.classFields[cls][m[1]] = true
+					pos := c.rubyClassOutIdx + 1 + c.rubyInserted[c.rubyClassOutIdx]
+					c.rubyInserted[c.rubyClassOutIdx]++
+					line := strings.Repeat("    ", c.depth-1) + "let " + m[1]
+					c.out = append(c.out, "")
+					copy(c.out[pos+1:], c.out[pos:])
+					c.out[pos] = line
+				}
+				return nil
+			}
+		}
+		if identRe.MatchString(t) && c.staticVars[t] && c.depth == 0 && !c.staticVarEmitted[t] {
+			c.staticVarEmitted[t] = true
+			c.declared[t] = true
+			c.trackVarClass(t, v)
+			c.emit("let " + t + " = " + v)
+			return nil
+		}
+		if identRe.MatchString(t) && !c.declared[t] && !c.staticVars[t] {
 			c.declared[t] = true
 			c.trackVarClass(t, v)
 			c.emit("let " + t + " = " + v)
