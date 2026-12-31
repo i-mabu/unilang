@@ -1233,3 +1233,394 @@ static bool uniAsBool(const V& v) {
 }
 
 `
+
+const pythonCheckHelper = `def uni_type_parts(t):
+    i = t.find("<")
+    if i < 0 or not t.endswith(">"):
+        return t, []
+    inner = t[i + 1:-1]
+    args = []
+    depth = 0
+    start = 0
+    for j, c in enumerate(inner):
+        if c == "<":
+            depth += 1
+        elif c == ">":
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append(inner[start:j].strip())
+            start = j + 1
+    args.append(inner[start:].strip())
+    return t[:i], args
+def uni_actual_type(v):
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, int):
+        return "int"
+    if isinstance(v, float):
+        return "int" if v == int(v) else "float"
+    if isinstance(v, str):
+        return "string"
+    if isinstance(v, list):
+        return "list"
+    if isinstance(v, dict):
+        cls = v.get("__class")
+        if isinstance(cls, str):
+            tags = v.get("__typeArgs")
+            if isinstance(tags, list) and tags:
+                return cls + "<" + ",".join(str(x) for x in tags) + ">"
+            return cls
+        return "dict"
+    tags = getattr(v, "_uni_type_args", None)
+    if isinstance(tags, list) and tags:
+        return type(v).__name__ + "<" + ",".join(str(x) for x in tags) + ">"
+    return type(v).__name__
+def uni_type_name_compatible(want, got):
+    if want == got or want in ("unknown", "any") or got in ("unknown", "any"):
+        return True
+    if want == "float" and got == "int":
+        return True
+    wb, wa = uni_type_parts(want)
+    gb, ga = uni_type_parts(got)
+    if wb != gb or len(wa) != len(ga):
+        return False
+    return all(uni_type_name_compatible(a, b) for a, b in zip(wa, ga))
+def uniCheckType(v, want, allowed):
+    base, args = uni_type_parts(want)
+    ok = True
+    if base in ("any", "unknown", ""):
+        return v
+    elif base == "int":
+        ok = (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, float) and v == int(v))
+    elif base == "float":
+        ok = (isinstance(v, (int, float)) and not isinstance(v, bool))
+    elif base == "string":
+        ok = isinstance(v, str)
+    elif base == "bool":
+        ok = isinstance(v, bool)
+    elif base in ("null", "void"):
+        ok = v is None
+    elif base == "list":
+        ok = isinstance(v, list)
+        if ok and args:
+            for e in v:
+                uniCheckType(e, args[0], "")
+    elif base == "dict":
+        ok = isinstance(v, dict)
+        if ok and len(args) > 1:
+            for k, e in v.items():
+                if k not in ("__class", "__typeArgs"):
+                    uniCheckType(e, args[1], "")
+    else:
+        if allowed == "":
+            return v
+        allowed_names = allowed.split(",")
+        if isinstance(v, dict):
+            cls = v.get("__class")
+            ok = cls in allowed_names
+            if ok and args:
+                tags = v.get("__typeArgs")
+                if isinstance(tags, list):
+                    ok = len(tags) == len(args) and all(uni_type_name_compatible(a, str(b)) for a, b in zip(args, tags))
+                else:
+                    v["__typeArgs"] = list(args)
+        else:
+            ok = type(v).__name__ in allowed_names
+            if ok and args:
+                tags = getattr(v, "_uni_type_args", None)
+                if isinstance(tags, list):
+                    ok = len(tags) == len(args) and all(uni_type_name_compatible(a, str(b)) for a, b in zip(args, tags))
+                else:
+                    try:
+                        v._uni_type_args = list(args)
+                    except Exception:
+                        pass
+    if not ok:
+        raise Exception("型検査エラー: 期待 " + want + "、実際 " + uni_actual_type(v))
+    return v
+`
+
+const jsCheckHelper = `function uniTypeParts(t) {
+  const i = t.indexOf("<");
+  if (i < 0 || !t.endsWith(">")) return [t, []];
+  const inner = t.slice(i + 1, -1);
+  const args = [];
+  let depth = 0;
+  let start = 0;
+  for (let j = 0; j < inner.length; j++) {
+    const c = inner[j];
+    if (c === "<") depth++;
+    else if (c === ">") depth--;
+    else if (c === "," && depth === 0) { args.push(inner.slice(start, j).trim()); start = j + 1; }
+  }
+  args.push(inner.slice(start).trim());
+  return [t.slice(0, i), args];
+}
+function uniActualType(v) {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "boolean") return "bool";
+  if (typeof v === "number") return Number.isInteger(v) ? "int" : "float";
+  if (typeof v === "string") return "string";
+  if (Array.isArray(v)) return "list";
+  if (typeof v === "object") {
+    if (typeof v.__class === "string") {
+      if (Array.isArray(v.__typeArgs) && v.__typeArgs.length > 0) return v.__class + "<" + v.__typeArgs.join(",") + ">";
+      return v.__class;
+    }
+    const name = v.constructor && v.constructor.name ? v.constructor.name : "dict";
+    if (name !== "Object" && Array.isArray(v.__typeArgs) && v.__typeArgs.length > 0) return name + "<" + v.__typeArgs.join(",") + ">";
+    return name === "Object" ? "dict" : name;
+  }
+  return typeof v;
+}
+function uniTypeNameCompatible(want, got) {
+  if (want === got || want === "unknown" || want === "any" || got === "unknown" || got === "any") return true;
+  if (want === "float" && got === "int") return true;
+  const wp = uniTypeParts(want);
+  const gp = uniTypeParts(got);
+  if (wp[0] !== gp[0] || wp[1].length !== gp[1].length) return false;
+  for (let i = 0; i < wp[1].length; i++) {
+    if (!uniTypeNameCompatible(wp[1][i], gp[1][i])) return false;
+  }
+  return true;
+}
+function uniCheckType(v, want, allowed) {
+  const parts = uniTypeParts(want);
+  const base = parts[0];
+  const args = parts[1];
+  let ok = true;
+  if (base === "any" || base === "unknown" || base === "") return v;
+  else if (base === "int") ok = typeof v === "number" && Number.isInteger(v);
+  else if (base === "float") ok = typeof v === "number";
+  else if (base === "string") ok = typeof v === "string";
+  else if (base === "bool") ok = typeof v === "boolean";
+  else if (base === "null" || base === "void") ok = v === null || v === undefined;
+  else if (base === "list") {
+    ok = Array.isArray(v);
+    if (ok && args.length > 0) for (const e of v) uniCheckType(e, args[0], "");
+  } else if (base === "dict") {
+    ok = v !== null && typeof v === "object" && !Array.isArray(v);
+    if (ok && args.length > 1) {
+      for (const k of Object.keys(v)) {
+        if (k !== "__class" && k !== "__typeArgs") uniCheckType(v[k], args[1], "");
+      }
+    }
+  } else {
+    if (allowed === "") return v;
+    const allowedNames = allowed.split(",");
+    if (v !== null && typeof v === "object" && typeof v.__class === "string") {
+      ok = allowedNames.includes(v.__class);
+      if (ok && args.length > 0) {
+        if (Array.isArray(v.__typeArgs)) {
+          ok = v.__typeArgs.length === args.length && args.every((a, i) => uniTypeNameCompatible(a, String(v.__typeArgs[i])));
+        } else {
+          v.__typeArgs = args.slice();
+        }
+      }
+    } else if (v !== null && typeof v === "object") {
+      const name = v.constructor && v.constructor.name ? v.constructor.name : "";
+      ok = allowedNames.includes(name);
+      if (ok && args.length > 0) {
+        if (Array.isArray(v.__typeArgs)) {
+          ok = v.__typeArgs.length === args.length && args.every((a, i) => uniTypeNameCompatible(a, String(v.__typeArgs[i])));
+        } else {
+          try { Object.defineProperty(v, "__typeArgs", { value: args.slice(), enumerable: false, writable: true }); } catch (e) {}
+        }
+      }
+    } else {
+      ok = false;
+    }
+  }
+  if (!ok) throw "型検査エラー: 期待 " + want + "、実際 " + uniActualType(v);
+  return v;
+}
+`
+
+const rubyCheckHelper = `def uni_type_parts(t)
+  i = t.index("<")
+  return [t, []] if i.nil? || !t.end_with?(">")
+  inner = t[(i + 1)...-1]
+  args = []
+  depth = 0
+  start = 0
+  inner.each_char.with_index do |c, j|
+    if c == "<"
+      depth += 1
+    elsif c == ">"
+      depth -= 1
+    elsif c == "," && depth == 0
+      args << inner[start...j].strip
+      start = j + 1
+    end
+  end
+  args << inner[start..].strip
+  [t[0...i], args]
+end
+def uni_actual_type(v)
+  return "null" if v.nil?
+  return "bool" if v == true || v == false
+  return "int" if v.is_a?(Integer)
+  return v == v.to_i ? "int" : "float" if v.is_a?(Float)
+  return "string" if v.is_a?(String)
+  return "list" if v.is_a?(Array)
+  if v.is_a?(Hash)
+    cls = v["__class"]
+    if cls.is_a?(String)
+      tags = v["__typeArgs"]
+      return cls + "<" + tags.join(",") + ">" if tags.is_a?(Array) && !tags.empty?
+      return cls
+    end
+    return "dict"
+  end
+  tags = v.instance_variable_get(:@_uni_type_args)
+  return v.class.name + "<" + tags.join(",") + ">" if tags.is_a?(Array) && !tags.empty?
+  v.class.name
+end
+def uni_type_name_compatible(want, got)
+  return true if want == got || %w[unknown any].include?(want) || %w[unknown any].include?(got)
+  return true if want == "float" && got == "int"
+  wb, wa = uni_type_parts(want)
+  gb, ga = uni_type_parts(got)
+  return false if wb != gb || wa.length != ga.length
+  wa.each_with_index.all? { |a, i| uni_type_name_compatible(a, ga[i]) }
+end
+def uniCheckType(v, want, allowed)
+  base, args = uni_type_parts(want)
+  ok = true
+  case base
+  when "any", "unknown", ""
+    return v
+  when "int"
+    ok = v.is_a?(Integer) || (v.is_a?(Float) && v == v.to_i)
+  when "float"
+    ok = v.is_a?(Numeric)
+  when "string"
+    ok = v.is_a?(String)
+  when "bool"
+    ok = v == true || v == false
+  when "null", "void"
+    ok = v.nil?
+  when "list"
+    ok = v.is_a?(Array)
+    v.each { |e| uniCheckType(e, args[0], "") } if ok && !args.empty?
+  when "dict"
+    ok = v.is_a?(Hash)
+    if ok && args.length > 1
+      v.each { |k, e| uniCheckType(e, args[1], "") unless %w[__class __typeArgs].include?(k) }
+    end
+  else
+    return v if allowed == ""
+    allowed_names = allowed.split(",")
+    if v.is_a?(Hash)
+      ok = allowed_names.include?(v["__class"])
+      if ok && !args.empty?
+        tags = v["__typeArgs"]
+        if tags.is_a?(Array)
+          ok = tags.length == args.length && args.each_with_index.all? { |a, i| uni_type_name_compatible(a, tags[i].to_s) }
+        else
+          v["__typeArgs"] = args.dup
+        end
+      end
+    else
+      ok = allowed_names.include?(v.class.name)
+      if ok && !args.empty?
+        tags = v.instance_variable_get(:@_uni_type_args)
+        if tags.is_a?(Array)
+          ok = tags.length == args.length && args.each_with_index.all? { |a, i| uni_type_name_compatible(a, tags[i].to_s) }
+        else
+          v.instance_variable_set(:@_uni_type_args, args.dup)
+        end
+      end
+    end
+  end
+  raise "型検査エラー: 期待 " + want + "、実際 " + uni_actual_type(v) unless ok
+  v
+end
+`
+
+const phpCheckHelper = `function uni_type_parts($t) {
+    $i = strpos($t, "<");
+    if ($i === false || substr($t, -1) !== ">") { return [$t, []]; }
+    $inner = substr($t, $i + 1, -1);
+    $args = [];
+    $depth = 0;
+    $start = 0;
+    for ($j = 0; $j < strlen($inner); $j++) {
+        $c = $inner[$j];
+        if ($c === "<") { $depth++; }
+        else if ($c === ">") { $depth--; }
+        else if ($c === "," && $depth === 0) { $args[] = trim(substr($inner, $start, $j - $start)); $start = $j + 1; }
+    }
+    $args[] = trim(substr($inner, $start));
+    return [substr($t, 0, $i), $args];
+}
+function uni_actual_type($v) {
+    if ($v === null) { return "null"; }
+    if (is_bool($v)) { return "bool"; }
+    if (is_int($v)) { return "int"; }
+    if (is_float($v)) { return $v == floor($v) ? "int" : "float"; }
+    if (is_string($v)) { return "string"; }
+    if (is_array($v)) {
+        if (isset($v["__class"]) && is_string($v["__class"])) {
+            if (isset($v["__typeArgs"]) && is_array($v["__typeArgs"]) && count($v["__typeArgs"]) > 0) {
+                return $v["__class"] . "<" . implode(",", $v["__typeArgs"]) . ">";
+            }
+            return $v["__class"];
+        }
+        $isList = true;
+        foreach (array_keys($v) as $k) { if (!is_int($k)) { $isList = false; } }
+        return $isList ? "list" : "dict";
+    }
+    if (is_object($v)) { return get_class($v); }
+    return gettype($v);
+}
+function uni_type_name_compatible($want, $got) {
+    if ($want === $got || $want === "unknown" || $want === "any" || $got === "unknown" || $got === "any") { return true; }
+    if ($want === "float" && $got === "int") { return true; }
+    $wp = uni_type_parts($want);
+    $gp = uni_type_parts($got);
+    if ($wp[0] !== $gp[0] || count($wp[1]) !== count($gp[1])) { return false; }
+    for ($i = 0; $i < count($wp[1]); $i++) {
+        if (!uni_type_name_compatible($wp[1][$i], $gp[1][$i])) { return false; }
+    }
+    return true;
+}
+function uniCheckType($v, $want, $allowed) {
+    $parts = uni_type_parts($want);
+    $base = $parts[0];
+    $args = $parts[1];
+    $ok = true;
+    if ($base === "any" || $base === "unknown" || $base === "") { return $v; }
+    else if ($base === "int") { $ok = is_int($v) || (is_float($v) && $v == floor($v)); }
+    else if ($base === "float") { $ok = is_int($v) || is_float($v); }
+    else if ($base === "string") { $ok = is_string($v); }
+    else if ($base === "bool") { $ok = is_bool($v); }
+    else if ($base === "null" || $base === "void") { $ok = $v === null; }
+    else if ($base === "list") {
+        $ok = is_array($v);
+        if ($ok) { foreach (array_keys($v) as $k) { if (!is_int($k)) { $ok = false; } } }
+        if ($ok && count($args) > 0) { foreach ($v as $e) { uniCheckType($e, $args[0], ""); } }
+    } else if ($base === "dict") {
+        $ok = is_array($v);
+        if ($ok && count($args) > 1) {
+            foreach ($v as $k => $e) {
+                if ($k !== "__class" && $k !== "__typeArgs") { uniCheckType($e, $args[1], ""); }
+            }
+        }
+    } else {
+        if ($allowed === "") { return $v; }
+        $allowedNames = explode(",", $allowed);
+        if (is_array($v) && isset($v["__class"])) {
+            $ok = in_array($v["__class"], $allowedNames, true);
+        } else if (is_object($v)) {
+            $ok = in_array(get_class($v), $allowedNames, true);
+        } else {
+            $ok = false;
+        }
+    }
+    if (!$ok) { throw new Exception("型検査エラー: 期待 " . $want . "、実際 " . uni_actual_type($v)); }
+    return $v;
+}
+`

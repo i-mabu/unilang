@@ -90,17 +90,65 @@ func wordRe(word string) *regexp.Regexp {
 
 // 📌 Python 部分集合
 func pythonToUni(src string) (string, error) {
+	// 💡 生成コードの asyncio 外枠を外す
+	{
+		lines := strings.Split(src, "\n")
+		var kept []string
+		inMain := false
+		for _, l := range lines {
+			t := strings.TrimSpace(l)
+			if t == "import asyncio" || t == "asyncio.run(__uni_main())" {
+				continue
+			}
+			if t == "async def __uni_main():" {
+				inMain = true
+				continue
+			}
+			if inMain {
+				if strings.HasPrefix(l, "    ") {
+					kept = append(kept, l[4:])
+					continue
+				}
+				if t == "" {
+					kept = append(kept, l)
+					continue
+				}
+				inMain = false
+			}
+			kept = append(kept, l)
+		}
+		src = strings.Join(kept, "\n")
+	}
 	unsupported := []string{"import ", "from ", "yield", "with ", "global ", "nonlocal ", "assert ", "del ", "@"}
 	declared := map[string]bool{}
 	type frame struct{ indent, parent int }
 	var stack []frame
 	var out []string
 	lines := strings.Split(src, "\n")
+	skipIndent := -1
 	for idx, raw := range lines {
 		lineNo := idx + 1
 		trimmedRight := strings.TrimRight(raw, " \t\r")
 		content := strings.TrimSpace(trimmedRight)
 		if content == "" || strings.HasPrefix(content, "#") {
+			continue
+		}
+		indent0 := len(trimmedRight) - len(strings.TrimLeft(trimmedRight, " "))
+		if skipIndent >= 0 {
+			if indent0 > skipIndent {
+				continue
+			}
+			skipIndent = -1
+		}
+		if m := pyDefRe.FindStringSubmatch(content); m != nil {
+			switch m[2] {
+			case "uni_str", "uniCheckType", "uni_type_parts", "uni_actual_type", "uni_type_name_compatible", "uni_await":
+				skipIndent = indent0
+				continue
+			}
+		}
+		if strings.HasPrefix(content, "class UniTask") {
+			skipIndent = indent0
 			continue
 		}
 		for _, u := range unsupported {
@@ -152,19 +200,55 @@ func pythonToUni(src string) (string, error) {
 		stack = stack[:len(stack)-1]
 		out = append(out, "}")
 	}
+	// 💡 クラス外の静的フィールド代入 Counter.make = v を
+	// グローバル変数 Counter_make へ寄せ、参照も置き換える
+	staticAssign := regexp.MustCompile(`^([A-Z]\w*)\.(\w+) = (.+)$`)
+	var statics [][2]string
+	for i, line := range out {
+		if m := staticAssign.FindStringSubmatch(line); m != nil {
+			statics = append(statics, [2]string{m[1], m[2]})
+			out[i] = "let " + m[1] + "_" + m[2] + " = " + m[3]
+		}
+	}
+	for _, st := range statics {
+		for i, line := range out {
+			out[i] = replaceOutsideStrings(line, regexp.MustCompile(`\b`+st[0]+`\.`+st[1]+`\b`), st[0]+"_"+st[1])
+		}
+	}
 	return strings.Join(out, "\n") + "\n", nil
 }
 
+// 💡 pythonPushExpr は fs + [x] 形式を push(fs, x) へ戻す
+func pythonPushExpr(s string) string {
+	t := strings.TrimSpace(s)
+	if strings.HasPrefix(t, "(") && strings.HasSuffix(t, ")") {
+		t = strings.TrimSpace(t[1 : len(t)-1])
+	}
+	if m := regexp.MustCompile(`^(.+?)\s*\+\s*\[(.*)\]$`).FindStringSubmatch(t); m != nil && strings.TrimSpace(m[2]) != "" {
+		elems := splitTop(m[2], ',')
+		res := strings.TrimSpace(m[1])
+		for _, e := range elems {
+			if strings.TrimSpace(e) != "" {
+				res = "push(" + res + ", " + pythonExpr(strings.TrimSpace(e)) + ")"
+			}
+		}
+		return res
+	}
+	return s
+}
+
 func pythonExpr(s string) string {
+	s = pythonPushExpr(s)
 	s = replaceOutsideStrings(s, wordRe("True"), "true")
 	s = replaceOutsideStrings(s, wordRe("False"), "false")
 	s = replaceOutsideStrings(s, wordRe("None"), "null")
 	s = replaceOutsideStrings(s, wordRe("and"), "&&")
 	s = replaceOutsideStrings(s, wordRe("or"), "||")
 	s = replaceOutsideStrings(s, regexp.MustCompile(`\bnot\s+`), "!")
-	s = replaceOutsideStrings(s, regexp.MustCompile(`\bself\.`), "this.")
+	s = replaceOutsideStrings(s, regexp.MustCompile(`\bself\b`), "this")
 	s = replaceOutsideStrings(s, regexp.MustCompile(`\bsuper\(\)\.__init__\(`), "super.init(")
 	s = replaceOutsideStrings(s, regexp.MustCompile(`\bsuper\(\)\.`), "super.")
+	s = replaceOutsideStrings(s, regexp.MustCompile(`\buni_str\(`), "str(")
 	return s
 }
 
@@ -296,11 +380,25 @@ func pythonLine(content string, declared map[string]bool, lineNo int) (string, b
 
 // 📌 JavaScript 部分集合
 func jsToUni(src string) (string, error) {
+	// 💡 生成コードの async IIFE 外枠を外す
+	{
+		var kept []string
+		for _, l := range strings.Split(src, "\n") {
+			t := strings.TrimSpace(l)
+			if t == "(async () => {" || t == "})();" {
+				continue
+			}
+			kept = append(kept, l)
+		}
+		src = strings.Join(kept, "\n")
+	}
 	if strings.Contains(src, "`") {
 		return "", fmt.Errorf("javascript逆変換: テンプレートリテラルは未対応です")
 	}
 
 	var out []string
+	skipDepth := -1
+	depth := 0
 	inClass := 0
 	switchDepth := -1
 	armOpen := false
@@ -317,8 +415,31 @@ func jsToUni(src string) (string, error) {
 			}
 		}
 		indent := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
+		if skipDepth >= 0 {
+			depth += strings.Count(content, "{") - strings.Count(content, "}")
+			if depth <= skipDepth {
+				skipDepth = -1
+			}
+			continue
+		}
+		if m := regexp.MustCompile(`^(?:async\s+)?function\s+(uni_str|uniCheckType|uniTypeParts|uniActualType|uniTypeNameCompatible)\s*\(`).FindStringSubmatch(content); m != nil {
+			skipDepth = depth
+			depth += strings.Count(content, "{") - strings.Count(content, "}")
+			if depth <= skipDepth {
+				skipDepth = -1
+			}
+			continue
+		}
+		depth += strings.Count(content, "{") - strings.Count(content, "}")
 		s := content
+		// 💡 spread push を戻す
+		if m := regexp.MustCompile(`^(.+?)\s*=\s*\(\[\.\.\.\(([^()]+)\),\s*(.+)\]\);?$`).FindStringSubmatch(s); m != nil {
+			s = m[1] + " = push(" + m[2] + ", " + m[3] + ")"
+		}
 		s = replaceOutsideStrings(s, regexp.MustCompile(`\bconsole\.log\(`), "print(")
+		s = replaceOutsideStrings(s, regexp.MustCompile(`\buni_str\(`), "str(")
+		s = replaceOutsideStrings(s, regexp.MustCompile(`\((\w+)\)\.length\b`), "len($1)")
+		s = replaceOutsideStrings(s, regexp.MustCompile(`(\w+)\.length\b`), "len($1)")
 		s = replaceOutsideStrings(s, regexp.MustCompile(`===`), "==")
 		s = replaceOutsideStrings(s, regexp.MustCompile(`!==`), "!=")
 		s = replaceOutsideStrings(s, regexp.MustCompile(`\bnew\s+(\w+)\(`), "$1(")
@@ -421,10 +542,95 @@ func jsToUni(src string) (string, error) {
 			inClass = 0
 		}
 	}
+	// 💡 クラス外の静的フィールド代入をグローバル変数へ寄せる
+	staticAssign := regexp.MustCompile(`^([A-Z]\w*)\.(\w+) = (.+)$`)
+	var statics [][2]string
+	for i, line := range out {
+		if m := staticAssign.FindStringSubmatch(line); m != nil {
+			statics = append(statics, [2]string{m[1], m[2]})
+			out[i] = "let " + m[1] + "_" + m[2] + " = " + m[3]
+		}
+	}
+	for _, st := range statics {
+		for i, line := range out {
+			out[i] = replaceOutsideStrings(line, regexp.MustCompile(`\b`+st[0]+`\.`+st[1]+`\b`), st[0]+"_"+st[1])
+		}
+	}
 	return strings.Join(out, "\n") + "\n", nil
 }
 
 // 📌 Go 部分集合
+
+// 💡 convertGoCompositeLiterals は []any{...} / map[string]any{...} を UniLang リテラルへ戻す
+func convertGoCompositeLiterals(s string) string {
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '"' || s[i] == '\'' || s[i] == '`' {
+			q := s[i]
+			j := i + 1
+			for j < len(s) && s[j] != q {
+				if s[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			out.WriteString(s[i:j])
+			i = j
+			continue
+		}
+		if strings.HasPrefix(s[i:], "[]any{") || strings.HasPrefix(s[i:], "map[string]any{") {
+			isList := strings.HasPrefix(s[i:], "[]any{")
+			open := i + len("[]any")
+			if !isList {
+				open = i + len("map[string]any")
+			}
+			depth := 0
+			end := -1
+			for j := open; j < len(s); j++ {
+				if s[j] == '"' || s[j] == '\'' || s[j] == '`' {
+					q := s[j]
+					j++
+					for j < len(s) && s[j] != q {
+						if s[j] == '\\' {
+							j++
+						}
+						j++
+					}
+					continue
+				}
+				if s[j] == '{' {
+					depth++
+				}
+				if s[j] == '}' {
+					depth--
+					if depth == 0 {
+						end = j
+						break
+					}
+				}
+			}
+			if end < 0 {
+				out.WriteString(s[i:])
+				break
+			}
+			inner := convertGoCompositeLiterals(s[open+1 : end])
+			if isList {
+				out.WriteString("[" + inner + "]")
+			} else {
+				out.WriteString("{" + inner + "}")
+			}
+			i = end + 1
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
 func goToUni(src string) (string, error) {
 	src = goPrescanGenerated(src)
 	var out []string
@@ -564,18 +770,12 @@ func goToUni(src string) (string, error) {
 		s = regexp.MustCompile(`(?m)^(\s*)panic\((.*)\)$`).ReplaceAllString(s, "${1}throw $2")
 		s = replaceOutsideStrings(s, regexp.MustCompile(`\bfmt\.Println\(`), "print(")
 		s = replaceOutsideStrings(s, wordRe("nil"), "null")
-		if strings.Contains(s, "[]any{") {
-			s = strings.Replace(s, "[]any{", "[", 1)
-			if i := strings.LastIndex(s, "}"); i >= 0 {
-				s = s[:i] + "]" + s[i+1:]
-			}
-		}
-		s = replaceOutsideStrings(s, regexp.MustCompile(`map\[string\]any\{`), "{")
+		s = convertGoCompositeLiterals(s)
 		// 💡 関数宣言（型を落とす）
-		if m := regexp.MustCompile(`^func\s+(\w+)(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*(?:[\w\[\]<>., ]+?\s*)?\{$`).FindStringSubmatch(s); m != nil {
+		if m := regexp.MustCompile(`^(async\s+)?func\s+(\w+)(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*(?:[\w\[\]<>., ]+?\s*)?\{$`).FindStringSubmatch(s); m != nil {
 			var params []string
-			if strings.TrimSpace(m[2]) != "" {
-				for _, p := range strings.Split(m[2], ",") {
+			if strings.TrimSpace(m[3]) != "" {
+				for _, p := range strings.Split(m[3], ",") {
 					fields := strings.Fields(strings.TrimSpace(p))
 					if len(fields) > 0 {
 						params = append(params, fields[0])
@@ -583,7 +783,11 @@ func goToUni(src string) (string, error) {
 					}
 				}
 			}
-			s = "fn " + m[1] + "(" + strings.Join(params, ", ") + ") {"
+			prefix := "fn "
+			if m[1] != "" {
+				prefix = "async fn "
+			}
+			s = prefix + m[2] + "(" + strings.Join(params, ", ") + ") {"
 			out = append(out, indent+s)
 			continue
 		}
@@ -602,6 +806,12 @@ func goToUni(src string) (string, error) {
 		if m := regexp.MustCompile(`^for\s+(.+)\s*\{$`).FindStringSubmatch(s); m != nil && !strings.Contains(m[1], ";") {
 			s = "while " + m[1] + " {"
 			out = append(out, indent+s)
+			continue
+		}
+		// 💡 var 宣言（初期化子なし）
+		if m := regexp.MustCompile(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+)?$`).FindStringSubmatch(s); m != nil && !strings.Contains(s, "=") {
+			declared[m[1]] = true
+			out = append(out, indent+"let "+m[1]+" = null")
 			continue
 		}
 		// 💡 var 宣言
@@ -632,7 +842,131 @@ func goToUni(src string) (string, error) {
 }
 
 // 💡 goPrescanGenerated は生成Goコードのヘルパー除去と try 形への並べ替えを行う
+
+// 💡 rewriteGoHelperCalls は生成Goヘルパー呼び出しを UniLang 式へ戻す
+func rewriteGoHelperCalls(s string) string {
+	ops := map[string]string{
+		"uniAdd": "+", "uniSub": "-", "uniMul": "*", "uniDiv": "/", "uniMod": "%",
+		"uniEq": "==", "uniNe": "!=", "uniLt": "<", "uniLe": "<=", "uniGt": ">", "uniGe": ">=",
+		"uniAnd": "&&", "uniOr": "||",
+	}
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '"' || s[i] == '\'' || s[i] == '`' {
+			q := s[i]
+			j := i + 1
+			for j < len(s) && s[j] != q {
+				if s[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			out.WriteString(s[i:j])
+			i = j
+			continue
+		}
+		matched := false
+		for _, name := range []string{"uniCheckType", "uniAwait", "uniSetIndex", "uniCallMethod", "uniTruthy", "uniIndex", "uniPrint", "uniList", "uniLen", "uniStr", "uniInt", "uniNot", "uniAdd", "uniSub", "uniMul", "uniDiv", "uniMod", "uniEq", "uniNe", "uniLt", "uniLe", "uniGt", "uniGe", "uniAnd", "uniOr", "append"} {
+			if !strings.HasPrefix(s[i:], name+"(") {
+				continue
+			}
+			if i > 0 && (s[i-1] == '_' || ('a' <= s[i-1] && s[i-1] <= 'z') || ('A' <= s[i-1] && s[i-1] <= 'Z') || ('0' <= s[i-1] && s[i-1] <= '9')) {
+				continue
+			}
+			open := i + len(name)
+			depth := 0
+			end := -1
+			for j := open; j < len(s); j++ {
+				if s[j] == '"' || s[j] == '\'' || s[j] == '`' {
+					q := s[j]
+					j++
+					for j < len(s) && s[j] != q {
+						if s[j] == '\\' {
+							j++
+						}
+						j++
+					}
+					continue
+				}
+				if s[j] == '(' || s[j] == '[' || s[j] == '{' {
+					depth++
+				}
+				if s[j] == ')' || s[j] == ']' || s[j] == '}' {
+					depth--
+					if depth == 0 {
+						end = j
+						break
+					}
+				}
+			}
+			if end < 0 {
+				continue
+			}
+			inner := s[open+1 : end]
+			var args []string
+			if strings.TrimSpace(inner) != "" {
+				for _, a := range splitTop(inner, ',') {
+					args = append(args, rewriteGoHelperCalls(strings.TrimSpace(a)))
+				}
+			}
+			switch {
+			case ops[name] != "" && len(args) == 2:
+				out.WriteString("(" + args[0] + " " + ops[name] + " " + args[1] + ")")
+			case name == "uniAwait" && len(args) == 1:
+				out.WriteString("(await " + args[0] + ")")
+			case name == "uniCheckType" && len(args) >= 1:
+				out.WriteString("uniCheckType(" + strings.Join(args, ", ") + ")")
+			case name == "uniTruthy" && len(args) == 1:
+				out.WriteString(args[0])
+			case name == "uniNot" && len(args) == 1:
+				out.WriteString("(!" + args[0] + ")")
+			case name == "uniIndex" && len(args) == 2:
+				out.WriteString(args[0] + "[" + args[1] + "]")
+			case name == "uniSetIndex" && len(args) == 3:
+				out.WriteString(args[0] + "[" + args[1] + "] = " + args[2])
+			case name == "uniLen" && len(args) == 1:
+				out.WriteString("len(" + args[0] + ")")
+			case name == "uniPrint":
+				out.WriteString("print(" + strings.Join(args, ", ") + ")")
+			case name == "uniStr" && len(args) == 1:
+				out.WriteString("str(" + args[0] + ")")
+			case name == "uniInt" && len(args) == 1:
+				out.WriteString("int(" + args[0] + ")")
+			case name == "uniList" && len(args) == 1:
+				out.WriteString(args[0])
+			case name == "append" && len(args) == 2:
+				out.WriteString("push(" + args[0] + ", " + args[1] + ")")
+			default:
+				out.WriteString(name + "(" + strings.Join(args, ", ") + ")")
+			}
+			i = end + 1
+			matched = true
+			break
+		}
+		if matched {
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
 func goPrescanGenerated(src string) string {
+	for i := 0; i < 4; i++ {
+		next := goPrescanGeneratedOnce(src)
+		if next == src {
+			break
+		}
+		src = next
+	}
+	return src
+}
+
+func goPrescanGeneratedOnce(src string) string {
 	lines := strings.Split(src, "\n")
 	trimmed := make([]string, len(lines))
 	for i, l := range lines {
@@ -662,7 +996,25 @@ func goPrescanGenerated(src string) string {
 		}
 	}
 	for i, t := range trimmed {
+		if skip[i] {
+			continue
+		}
+		if m := regexp.MustCompile(`^func\s+(\w+)(\[[^\]]*\])?\s*\((.*)\)\s+chan any\s*\{$`).FindStringSubmatch(t); m != nil {
+			end := blockEnd(i)
+			if end > i+4 && strings.Contains(trimmed[i+1], "make(chan any") && strings.HasPrefix(trimmed[i+2], "go func()") {
+				rewrite[i] = "async func " + m[1] + m[2] + "(" + m[3] + ") {"
+				skip[i+1] = true
+				skip[i+2] = true
+				skip[end-2] = true
+				skip[end-1] = true
+				continue
+			}
+		}
 		if m := regexp.MustCompile(`^func\s+(uni\w+)\s*\(`).FindStringSubmatch(t); m != nil {
+			switch m[1] {
+			case "uniCallValue", "uniCallMember", "uniDisplayValue", "uniLenValue", "uniCallValueTyped", "uniSubstType":
+				continue
+			}
 			end := blockEnd(i)
 			for x := i; x <= end; x++ {
 				skip[x] = true
@@ -679,13 +1031,20 @@ func goPrescanGenerated(src string) string {
 				dend := blockEnd(j)
 				seg := lines[j+1 : dend]
 				if strings.Contains(strings.Join(seg, "\n"), "recover()") {
-					for _, l := range seg {
+					droppedRecover := false
+					for idx, l := range seg {
 						lt := strings.TrimSpace(l)
 						if m := regexp.MustCompile(`^var\s+(\w+)\s+any\s*=\s*_r`).FindStringSubmatch(lt); m != nil {
-							catchVar = m[1]
+							if catchVar == "_e" {
+								catchVar = m[1]
+								continue
+							}
+						}
+						if strings.HasPrefix(lt, "if _r :=") && !droppedRecover {
+							droppedRecover = true
 							continue
 						}
-						if strings.HasPrefix(lt, "if _r :=") || lt == "}" {
+						if (lt == "}" && idx == len(seg)-1) || lt == "_ = "+catchVar {
 							continue
 						}
 						catch = append(catch, l)
@@ -725,10 +1084,10 @@ func goPrescanGenerated(src string) string {
 		if r, ok := rewrite[i]; ok {
 			l = r
 		}
+		l = rewriteGoHelperCalls(l)
 		// 💡 生成ヘルパー呼び出しの書き戻し（行単位・単純形）
 		for {
 			prev := l
-			l = regexp.MustCompile(`uniCheckType\(([^,()]+(?:\([^)]*\))?),\s*"[^"]*",\s*"[^"]*"\)`).ReplaceAllString(l, "$1")
 			l = regexp.MustCompile(`uniCallMethod\((\w+),\s*"(\w+)"\)`).ReplaceAllStringFunc(l, func(m string) string {
 				mm := regexp.MustCompile(`uniCallMethod\((\w+),\s*"(\w+)"\)`).FindStringSubmatch(m)
 				if fn, ok := dispatch[mm[2]]; ok {

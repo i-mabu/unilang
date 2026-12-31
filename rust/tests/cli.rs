@@ -168,3 +168,214 @@ fn class_features_all_targets() {
         assert!(!out.status.success(), "検査エラーになるはず: {}", bad);
     }
 }
+
+#[test]
+fn lambda_general_switch_break_finally_crossing() {
+    // 💡 一般式ラムダ・switch arm 内 break・finally 跨ぎを全13ターゲット往復で確認する
+    let cases: [(&str, &str); 2] = [
+        (r#"fn apply(f, x) { return f(x) }
+print(apply(lambda(v) v * 2, 21))
+let c = 0
+let inc = lambda() { c = c + 1 return c }
+print(inc())
+print(inc())
+c = 10
+print(inc())
+print(c)
+let fs = []
+let i = 0
+while i < 3 {
+  let base = i * 10
+  fs = push(fs, lambda() base + i)
+  i = i + 1
+}
+print(fs[0]())
+print(fs[1]())
+print(fs[2]())
+let gs = []
+for x in [1, 2, 3] {
+  gs = push(gs, lambda() x)
+}
+print(gs[0]())
+print(gs[1]())
+print(gs[2]())
+let fact = lambda(n) { if n <= 1 { return 1 } return n * fact(n - 1) }
+print(fact(5))
+fn makeAdder(n) { return lambda(x) x + n }
+let add5 = makeAdder(5)
+print(add5(37))
+print((lambda(x) x + 1)(41))
+let d = {"f": lambda(x) x + 2}
+print(d["f"](40))
+class Counter {
+  private let secret = 40
+  static let make = lambda(x) x + 1
+  let handler = lambda(x) x + 2
+  fn getFn() { return lambda() this.secret + 2 }
+  fn run() { return this.handler(40) }
+}
+let counter = Counter()
+print(counter.getFn()())
+print(counter.run())
+print(Counter.make(41))
+let obj = Counter()
+print(obj.handler(40))
+let j = 0
+while j < 5 {
+  j = j + 1
+  switch j {
+    case 2 { print("two") break print("after") }
+    default { print(j) }
+  }
+  print("loopend")
+}
+print("done")
+fn finReturn() {
+  try { return 1 } finally { print("fin-return") }
+}
+print(finReturn())
+let k = 0
+while k < 3 {
+  k = k + 1
+  try {
+    if k == 2 { continue }
+    if k == 3 { break }
+    print(k)
+  } finally { print("fin-loop") }
+}
+try {
+  try { throw "boom" } finally { print("fin-throw") }
+} catch e { print(e) }
+fn finCatchReturn() {
+  try { throw "x" } catch e { return 7 } finally { print("fin-catch") }
+}
+print(finCatchReturn())
+"#, r#"42
+1
+2
+11
+11
+3
+13
+23
+1
+2
+3
+120
+42
+42
+42
+42
+42
+42
+42
+1
+loopend
+two
+done
+fin-return
+1
+1
+fin-loop
+fin-loop
+fin-loop
+fin-throw
+boom
+fin-catch
+7
+"#),
+        (r#"async fn fetch(x) { return x + 1 }
+let af = async lambda(x) x + 2
+print(await af(40))
+print(await fetch(41))
+fn id<T>(x: T): T { return x }
+let f = id
+print(f<int>(42))
+try { print(f<int>("x")) } catch e { print(e) }
+let g = lambda(x: int): int x + 1
+print(g(41))
+try { print(g("x")) } catch e { print(e) }
+let i = 0
+while i < 4 {
+  i = i + 1
+  match i {
+    2 => break
+    _ => print(i)
+  }
+  print("end")
+}
+print("done")
+fn nestedFinally() {
+  try {
+    try { return 1 } finally { print("inner") }
+  } finally { print("outer") }
+}
+print(nestedFinally())
+fn finallyOverride() {
+  try { return 1 } finally { return 2 }
+}
+print(finallyOverride())
+let j = 0
+while j < 3 {
+  j = j + 1
+  try { break } finally { print("fin-break") }
+}
+print(j)
+print(lambda(x) x + 1)
+print([lambda(x) x])
+try { print(len(lambda(x) x)) } catch e { print(e) }
+"#, r#"42
+42
+42
+型検査エラー: 期待 int、実際 string
+42
+型検査エラー: 期待 int、実際 string
+1
+end
+done
+inner
+outer
+1
+2
+fin-break
+1
+<lambda>
+[<lambda>]
+ラムダの長さは取得できません
+"#),
+    ];
+    for (src, want) in cases {
+        let out = run_src(src);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(stdout(&out), want);
+        let mut f = tempfile_path();
+        f.write_all(src.as_bytes()).unwrap();
+        let path = f.path().to_string_lossy().to_string();
+        for target in [
+            "python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp",
+            "kotlin", "swift", "c", "cpp",
+        ] {
+            let gen = run_cli(&["convert", "--to", target, &path]);
+            assert!(gen.status.success(), "{}生成: {}", target, String::from_utf8_lossy(&gen.stderr));
+            let mut gf = tempfile_path();
+            gf.write_all(&gen.stdout).unwrap();
+            let gpath = gf.path().to_string_lossy().to_string();
+            let rev = run_cli(&["convert", "--from", target, &gpath]);
+            assert!(rev.status.success(), "{}逆変換: {}", target, String::from_utf8_lossy(&rev.stderr));
+            let rerun = run_src(&stdout(&rev));
+            assert!(rerun.status.success(), "{}往復実行: {}", target, String::from_utf8_lossy(&rerun.stderr));
+            assert_eq!(stdout(&rerun), want, "{}往復不一致", target);
+        }
+    }
+    // 💡 明示エラーになる形
+    for bad in [
+        "break\n",
+        "continue\n",
+        "return 1\n",
+        "fn f() { return await 1 }\nprint(f())\n",
+        "class C { fn m() { let f = lambda() super.m() return f() } }\nprint(C().m())\n",
+        "let f = print\n",
+    ] {
+        assert!(!run_src(bad).status.success(), "検査エラーになるはず: {}", bad);
+    }
+}

@@ -71,6 +71,16 @@ func (p *parser) block() ([]Node, error) {
 
 func (p *parser) stmt() (Node, error) {
 	t := p.peek()
+	// 💡 ラムダ式文（fn(x) => ... / async lambda(x) ...）は式文として読む
+	if t.Text == "lambda" || (t.Text == "fn" && p.pos+1 < len(p.toks) && p.toks[p.pos+1].Text == "(") ||
+		(t.Text == "async" && p.pos+1 < len(p.toks) && (p.toks[p.pos+1].Text == "lambda" ||
+			(p.toks[p.pos+1].Text == "fn" && p.pos+2 < len(p.toks) && p.toks[p.pos+2].Text == "("))) {
+		e, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		return &ExprStmt{e}, nil
+	}
 	switch {
 	case t.Text == "let":
 		p.next()
@@ -84,9 +94,6 @@ func (p *parser) stmt() (Node, error) {
 		}
 		if err := p.expect("="); err != nil {
 			return nil, err
-		}
-		if p.peek().Text == "lambda" || p.peek().Text == "fn" {
-			return p.lambdaDecl(name.Text)
 		}
 		v, err := p.expr()
 		return &Let{Name: name.Text, Val: v, Type: typ}, err
@@ -317,6 +324,14 @@ func (p *parser) postfix() (Node, error) {
 		return nil, err
 	}
 	for {
+		if p.accept("(") {
+			args, err := p.callArgs()
+			if err != nil {
+				return nil, err
+			}
+			e = &CallExpr{Fn: e, Args: args}
+			continue
+		}
 		if p.accept("[") {
 			idx, err := p.expr()
 			if err != nil {
@@ -367,6 +382,14 @@ func (p *parser) primary() (Node, error) {
 		return &Str{t.Text}, nil
 	case "kw":
 		switch t.Text {
+		case "lambda", "fn":
+			p.pos--
+			return p.lambdaExpr(false)
+		case "async":
+			if p.peek().Text == "lambda" || p.peek().Text == "fn" {
+				return p.lambdaExpr(true)
+			}
+			return nil, fmt.Errorf("%d行目: async の後には lambda / fn が必要です", t.Line)
 		case "true":
 			return &Bool{true}, nil
 		case "false":
@@ -760,7 +783,7 @@ func (p *parser) switchStmt() (Node, error) {
 			}
 		} else {
 			// 💡 ブロックなしは次の case/default/} まで文を並べる
-			for p.peek().Text != "}" && p.peek().Text != "case" && p.peek().Text != "default" && p.peek().Kind != "eof" {
+			for p.peek().Text != "}" && p.peek().Text != "case" && p.peek().Text != "when" && p.peek().Text != "default" && p.peek().Kind != "eof" {
 				// 💡 match 形式の次 arm（値 => / _ =>）で止まる
 				if len(a.body) > 0 {
 					j := p.pos
@@ -774,11 +797,6 @@ func (p *parser) switchStmt() (Node, error) {
 				if p.accept(";") {
 					continue
 				}
-				if p.peek().Text == "break" {
-					p.next()
-					p.accept(";")
-					break
-				}
 				s, err := p.stmt()
 				if err != nil {
 					return nil, err
@@ -786,19 +804,24 @@ func (p *parser) switchStmt() (Node, error) {
 				a.body = append(a.body, s)
 			}
 		}
-		// 💡 末尾 break は switch 脱出として落とす
-		if n := len(a.body); n > 0 {
-			if _, ok := a.body[n-1].(*Break); ok {
-				a.body = a.body[:n-1]
-			}
-		}
+		// 💡 arm 内の break は switch ではなく外側ループを抜ける
+		// （末尾 break も落とさない。ループ外の break は検査エラー）
 		arms = append(arms, a)
 	}
 	var chain []Node
+	seenDefault := false
+	for _, a := range arms {
+		if a.def {
+			if seenDefault {
+				return nil, fmt.Errorf("switch の default が重複しています")
+			}
+			seenDefault = true
+			chain = a.body
+		}
+	}
 	for i := len(arms) - 1; i >= 0; i-- {
 		a := arms[i]
 		if a.def {
-			chain = a.body
 			continue
 		}
 		var cond Node
@@ -818,26 +841,30 @@ func (p *parser) switchStmt() (Node, error) {
 	return &If{&Bool{true}, stmts, nil}, nil
 }
 
-// 💡 lambdaDecl は let f = lambda(x) 式 / let f = fn(x) => 式 /
-// let f = lambda(x) { ... } を名前付き関数宣言へ展開する。
-func (p *parser) lambdaDecl(name string) (Node, error) {
-	p.next() // lambda / fn
+// 💡 lambdaExpr は lambda(x) 式 / fn(x) => 式 / lambda(x) { ... } /
+// fn fact(n) { ... }（自己参照名付き）/ async lambda(x) 式 を読む。
+// let 束縛以外でも一般の式として使える。
+func (p *parser) lambdaExpr(async bool) (Node, error) {
+	kw := p.next() // lambda / fn
+	lam := &Lambda{Async: async}
+	if kw.Text == "fn" && p.peek().Kind == "ident" {
+		lam.Name = p.next().Text
+	}
 	if err := p.expect("("); err != nil {
 		return nil, err
 	}
-	var params, paramTypes []string
 	if !p.accept(")") {
 		for {
 			pt := p.next()
 			if pt.Kind != "ident" {
 				return nil, fmt.Errorf("%d行目: 引数名が必要です", pt.Line)
 			}
-			params = append(params, pt.Text)
+			lam.Params = append(lam.Params, pt.Text)
 			typ, err := p.optTypeAnnot()
 			if err != nil {
 				return nil, err
 			}
-			paramTypes = append(paramTypes, typ)
+			lam.ParamTypes = append(lam.ParamTypes, typ)
 			if p.accept(")") {
 				break
 			}
@@ -850,10 +877,10 @@ func (p *parser) lambdaDecl(name string) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	lam.ReturnType = retType
 	p.accept("=>")
-	var body []Node
 	if p.peek().Text == "{" {
-		body, err = p.block()
+		lam.Body, err = p.block()
 		if err != nil {
 			return nil, err
 		}
@@ -862,7 +889,7 @@ func (p *parser) lambdaDecl(name string) (Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		body = []Node{&Return{v}}
+		lam.Body = []Node{&Return{v}}
 	}
-	return &Fn{Name: name, Params: params, ParamTypes: paramTypes, ReturnType: retType, Body: body}, nil
+	return lam, nil
 }

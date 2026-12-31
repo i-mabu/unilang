@@ -1,7 +1,7 @@
 // 📌 各言語へのコード生成
 use crate::ast::{ClassDecl, FnDecl, Node, Program, StaticField};
 use crate::lower::{
-    check_async_init, check_try_body, class_chain_of, class_fields, collect_classes,
+    check_async_init, class_chain_of, class_fields, collect_classes,
     effective_classes, effective_methods_origin, ends_with_exit, ends_with_return,
     field_init_order_of, has_async, is_private_field_of, is_private_method_of, lower_classes,
     native_flat_classes, private_member_name, resolve_static_field, resolve_static_method,
@@ -35,6 +35,8 @@ struct Gen {
     qual: String,
     type_params: Vec<String>,
     return_type: String,
+    // 💡 has_display はラムダ表示ヘルパー使用時（表示統一用）
+    has_display: bool,
 }
 
 impl Gen {
@@ -48,6 +50,8 @@ impl Gen {
 
 // 💡 プログラムを指定ターゲットへ変換する
 pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
+    let (transformed, _info) = crate::transform::transform_program(prog)?;
+    let prog = &transformed;
     // 💡 非同期は全ターゲットでタスク型へ lowering する。
     // 💡 async な init だけは意味を統一できないため明示エラーにする。
     match target {
@@ -82,6 +86,7 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
         qual: String::new(),
         type_params: Vec::new(),
         return_type: String::new(),
+        has_display: false,
     };
     match target {
         "python" | "javascript" | "typescript" | "ruby" | "php" => {
@@ -96,6 +101,29 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
             }
             if target == "typescript" {
                 g.sb.push_str(TS_CHECK_HELPER);
+            }
+            g.has_display =
+                crate::transform::program_has_call_prefix(prog, "uniDisplayValue");
+            if g.has_display {
+                match target {
+                    "python" => g.sb.push_str(PYTHON_STR_HELPER),
+                    "javascript" | "typescript" => g.sb.push_str(JS_STR_HELPER),
+                    "ruby" => g.sb.push_str(RUBY_STR_HELPER),
+                    _ => {}
+                }
+            }
+            if crate::transform::program_has_call(prog, "uniCheckType") {
+                match target {
+                    "python" => {
+                        g.sb.push_str(crate::checkhelpers::PYTHON_CHECK_HELPER)
+                    }
+                    "javascript" => {
+                        g.sb.push_str(crate::checkhelpers::JS_CHECK_HELPER)
+                    }
+                    "ruby" => g.sb.push_str(crate::checkhelpers::RUBY_CHECK_HELPER),
+                    "php" => g.sb.push_str(crate::checkhelpers::PHP_CHECK_HELPER),
+                    _ => {}
+                }
             }
             // 💡 Ruby/PHP は遅延実行タスクのヘルパーを同梱する
             if has_async(prog) && target == "ruby" {
@@ -146,7 +174,6 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
             }
         }
         "go" => {
-            check_try_body(prog, target)?;
             let classes = effective_classes(prog);
             let prog = lower_classes(prog);
             g.sb.push_str(GO_PRELUDE);
@@ -499,6 +526,8 @@ fn node_type_name(n: &Node) -> &'static str {
         Node::Try { .. } => "*main.Try",
         Node::Member { .. } => "*main.Member",
         Node::MethodCall { .. } => "*main.MethodCall",
+        Node::Lambda { .. } => "*main.Lambda",
+        Node::CallExpr { .. } => "*main.CallExpr",
     }
 }
 
@@ -618,6 +647,9 @@ impl Gen {
     // 💡 インデントを1段下げて文列を出力する
     fn block(&mut self, stmts: &[Node]) -> Result<(), String> {
         self.indent += 1;
+        if stmts.is_empty() && self.target == "python" {
+            self.line("pass");
+        }
         for s in stmts {
             self.stmt(s)?;
         }
@@ -627,11 +659,17 @@ impl Gen {
 
     // 💡 文を1つ出力する（トップレベル関数・入れ子関数はクラス文脈を引き継がない）
     fn stmt(&mut self, s: &Node) -> Result<(), String> {
-        if matches!(s, Node::Fn(_)) {
+        if let Node::Fn(f) = s {
             let saved = (self.cur_defining.clone(), self.cur_static, self.flat);
             self.cur_defining = None;
             self.cur_static = false;
             self.flat = false;
+            if !f.defining_class.is_empty() {
+                if let Some(c) = self.classes.get(&f.defining_class).cloned() {
+                    self.cur_defining = Some(c);
+                    self.flat = self.flat_classes.contains(&f.defining_class);
+                }
+            }
             let result = self.stmt_inner(s);
             self.cur_defining = saved.0;
             self.cur_static = saved.1;
@@ -676,6 +714,7 @@ impl Gen {
                         } else {
                             self.line(&format!("var {} any = {}", name, v));
                         }
+                        self.line(&format!("_ = {}", name));
                     }
                     "php" => self.line(&format!("${} = {};", name, v)),
                     _ => self.line(&format!("{} = {}", name, v)),
@@ -753,6 +792,26 @@ impl Gen {
                             if id == "this" {
                                 self.line(&format!("@{} = {}", name, v));
                                 return Ok(());
+                            }
+                        }
+                    }
+                }
+                if self.target == "php" {
+                    if let Node::Index { obj, idx } = target.as_ref() {
+                        if let Node::Index {
+                            obj: _,
+                            idx: inner_idx,
+                        } = obj.as_ref()
+                        {
+                            if let Node::Str(key) = inner_idx.as_ref() {
+                                if key == crate::transform::BOX_KEY {
+                                    let box_expr = self.expr(obj)?;
+                                    let iv = self.expr(idx)?;
+                                    self.line(&format!("$__uniBoxTmp = {};", box_expr));
+                                    self.line(&format!("$__uniBoxTmp[{}] = {};", iv, v));
+                                    self.line(&format!("{} = $__uniBoxTmp;", box_expr));
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -1307,10 +1366,63 @@ function uni_await($v) { return $v instanceof UniTask ? $v->await() : $v; }
 
 "#;
 
+
+const PYTHON_STR_HELPER: &str = r#"def uni_str(v):
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float) and v == int(v):
+        return str(int(v))
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        return "[" + ", ".join(uni_str(e) for e in v) + "]"
+    if isinstance(v, dict):
+        if "__uni_lambda" in v and "__uni_env" in v:
+            return "<lambda>"
+        return "{" + ", ".join(str(k) + ": " + uni_str(x) for k, x in v.items() if not str(k).startswith("_uni_priv_")) + "}"
+    if hasattr(v, "__dict__"):
+        return "{" + ", ".join(str(k) + ": " + uni_str(x) for k, x in vars(v).items() if not str(k).startswith("_uni_priv_")) + "}"
+    return str(v)
+"#;
+
+const JS_STR_HELPER: &str = r#"function uni_str(v) {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number" || typeof v === "string") return String(v);
+  if (Array.isArray(v)) return "[" + v.map(uni_str).join(", ") + "]";
+  if (typeof v === "object") {
+    if ("__uni_lambda" in v && "__uni_env" in v) return "<lambda>";
+    if (v instanceof Error) return v.message;
+    return "{" + Object.keys(v).filter(k => !k.startsWith("_uni_priv_")).map(k => k + ": " + uni_str(v[k])).join(", ") + "}";
+  }
+  return String(v);
+}
+"#;
+
+const RUBY_STR_HELPER: &str = r#"def uni_str(v)
+  return "null" if v.nil?
+  return v ? "true" : "false" if v == true || v == false
+  return v.to_i.to_s if v.is_a?(Float) && v == v.to_i
+  return v if v.is_a?(String)
+  return "[" + v.map { |e| uni_str(e) }.join(", ") + "]" if v.is_a?(Array)
+  if v.is_a?(Hash)
+    return "<lambda>" if v.key?("__uni_lambda") && v.key?("__uni_env")
+    return "{" + v.reject { |k, _| k.to_s.start_with?("_uni_priv_") }.map { |k, x| k.to_s + ": " + uni_str(x) }.join(", ") + "}"
+  end
+  vars = v.instance_variables.reject { |k| k.to_s.start_with?("@_uni_priv_") }
+  return "{" + vars.map { |k| k.to_s[1..] + ": " + uni_str(v.instance_variable_get(k)) }.join(", ") + "}" unless vars.empty?
+  v.to_s
+end
+"#;
+
 // 📌 PHP 生成コード用ヘルパー（文字列連結・表示変換）
 const PHP_PRELUDE: &str = r#"function uni_str($v) {
     if ($v === null) { return "null"; }
     if (is_bool($v)) { return $v ? "true" : "false"; }
+    if ($v instanceof ArrayObject) { $v = $v->getArrayCopy(); }
+    if (is_array($v) && isset($v["__uni_lambda"]) && isset($v["__uni_env"])) { return "<lambda>"; }
     if (is_array($v)) {
         $parts = [];
         foreach ($v as $k => $x) { $parts[] = is_int($k) ? uni_str($x) : $k . ": " . uni_str($x); }
@@ -2168,7 +2280,7 @@ impl Gen {
                 self.line("try {");
                 self.block(body)?;
                 if has_catch {
-                    self.line("} catch (Exception $_ex) {");
+                    self.line("} catch (Throwable $_ex) {");
                     self.indent += 1;
                     self.line(&format!("${} = $_ex->getMessage();", catch_var));
                     self.indent -= 1;
@@ -2196,6 +2308,7 @@ impl Gen {
                     self.line("if _r := recover(); _r != nil {");
                     self.indent += 1;
                     self.line(&format!("var {} any = _r", catch_var));
+                    self.line(&format!("_ = {}", catch_var));
                     self.block(catch)?;
                     self.indent -= 1;
                     self.line("}");
@@ -2307,6 +2420,12 @@ impl Gen {
                 }
                 if self.target == "go" {
                     return Ok(format!("map[string]any{{{}}}", parts.join(", ")));
+                }
+                if self.target == "php" {
+                    if keys.len() == 1 && keys[0] == crate::transform::BOX_KEY {
+                        return Ok(format!("new ArrayObject([{}])", parts.join(", ")));
+                    }
+                    return Ok(format!("[{}]", parts.join(", ")));
                 }
                 Ok(format!("{{{}}}", parts.join(", ")))
             }
@@ -2539,6 +2658,32 @@ impl Gen {
         let joined = parts.join(", ");
         if name == "__callMethod" && self.target == "go" {
             return Ok(format!("uniCallMethod({})", joined));
+        }
+        if name == "print"
+            && self.has_display
+            && matches!(
+                self.target.as_str(),
+                "python" | "javascript" | "typescript" | "ruby"
+            )
+        {
+            let wrapped: Vec<String> =
+                parts.iter().map(|a| format!("uni_str({})", a)).collect();
+            return match self.target.as_str() {
+                "python" => Ok(format!("print({})", wrapped.join(", "))),
+                "javascript" | "typescript" => {
+                    Ok(format!("console.log({})", wrapped.join(", ")))
+                }
+                _ => Ok(format!("puts {}", wrapped.join(", "))),
+            };
+        }
+        if name == "str"
+            && self.has_display
+            && matches!(
+                self.target.as_str(),
+                "python" | "javascript" | "typescript" | "ruby"
+            )
+        {
+            return Ok(format!("uni_str({})", joined));
         }
         match name {
             "print" => match self.target.as_str() {

@@ -60,7 +60,12 @@ static char* uniToStr(V v) {
             return strdup(buf);
         case 3: return strdup(v.p->s);
         case 4: { char* j = uniJoin(v.p->items, v.p->len, ", ", 0, NULL); char* o = (char*)malloc(strlen(j) + 3); sprintf(o, "[%s]", j); free(j); return o; }
-        case 5: { char* j = uniJoin(v.p->vals, v.p->mlen, ", ", 1, v.p->keys); char* o = (char*)malloc(strlen(j) + 3); sprintf(o, "{%s}", j); free(j); return o; }
+        case 5: {
+            int hasLambda = 0, hasEnv = 0;
+            for (int i = 0; i < v.p->mlen; i++) { if (strcmp(v.p->keys[i], "__uni_lambda") == 0) hasLambda = 1; if (strcmp(v.p->keys[i], "__uni_env") == 0) hasEnv = 1; }
+            if (hasLambda && hasEnv) return strdup("<lambda>");
+            char* j = uniJoin(v.p->vals, v.p->mlen, ", ", 1, v.p->keys); char* o = (char*)malloc(strlen(j) + 3); sprintf(o, "{%s}", j); free(j); return o;
+        }
     }
     return strdup("");
 }

@@ -10,9 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `switch` / `match` / `when` statements, `try` / `finally`
-  (with or without `catch`), let-bound lambdas
-  (`let f = lambda(x) x + 1`, `let f = fn(x) => x + 1`), and `struct`
-  as a class alias, in the interpreter and all 13 generators.
+  (with or without `catch`), lambdas as general values with closure
+  semantics (`apply(lambda(x) x + 1, 41)`, captures shared by box,
+  per-iteration loop captures, field/static-field lambdas, async
+  lambdas), and `struct` as a class alias, in the interpreter and
+  all 13 generators. `break` inside a switch arm exits an enclosing
+  loop, and `finally` is guaranteed across `return` / `break` /
+  `continue` / throw on every target including C/C++/Rust.
 - Generics runtime checks against supplied type arguments in the
   interpreter and generated code, plus natural typed generation with
   runtime checks on statically typed targets

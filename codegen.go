@@ -29,6 +29,8 @@ type gen struct {
 	typeParams []string
 	// 💡 returnType は型付けする戻り値型
 	returnType string
+	// 💡 hasDisplay はラムダ表示ヘルパー使用時（表示統一用）
+	hasDisplay bool
 }
 
 func (g *gen) line(s string) {
@@ -36,6 +38,11 @@ func (g *gen) line(s string) {
 }
 
 func generate(prog *Program, target string) (string, error) {
+	transformed, _, err := transformProgram(prog)
+	if err != nil {
+		return "", err
+	}
+	prog = transformed
 	// 💡 非同期は全ターゲットでタスク型へ lowering する。
 	// async な init だけは意味を統一できないため明示エラーにする。
 	switch target {
@@ -65,6 +72,29 @@ func generate(prog *Program, target string) (string, error) {
 		}
 		if target == "typescript" {
 			g.sb.WriteString(tsCheckHelper)
+		}
+		g.hasDisplay = programHasCallPrefix(prog, "uniDisplayValue")
+		if g.hasDisplay {
+			switch target {
+			case "python":
+				g.sb.WriteString(pythonStrHelper)
+			case "javascript", "typescript":
+				g.sb.WriteString(jsStrHelper)
+			case "ruby":
+				g.sb.WriteString(rubyStrHelper)
+			}
+		}
+		if programHasCall(prog, "uniCheckType") {
+			switch target {
+			case "python":
+				g.sb.WriteString(pythonCheckHelper)
+			case "javascript":
+				g.sb.WriteString(jsCheckHelper)
+			case "ruby":
+				g.sb.WriteString(rubyCheckHelper)
+			case "php":
+				g.sb.WriteString(phpCheckHelper)
+			}
 		}
 		// 💡 Ruby/PHP は遅延実行タスクのヘルパーを同梱する
 		if hasAsync(prog) && target == "ruby" {
@@ -120,9 +150,6 @@ func generate(prog *Program, target string) (string, error) {
 			}
 		}
 	case "go":
-		if err := checkTryBody(prog, target); err != nil {
-			return "", err
-		}
 		classes := effectiveClasses(prog)
 		prog = lowerClasses(prog)
 		g.sb.WriteString(goPrelude)
@@ -369,6 +396,9 @@ func goDispatch(classes []*Class, info *typedInfo) string {
 
 func (g *gen) block(stmts []Node) error {
 	g.indent++
+	if len(stmts) == 0 && g.target == "python" {
+		g.line("pass")
+	}
 	for _, s := range stmts {
 		if err := g.stmt(s); err != nil {
 			return err
@@ -379,10 +409,15 @@ func (g *gen) block(stmts []Node) error {
 }
 
 func (g *gen) stmt(s Node) error {
-	if _, ok := s.(*Fn); ok {
-		// 💡 トップレベル関数・入れ子関数はクラス文脈を引き継がない
+	if fn, ok := s.(*Fn); ok {
+		// 💡 トップレベル関数はクラス文脈を引き継がない。lifting 済みラムダは
+		// 定義クラスの private 解決のため DefiningClass を引き継ぐ
 		savedDef, savedStatic, savedFlat := g.curDefining, g.curStatic, g.flat
 		g.curDefining, g.curStatic, g.flat = nil, false, false
+		if fn.DefiningClass != "" && g.classes != nil {
+			g.curDefining = g.classes[fn.DefiningClass]
+			g.flat = g.flatClasses[fn.DefiningClass]
+		}
 		defer func() { g.curDefining, g.curStatic, g.flat = savedDef, savedStatic, savedFlat }()
 	}
 	switch n := s.(type) {
@@ -412,6 +447,7 @@ func (g *gen) stmt(s Node) error {
 			} else {
 				g.line("var " + n.Name + " any = " + v)
 			}
+			g.line("_ = " + n.Name)
 		case "php":
 			g.line("$" + n.Name + " = " + v + ";")
 		default:
@@ -487,6 +523,26 @@ func (g *gen) stmt(s Node) error {
 			if id, ok := n.Target.(*Ident); ok {
 				if typed, has := g.vars[id.Name]; has && typed != "" {
 					v = g.convertGo(n.Val, v, typed)
+				}
+			}
+		}
+		if g.target == "php" {
+			if idx, ok := n.Target.(*Index); ok {
+				if inner, ok := idx.Obj.(*Index); ok {
+					if key, ok := inner.Idx.(*Str); ok && key.V == boxKey {
+						boxExpr, err := g.expr(inner)
+						if err != nil {
+							return err
+						}
+						iv, err := g.expr(idx.Idx)
+						if err != nil {
+							return err
+						}
+						g.line("$__uniBoxTmp = " + boxExpr + ";")
+						g.line("$__uniBoxTmp[" + iv + "] = " + v + ";")
+						g.line(boxExpr + " = $__uniBoxTmp;")
+						return nil
+					}
 				}
 			}
 		}
@@ -939,10 +995,62 @@ end
 
 `
 
+const pythonStrHelper = `def uni_str(v):
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float) and v == int(v):
+        return str(int(v))
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        return "[" + ", ".join(uni_str(e) for e in v) + "]"
+    if isinstance(v, dict):
+        if "__uni_lambda" in v and "__uni_env" in v:
+            return "<lambda>"
+        return "{" + ", ".join(str(k) + ": " + uni_str(x) for k, x in v.items() if not str(k).startswith("_uni_priv_")) + "}"
+    if hasattr(v, "__dict__"):
+        return "{" + ", ".join(str(k) + ": " + uni_str(x) for k, x in vars(v).items() if not str(k).startswith("_uni_priv_")) + "}"
+    return str(v)
+`
+
+const jsStrHelper = `function uni_str(v) {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number" || typeof v === "string") return String(v);
+  if (Array.isArray(v)) return "[" + v.map(uni_str).join(", ") + "]";
+  if (typeof v === "object") {
+    if ("__uni_lambda" in v && "__uni_env" in v) return "<lambda>";
+    if (v instanceof Error) return v.message;
+    return "{" + Object.keys(v).filter(k => !k.startsWith("_uni_priv_")).map(k => k + ": " + uni_str(v[k])).join(", ") + "}";
+  }
+  return String(v);
+}
+`
+
+const rubyStrHelper = `def uni_str(v)
+  return "null" if v.nil?
+  return v ? "true" : "false" if v == true || v == false
+  return v.to_i.to_s if v.is_a?(Float) && v == v.to_i
+  return v if v.is_a?(String)
+  return "[" + v.map { |e| uni_str(e) }.join(", ") + "]" if v.is_a?(Array)
+  if v.is_a?(Hash)
+    return "<lambda>" if v.key?("__uni_lambda") && v.key?("__uni_env")
+    return "{" + v.reject { |k, _| k.to_s.start_with?("_uni_priv_") }.map { |k, x| k.to_s + ": " + uni_str(x) }.join(", ") + "}"
+  end
+  vars = v.instance_variables.reject { |k| k.to_s.start_with?("@_uni_priv_") }
+  return "{" + vars.map { |k| k.to_s[1..] + ": " + uni_str(v.instance_variable_get(k)) }.join(", ") + "}" unless vars.empty?
+  v.to_s
+end
+`
+
 // 📌 PHP 生成コード用ヘルパー（文字列連結・表示変換）
 const phpPrelude = `function uni_str($v) {
     if ($v === null) { return "null"; }
     if (is_bool($v)) { return $v ? "true" : "false"; }
+    if ($v instanceof ArrayObject) { $v = $v->getArrayCopy(); }
+    if (is_array($v) && isset($v["__uni_lambda"]) && isset($v["__uni_env"])) { return "<lambda>"; }
     if (is_array($v)) {
         $parts = [];
         foreach ($v as $k => $x) { $parts[] = is_int($k) ? uni_str($x) : $k . ": " . uni_str($x); }
@@ -1700,7 +1808,7 @@ func (g *gen) tryStmt(n *Try) error {
 			return err
 		}
 		if hasCatch {
-			g.line("} catch (Exception $_ex) {")
+			g.line("} catch (Throwable $_ex) {")
 			g.indent++
 			g.line("$" + catchVar + " = $_ex->getMessage();")
 			g.indent--
@@ -1733,6 +1841,7 @@ func (g *gen) tryStmt(n *Try) error {
 			g.line("if _r := recover(); _r != nil {")
 			g.indent++
 			g.line("var " + catchVar + " any = _r")
+			g.line("_ = " + catchVar)
 			if err := g.block(n.Catch); err != nil {
 				return err
 			}
@@ -1856,6 +1965,13 @@ func (g *gen) expr(n Node) (string, error) {
 		}
 		if g.target == "go" {
 			return "map[string]any{" + strings.Join(parts, ", ") + "}", nil
+		}
+		if g.target == "php" {
+			// 💡 PHP の配列は値コピーのため、キャプチャ箱だけ参照共有オブジェクトにする
+			if len(x.Keys) == 1 && x.Keys[0] == boxKey {
+				return "new ArrayObject([" + strings.Join(parts, ", ") + "])", nil
+			}
+			return "[" + strings.Join(parts, ", ") + "]", nil
 		}
 		return "{" + strings.Join(parts, ", ") + "}", nil
 	case *Index:
@@ -2080,6 +2196,20 @@ func (g *gen) expr(n Node) (string, error) {
 		}
 		switch x.Name {
 		case "print":
+			if g.hasDisplay && (g.target == "python" || g.target == "javascript" || g.target == "typescript" || g.target == "ruby") {
+				parts := make([]string, len(args))
+				for i, a := range args {
+					parts[i] = "uni_str(" + a + ")"
+				}
+				switch g.target {
+				case "python":
+					return "print(" + strings.Join(parts, ", ") + ")", nil
+				case "javascript", "typescript":
+					return "console.log(" + strings.Join(parts, ", ") + ")", nil
+				case "ruby":
+					return "puts " + strings.Join(parts, ", "), nil
+				}
+			}
 			switch g.target {
 			case "python":
 				return "print(" + joined + ")", nil
@@ -2125,6 +2255,9 @@ func (g *gen) expr(n Node) (string, error) {
 				return "uniRange(" + joined + ")", nil
 			}
 		case "str":
+			if g.hasDisplay && (g.target == "python" || g.target == "javascript" || g.target == "typescript" || g.target == "ruby") {
+				return "uni_str(" + joined + ")", nil
+			}
 			switch g.target {
 			case "python":
 				return "str(" + joined + ")", nil

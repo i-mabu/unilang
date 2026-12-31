@@ -371,10 +371,20 @@ fn scope_assign_existing(sc: &ScopeRef, name: &str, typ: &str) -> bool {
 struct CheckCtx {
     caller_class: Option<Rc<ClassDecl>>,
     in_static: bool,
+    // 💡 nested は関数・メソッド・ラムダ本体内か（入れ子 fn の判定用）
+    nested: bool,
     type_params: HashSet<String>,
     return_type: String,
     fn_name: String,
     qual_prefix: String,
+    // 💡 loop_depth は break/continue が属するループの深さ
+    loop_depth: usize,
+    // 💡 can_return は return が書ける文脈か
+    can_return: bool,
+    // 💡 await_allowed は await が書ける文脈か
+    await_allowed: bool,
+    // 💡 in_lambda はラムダ本体内か（super はラムダ内では使えない）
+    in_lambda: bool,
 }
 
 // 📌 型検査器（クラス・関数表、推定結果、フィールド型、戻り値キャッシュ）
@@ -427,7 +437,14 @@ impl Checker {
     pub(crate) fn check(&mut self, prog: &Program) -> Result<(), String> {
         self.check_decls()?;
         let top = new_scope(None);
-        self.walk_stmts(&prog.stmts, &top, &CheckCtx::default())
+        self.walk_stmts(
+            &prog.stmts,
+            &top,
+            &CheckCtx {
+                await_allowed: true,
+                ..CheckCtx::default()
+            },
+        )
     }
 
     // 💡 check_decls はクラス・関数の宣言自体の整合（重複・親・循環・型名）を検査する
@@ -834,7 +851,9 @@ impl Checker {
             }
             Node::While { cond, body } => {
                 self.expr_type(cond, sc, ctx)?;
-                self.walk_stmts(body, sc, ctx)
+                let mut child = ctx.clone();
+                child.loop_depth += 1;
+                self.walk_stmts(body, sc, &child)
             }
             Node::For { var, iter, body } => {
                 let iter_type = self.expr_type(iter, sc, ctx)?;
@@ -852,11 +871,18 @@ impl Checker {
                 }
                 scope_set(sc, var, &elem, false);
                 self.record_inferred(ctx, var, &elem);
-                self.walk_stmts(body, sc, ctx)
+                let mut child = ctx.clone();
+                child.loop_depth += 1;
+                self.walk_stmts(body, sc, &child)
             }
-            Node::Fn(f) => self.check_fn(f, sc),
+            Node::Fn(f) => self.check_fn(f, sc, ctx),
             Node::Class(cls) => self.check_class(cls, sc),
             Node::Return { val } => {
+                if !ctx.can_return {
+                    return Err(
+                        "return は関数・メソッド・ラムダ内でのみ使えます".to_string()
+                    );
+                }
                 let got = match val {
                     Some(v) => self.expr_type(v, sc, ctx)?,
                     None => "unknown".to_string(),
@@ -890,6 +916,21 @@ impl Checker {
                 }
                 self.walk_stmts(catch, sc, ctx)?;
                 self.walk_stmts(finally, sc, ctx)
+            }
+            Node::Break => {
+                if ctx.loop_depth == 0 {
+                    return Err(
+                        "break はループ内でのみ使えます（switch arm 内の break は外側ループを抜けます）"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }
+            Node::Continue => {
+                if ctx.loop_depth == 0 {
+                    return Err("continue はループ内でのみ使えます".to_string());
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -949,20 +990,40 @@ impl Checker {
     }
 
     // 💡 check_fn は関数本体を検査する（クラス外文脈）
-    fn check_fn(&mut self, f: &Rc<FnDecl>, outer: &ScopeRef) -> Result<(), String> {
-        let tp = type_param_set(&f.type_params);
+    fn check_fn(
+        &mut self,
+        f: &Rc<FnDecl>,
+        outer: &ScopeRef,
+        outer_ctx: &CheckCtx,
+    ) -> Result<(), String> {
+        let mut tp = type_param_set(&f.type_params);
+        if outer_ctx.nested {
+            for name in &outer_ctx.type_params {
+                tp.insert(name.clone());
+            }
+        }
         for pt in &f.param_types {
             self.check_type_name(pt, &tp)?;
         }
         self.check_type_name(&f.return_type, &tp)?;
         let sc = new_scope(Some(outer.clone()));
-        let ctx = CheckCtx {
+        let mut ctx = CheckCtx {
             type_params: tp,
             return_type: f.return_type.clone(),
             fn_name: f.name.clone(),
             qual_prefix: f.name.clone(),
+            can_return: true,
+            await_allowed: f.async_,
+            nested: true,
             ..CheckCtx::default()
         };
+        if outer_ctx.nested {
+            // 💡 入れ子関数はラムダとして扱う（this はキャプチャ可、super は不可）
+            ctx.caller_class = outer_ctx.caller_class.clone();
+            ctx.in_static = outer_ctx.in_static;
+            ctx.in_lambda = true;
+            ctx.qual_prefix = String::new();
+        }
         for (i, p) in f.params.iter().enumerate() {
             let typ = if i < f.param_types.len() && !f.param_types[i].is_empty() {
                 normalize_type(&f.param_types[i])
@@ -1056,6 +1117,10 @@ impl Checker {
                 return_type: m.return_type.clone(),
                 fn_name: format!("{}.{}", cls.name, m.name),
                 qual_prefix: format!("{}.{}", cls.name, m.name),
+                can_return: true,
+                await_allowed: m.async_,
+                nested: true,
+                ..CheckCtx::default()
             };
             for (i, p) in m.params.iter().enumerate() {
                 let typ = if i < m.param_types.len() && !m.param_types[i].is_empty() {
@@ -1153,7 +1218,7 @@ impl Checker {
                 for e in elems {
                     elem = crate::runtimecheck::unify_type(&elem, &self.simple_type(e, vars));
                 }
-                if !elem.is_empty() && elem != "unknown" {
+                if !elem.is_empty() && elem != "unknown" && elem != "null" {
                     format!("list<{}>", elem)
                 } else {
                     "list".to_string()
@@ -1164,7 +1229,7 @@ impl Checker {
                 for v in vals {
                     elem = crate::runtimecheck::unify_type(&elem, &self.simple_type(v, vars));
                 }
-                if !elem.is_empty() && elem != "unknown" {
+                if !elem.is_empty() && elem != "unknown" && elem != "null" {
                     format!("dict<string,{}>", elem)
                 } else {
                     "dict".to_string()
@@ -1441,8 +1506,23 @@ impl Checker {
                     }
                     Ok(class_type_name(ctx.caller_class.as_ref().unwrap()))
                 }
-                "super" => Err("super はメソッド呼び出しでのみ使えます".to_string()),
-                _ => Ok(scope_lookup(sc, name).unwrap_or_else(|| "unknown".to_string())),
+                "super" => {
+                    if ctx.in_lambda {
+                        Err("super はラムダ内では使えません".to_string())
+                    } else {
+                        Err("super はメソッド呼び出しでのみ使えます".to_string())
+                    }
+                }
+                _ => match scope_lookup(sc, name) {
+                    Some(t) => Ok(t),
+                    None => match name.as_str() {
+                        "print" | "len" | "range" | "str" | "int" | "push" => Err(format!(
+                            "組み込み関数 {} は値として使えません（lambda で包んでください）",
+                            name
+                        )),
+                        _ => Ok("unknown".to_string()),
+                    },
+                },
             },
             Node::List(elems) => {
                 let mut elem = String::new();
@@ -1450,7 +1530,7 @@ impl Checker {
                     let t = self.expr_type(e, sc, ctx)?;
                     elem = unify_elem(&elem, &t);
                 }
-                if elem.is_empty() || elem == "unknown" {
+                if elem.is_empty() || elem == "unknown" || elem == "null" {
                     Ok("list".to_string())
                 } else {
                     Ok(format!("list<{}>", elem))
@@ -1462,7 +1542,7 @@ impl Checker {
                     let t = self.expr_type(v, sc, ctx)?;
                     elem = unify_elem(&elem, &t);
                 }
-                if elem.is_empty() || elem == "unknown" {
+                if elem.is_empty() || elem == "unknown" || elem == "null" {
                     Ok("dict".to_string())
                 } else {
                     Ok(format!("dict<string,{}>", elem))
@@ -1499,7 +1579,37 @@ impl Checker {
                 Ok("unknown".to_string())
             }
             Node::Binary { op, l, r } => self.binary_type(op, l, r, sc, ctx),
-            Node::Await(v) => self.expr_type(v, sc, ctx),
+            Node::Await(v) => {
+                if !ctx.await_allowed {
+                    return Err(
+                        "await は async 関数・async ラムダ内（またはトップレベル）でのみ使えます"
+                            .to_string(),
+                    );
+                }
+                self.expr_type(v, sc, ctx)
+            }
+            Node::Lambda {
+                name,
+                params,
+                param_types,
+                return_type,
+                body,
+                async_,
+            } => self.lambda_type(
+                name,
+                params,
+                param_types,
+                return_type,
+                body,
+                *async_,
+                sc,
+                ctx,
+            ),
+            Node::CallExpr { fn_, args } => {
+                self.expr_type(fn_, sc, ctx)?;
+                self.arg_types(args, sc, ctx)?;
+                Ok("unknown".to_string())
+            }
             Node::Call {
                 name,
                 args,
@@ -1574,6 +1684,13 @@ impl Checker {
         ctx: &CheckCtx,
     ) -> Result<String, String> {
         let arg_types = self.arg_types(args, sc, ctx)?;
+        // 💡 同名のローカル変数（ラムダ等）があれば値呼び出しとして扱う
+        if scope_lookup(sc, name).is_some() {
+            for ta in type_args {
+                self.check_type_name(ta, &ctx.type_params)?;
+            }
+            return Ok("unknown".to_string());
+        }
         match name {
             "print" => return Ok("null".to_string()),
             "len" => {
@@ -1986,15 +2103,14 @@ impl Checker {
         let arg_types = self.arg_types(args, sc, ctx)?;
         // 💡 ClassName.method() は静的メソッド呼び出し
         if let Some(cls) = self.class_ref(obj, sc) {
+            if let Some((f, f_def)) = self.find_static_field(&cls, name) {
+                // 💡 静的フィールドが保持するラムダの呼び出しを許可する
+                self.check_private_access(&f_def, &f.visibility, name, ctx)?;
+                return Ok("unknown".to_string());
+            }
             let (m, defining) = match self.find_method(&cls, name) {
                 Some(found) => found,
                 None => {
-                    if self.find_static_field(&cls, name).is_some() {
-                        return Err(format!(
-                            "静的フィールド {}.{} は呼び出せません",
-                            cls.name, name
-                        ));
-                    }
                     return Err(format!("未定義の静的メソッド: {}.{}", cls.name, name));
                 }
             };
@@ -2017,6 +2133,9 @@ impl Checker {
             );
         }
         let is_super = matches!(obj, Node::Ident(id) if id == "super");
+        if is_super && ctx.in_lambda {
+            return Err("super はラムダ内では使えません".to_string());
+        }
         let (cls, recv_type) = self.receiver_class(obj, sc, ctx)?;
         let cls = match cls {
             Some(c) => c,
@@ -2026,6 +2145,11 @@ impl Checker {
                 return Ok("unknown".to_string());
             }
         };
+        // 💡 宣言フィールドがある場合は、保持するラムダを優先して呼ぶ意味論にする
+        if let Some((f, f_def)) = self.find_instance_field(&cls, name) {
+            self.check_private_access(&f_def, &f.visibility, name, ctx)?;
+            return Ok("unknown".to_string());
+        }
         let (m, defining) = match self.find_method(&cls, name) {
             Some(found) => found,
             None => return Err(format!("未定義のメソッド: {}.{}", cls.name, name)),
@@ -2140,5 +2264,47 @@ impl Checker {
             result = "null".to_string();
         }
         Ok(subst_type(&result, &bindings))
+    }
+
+    // 💡 lambda_type はラムダ本体を検査する（キャプチャ変数は外側スコープで解決する）
+    #[allow(clippy::too_many_arguments)]
+    fn lambda_type(
+        &mut self,
+        name: &str,
+        params: &[String],
+        param_types: &[String],
+        return_type: &str,
+        body: &[Node],
+        async_: bool,
+        sc: &ScopeRef,
+        ctx: &CheckCtx,
+    ) -> Result<String, String> {
+        for pt in param_types {
+            self.check_type_name(pt, &ctx.type_params)?;
+        }
+        self.check_type_name(return_type, &ctx.type_params)?;
+        let child = new_scope(Some(sc.clone()));
+        if !name.is_empty() {
+            scope_set(&child, name, "unknown", false);
+        }
+        for (i, param) in params.iter().enumerate() {
+            let typ = if i < param_types.len() && !param_types[i].is_empty() {
+                normalize_type(&param_types[i])
+            } else {
+                "unknown".to_string()
+            };
+            scope_set(&child, param, &typ, typ != "unknown");
+        }
+        let mut lctx = ctx.clone();
+        lctx.loop_depth = 0;
+        lctx.can_return = true;
+        lctx.await_allowed = async_;
+        lctx.in_lambda = true;
+        lctx.nested = true;
+        lctx.return_type = return_type.to_string();
+        lctx.fn_name = "lambda".to_string();
+        lctx.qual_prefix = String::new();
+        self.walk_stmts(body, &child, &lctx)?;
+        Ok("unknown".to_string())
     }
 }

@@ -33,6 +33,11 @@ func uniStr(v any) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case map[string]any:
+		if _, isLambda := x["__uni_lambda"]; isLambda {
+			if _, hasEnv := x["__uni_env"]; hasEnv {
+				return "<lambda>"
+			}
+		}
 		keys := make([]string, 0, len(x))
 		for k := range x {
 			if !strings.HasPrefix(k, "_uni_priv_") {
@@ -312,6 +317,7 @@ func uniCheckType(v any, want string, allowed string) any {
 
 func total(xs []any) float64 {
     var sum float64 = 0.0
+    _ = sum
     for _, _item := range uniList(xs) {
         var x float64 = _item.(float64)
         sum = uniAdd(sum, x).(float64)
@@ -320,7 +326,9 @@ func total(xs []any) float64 {
 }
 func main() {
     var name string = "UniLang"
+    _ = name
     var scores []any = []any{80.0, 90.0, 100.0}
+    _ = scores
     uniPrint(uniAdd("Hello, ", name))
     uniPrint(total(scores))
     uniPrint(uniLen(scores))
@@ -330,6 +338,7 @@ func main() {
         uniPrint("keep going")
     }
     var i float64 = 0.0
+    _ = i
     for uniTruthy(uniLt(i, 3.0)) {
         uniPrint(i)
         i = uniAdd(i, 1.0).(float64)

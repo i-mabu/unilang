@@ -359,8 +359,16 @@ func stringify(v interface{}) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case *OrderedMap:
+		if _, isLambda := x.Vals[lambdaKey]; isLambda {
+			if _, hasEnv := x.Vals[envKey]; hasEnv {
+				return "<lambda>"
+			}
+		}
 		parts := []string{}
 		for _, k := range x.Keys {
+			if strings.HasPrefix(k, "_uni_priv_") {
+				continue
+			}
 			parts = append(parts, k+": "+stringify(x.Vals[k]))
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
@@ -702,13 +710,23 @@ func (e *Env) eval(n Node) (interface{}, error) {
 		}
 		switch o := obj.(type) {
 		case []interface{}:
-			return o[int(idx.(float64))], nil
+			if i, ok := idx.(float64); ok && int(i) >= 0 && int(i) < len(o) {
+				return o[int(i)], nil
+			}
+			return nil, nil
 		case string:
-			return string([]rune(o)[int(idx.(float64))]), nil
+			runes := []rune(o)
+			if i, ok := idx.(float64); ok && int(i) >= 0 && int(i) < len(runes) {
+				return string(runes[int(i)]), nil
+			}
+			return nil, nil
 		case *OrderedMap:
 			return o.Vals[stringify(idx)], nil
+		case *Instance:
+			// 💡 メンバー振り分けのフィールド探索用。private は添字経由では見せない
+			return o.Fields.Vals[stringify(idx)], nil
 		}
-		return nil, fmt.Errorf("添字参照できない値です")
+		return nil, nil
 	case *Unary:
 		v, err := e.eval(x.V)
 		if err != nil {
@@ -761,7 +779,7 @@ func (e *Env) eval(n Node) (interface{}, error) {
 		case *OrderedMap:
 			return o.Vals[x.Name], nil
 		}
-		return nil, fmt.Errorf("メンバー参照できない値です: %s", x.Name)
+		return nil, nil
 	case *MethodCall:
 		// 💡 ClassName.method() は静的メソッド呼び出し（同名変数があればそちら優先）
 		if cls, ok := e.classRef(x.Obj); ok {
@@ -922,6 +940,26 @@ func (e *Env) call(x *Call) (interface{}, error) {
 		list := args[0].([]interface{})
 		return append(list, args[1]), nil
 	}
+	if x.Name == "uniCheckType" && len(args) >= 2 {
+		want := stringify(args[1])
+		allowed := ""
+		if len(args) >= 3 {
+			allowed = stringify(args[2])
+		}
+		base, _ := typeBaseArgs(normalizeType(want))
+		switch base {
+		case "", "unknown", "any", "int", "float", "string", "bool", "null", "void", "list", "dict":
+		default:
+			// 💡 生成ヘルパーと同じく、許可クラス一覧が空の未知型（型パラメータ等）は通す
+			if allowed == "" {
+				return args[0], nil
+			}
+		}
+		if err := checkValueType(args[0], want, e.classes, nil); err != nil {
+			return nil, err
+		}
+		return args[0], nil
+	}
 	if cls, ok := e.lookupClass(x.Name); ok {
 		inst := &Instance{
 			Class: cls, Fields: &OrderedMap{Vals: map[string]interface{}{}},
@@ -991,6 +1029,9 @@ func (e *Env) call(x *Call) (interface{}, error) {
 	}
 	run := func() (interface{}, error) {
 		child := e.childEnv()
+		if fn.DefiningClass != "" {
+			child.callerClass = e.classes[fn.DefiningClass]
+		}
 		child.typeBindings = bindings
 		if fn.ReturnType != "" {
 			child.returnType = substType(fn.ReturnType, bindings)
@@ -1406,11 +1447,62 @@ func (e *Env) callStaticFrom(start *Class, name string, args []interface{}, type
 }
 
 func runProgram(prog *Program) (string, *Env, error) {
+	transformed, info, err := transformProgram(prog)
+	if err != nil {
+		return "", newEnv(&strings.Builder{}), err
+	}
 	var out strings.Builder
 	env := newEnv(&out)
-	f, v, err := env.exec(prog.Stmts)
+	f, v, err := env.exec(transformed.Stmts)
 	if err == nil && f == flowThrow {
 		err = &thrownError{v}
 	}
+	// 💡 形式変換へ箱・一時変数・ラムダ内部表現を漏らさない
+	for _, name := range info.tempNames {
+		delete(env.vars, name)
+	}
+	for _, name := range info.boxedTop {
+		if box, ok := env.vars[name].(*OrderedMap); ok {
+			env.vars[name] = box.Vals[boxKey]
+		}
+	}
+	order := env.order[:0]
+	for _, name := range env.order {
+		if _, exists := env.vars[name]; exists {
+			env.vars[name] = sanitizeEnvValue(env.vars[name])
+			order = append(order, name)
+		}
+	}
+	env.order = order
 	return out.String(), env, err
+}
+
+// 💡 sanitizeEnvValue はラムダ辞書を表示用文字列へ置き換えた複製を返す
+func sanitizeEnvValue(v interface{}) interface{} {
+	switch x := v.(type) {
+	case *OrderedMap:
+		if _, isLambda := x.Vals[lambdaKey]; isLambda {
+			if _, hasEnv := x.Vals[envKey]; hasEnv {
+				return "<lambda>"
+			}
+		}
+		out := &OrderedMap{Keys: append([]string{}, x.Keys...), Vals: map[string]interface{}{}}
+		for _, k := range x.Keys {
+			out.Vals[k] = sanitizeEnvValue(x.Vals[k])
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(x))
+		for i, e := range x {
+			out[i] = sanitizeEnvValue(e)
+		}
+		return out
+	case *Instance:
+		cp := *x
+		if fields, ok := sanitizeEnvValue(x.Fields).(*OrderedMap); ok {
+			cp.Fields = fields
+		}
+		return &cp
+	}
+	return v
 }

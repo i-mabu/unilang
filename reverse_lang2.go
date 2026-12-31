@@ -927,6 +927,14 @@ func (c *revCtx) expr(s string) (string, error) {
 	}
 	if c.generated && c.lang == "rust" {
 		s = replaceOutside(s, regexp.MustCompile(`\bV::Null\b`), "null")
+		s = replaceOutside(s, regexp.MustCompile(`\.to_string\(\)`), "")
+		s = replaceOutside(s, regexp.MustCompile(`\.clone\(\)`), "")
+	}
+	if c.lang == "php" {
+		s = replaceOutside(s, regexp.MustCompile(`\bnew\s+ArrayObject\(`), "(")
+	}
+	if c.lang == "swift" {
+		s = replaceOutside(s, regexp.MustCompile(`\[:\]`), "{}")
 	}
 	s = replaceOutside(s, regexp.MustCompile(`\b(mutableListOf|mutableMapOf|listOf|mapOf|hashMapOf|arrayListOf|ArrayList|HashMap|LinkedHashMap|List|Map|Dictionary)<[^>]*>\(`), "$1(")
 	s = replaceOutside(s, regexp.MustCompile(`===`), "==")
@@ -1458,7 +1466,7 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 		switch name {
 		case "uniCheckType", "UniCheckType", "uni_check_type":
 			if len(args) >= 1 {
-				return args[0], true, nil
+				return "uniCheckType(" + join() + ")", true, nil
 			}
 		case "neg", "Neg", "uniNeg":
 			if len(args) == 1 {
@@ -1504,6 +1512,10 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 				}
 				return "str(" + a + ")", true, nil
 			}
+		case "uni_task_str", "uniTaskStr", "UniTaskStr":
+			if len(args) == 1 {
+				return args[0], true, nil
+			}
 		case "uniAwait", "UniAwait", "uni_await":
 			if len(args) == 1 {
 				return "await " + args[0], true, nil
@@ -1532,7 +1544,7 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 			if len(args) == 1 {
 				return strings.TrimPrefix(strings.TrimSpace(args[0]), "&"), true, nil
 			}
-		case "vnull", "V::Null":
+		case "vnull", "V::Null", "V":
 			return "null", true, nil
 		case "vec!":
 			return "[" + join() + "]", true, nil
@@ -2035,16 +2047,16 @@ func (c *revCtx) trackVarClass(name, rhs string) {
 // 📌 生成コードの検出と前置部・ラッパーの読み飛ばし
 
 var helperNames = map[string]map[string]bool{
-	"typescript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true},
-	"javascript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true},
+	"typescript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true, "uni_str": true, "uniActualType": true},
+	"javascript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true, "uni_str": true, "uniActualType": true},
 	"go":         {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true, "uniPrint": true, "uniStr": true, "uniNum": true, "uniTruthy": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniIndex": true, "uniSetIndex": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniDict": true, "uniCallMethod": true, "uniAwait": true},
-	"rust":       {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "index": true, "setindex": true, "strv": true, "intv": true, "pushv": true, "uni_call_method": true},
-	"java":       {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "listOf": true, "index": true, "strv": true, "intv": true, "pushv": true, "dictOf": true, "setindex": true, "callMethod": true},
-	"csharp":     {"S": true, "Num": true, "Truthy": true, "Print": true, "Add": true, "Sub": true, "Mul": true, "Div": true, "Mod": true, "Neg": true, "Eq": true, "Ne": true, "Lt": true, "Le": true, "Gt": true, "Ge": true, "Len": true, "Range": true, "ListOf": true, "ListLit": true, "Index": true, "Str": true, "Int": true, "Push": true, "DictOf": true, "SetIndex": true, "CallMethod": true},
-	"kotlin":     {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
-	"swift":      {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
-	"c":          {"vmake": true, "vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniJoin": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniListLen": true, "uniIndexNum": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniThrow": true, "uniCallMethod": true},
-	"php":        {"uni_str": true, "uni_add": true},
+	"rust":       {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "index": true, "setindex": true, "strv": true, "intv": true, "pushv": true, "uni_call_method": true, "uniCheckType": true, "uni_type_parts": true, "uni_actual_type": true, "uni_type_name_compatible": true, "uni_as_num": true, "uni_as_string": true, "uni_as_bool": true, "uni_make_task": true, "uni_task_id": true, "uni_task_str": true, "uni_await": true},
+	"java":       {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "listOf": true, "index": true, "strv": true, "intv": true, "pushv": true, "dictOf": true, "setindex": true, "callMethod": true, "uniAwait": true, "uniTaskStr": true, "uniMakeTask": true, "uniIsTask": true, "uniTasks": true},
+	"csharp":     {"S": true, "Num": true, "Truthy": true, "Print": true, "Add": true, "Sub": true, "Mul": true, "Div": true, "Mod": true, "Neg": true, "Eq": true, "Ne": true, "Lt": true, "Le": true, "Gt": true, "Ge": true, "Len": true, "Range": true, "ListOf": true, "ListLit": true, "Index": true, "Str": true, "Int": true, "Push": true, "DictOf": true, "SetIndex": true, "CallMethod": true, "UniAwait": true, "UniTaskStr": true},
+	"kotlin":     {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true, "uniAwait": true, "uniTaskStr": true},
+	"swift":      {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true, "uniAwait": true, "uniTaskStr": true},
+	"c":          {"vmake": true, "vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniJoin": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniListLen": true, "uniIndexNum": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniThrow": true, "uniCallMethod": true, "uniAwait": true, "uniTaskStr": true, "uniMakeTask": true, "uniIsTask": true, "uniTasks": true},
+	"php":        {"uni_str": true, "uni_add": true, "uniCheckType": true, "uni_type_parts": true, "uni_actual_type": true, "uni_type_name_compatible": true},
 	"cpp":        {"vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
 }
 
@@ -2058,8 +2070,8 @@ func detectGenerated(lang, src string) bool {
 		"swift":      {"func uniPrint(", "typealias V = Any?"},
 		"c":          {"static V uniPrint(", "typedef struct V"},
 		"cpp":        {"static V uniPrint(", "struct V {"},
-		"php":        {"function uni_str("},
-		"typescript": {"function uniCheckType("},
+		"php":        {"function uni_str(", "function uniCheckType("},
+		"typescript": {"function uniCheckType(", "function uni_str("},
 		"go":         {"func uniCheckType(", "func uniPrint("},
 	}
 	for _, m := range markers[lang] {
@@ -2364,13 +2376,28 @@ func (c *revCtx) prescanGeneratedTry(lines []string, rewrite map[int]string) {
 			rewrite[i] = "try {"
 			end := blockEnd(lines, i)
 			catchVar := "_e"
+			depth := 0
+			depthBefore := map[int]int{}
+			for j := i; j <= end && j < len(lines); j++ {
+				depthBefore[j] = depth
+				depth += braceDelta(lines[j])
+			}
 			for j := i + 1; j <= end && j < len(lines); j++ {
-				if m := regexp.MustCompile(`let\s+mut\s+(\w+)\s*:`).FindStringSubmatch(trimmed[j]); m != nil && strings.Contains(trimmed[j], "_ex") {
-					catchVar = m[1]
-					c.skipLines[j] = true
+				if depthBefore[j] == 1 && strings.HasPrefix(trimmed[j], "Err(_ex) =>") {
+					for k := j + 1; k <= end && k < len(lines); k++ {
+						if m := regexp.MustCompile(`let\s+mut\s+(\w+)\s*:`).FindStringSubmatch(trimmed[k]); m != nil && strings.Contains(trimmed[k], "_ex") {
+							catchVar = m[1]
+							c.skipLines[k] = true
+						}
+						break
+					}
+					break
 				}
 			}
 			for j := i + 1; j <= end && j < len(lines); j++ {
+				if depthBefore[j] != 1 {
+					continue
+				}
 				if strings.HasPrefix(trimmed[j], "}))") {
 					rewrite[j] = "} catch " + catchVar + " {"
 				}
@@ -2453,9 +2480,9 @@ func (c *revCtx) prescanGeneratedTry(lines []string, rewrite map[int]string) {
 			n := nextMeaningful(i)
 			if n >= 0 {
 				patterns := []*regexp.Regexp{
-					regexp.MustCompile(`^(?:Object|object|var|V|String|string)\s+(\w+)\s*=\s*_ex\.(?:getMessage\(\)|Message|message);?$`),
-					regexp.MustCompile(`^var\s+(\w+)\s*:\s*Any\?\s*=\s*_ex\.message;?$`),
-					regexp.MustCompile(`^V\s+(\w+)\s*=\s*_ex;?$`),
+					regexp.MustCompile(`^(?:Object|object|var|V|String|string)\s+(\w+)\s*=\s*_ex\d*\.(?:getMessage\(\)|Message|message);?$`),
+					regexp.MustCompile(`^var\s+(\w+)\s*:\s*Any\?\s*=\s*_ex\d*\.message;?$`),
+					regexp.MustCompile(`^V\s+(\w+)\s*=\s*_ex\d*;?$`),
 					regexp.MustCompile(`^\$(\w+)\s*=\s*\$_ex->getMessage\(\);?$`),
 				}
 				for _, re := range patterns {
@@ -2546,6 +2573,130 @@ func newRevCtx(lang, src string) *revCtx {
 
 // 💡 braceToUni は TypeScript/PHP/Rust/Java/C#/Kotlin/Swift/C/C++ の部分集合を変換する
 func braceToUni(lang, src string) (string, error) {
+	if lang == "php" {
+		// 💡 Counter::$make 形式をグローバル変数へ寄せる
+		src = regexp.MustCompile(`([A-Z]\w*)::\$(\w+)`).ReplaceAllString(src, "$1_$2")
+		// 💡 async 本体の UniTask 外枠を外す
+		lines := strings.Split(src, "\n")
+		var out []string
+		for i := 0; i < len(lines); i++ {
+			if i+1 < len(lines) && strings.Contains(lines[i], "function ") && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "return new UniTask(function() use (") {
+				out = append(out, "async "+strings.TrimSpace(lines[i]))
+				i++
+				for i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "});" {
+					i++
+					out = append(out, lines[i])
+				}
+				i++
+				continue
+			}
+			out = append(out, lines[i])
+		}
+		src = strings.Join(out, "\n")
+	}
+	if lang == "rust" {
+		// 💡 thread_local 静的フィールドの読み書きをグローバル変数へ寄せる
+		lines := strings.Split(src, "\n")
+		for i, l := range lines {
+			if m := regexp.MustCompile(`^(\s*)\{ let _uni_v = (.+); UNI_STATIC_(\w+)\.with\(\|c\| \*c\.borrow_mut\(\) = _uni_v\); \}$`).FindStringSubmatch(l); m != nil {
+				lines[i] = m[1] + m[3] + " = " + m[2] + ";"
+			}
+		}
+		src = strings.Join(lines, "\n")
+		// 💡 async 本体の __uni_impl を async fn へ戻し、wrapper を落とす
+		{
+			lines := strings.Split(src, "\n")
+			var out []string
+			for i := 0; i < len(lines); i++ {
+				t := strings.TrimSpace(lines[i])
+				if m := regexp.MustCompile(`^fn\s+(\w+)__uni_impl\((.*)\)\s*->\s*V\s*\{$`).FindStringSubmatch(t); m != nil {
+					params := strings.ReplaceAll(m[2], "__uni_arg", "")
+					out = append(out, "async fn "+m[1]+"("+params+") -> V {")
+					continue
+				}
+				if m := regexp.MustCompile(`^fn\s+(\w+)\((.*)\)\s*->\s*V\s*\{$`).FindStringSubmatch(t); m != nil && i+2 < len(lines) && strings.Contains(lines[i+1], "uni_make_task(Box::new(move || "+m[1]+"__uni_impl(") {
+					i += 2
+					continue
+				}
+				if m := regexp.MustCompile(`^let mut (\w+): V = (\w+)__uni_arg;$`).FindStringSubmatch(t); m != nil && m[1] == m[2] {
+					continue
+				}
+				out = append(out, lines[i])
+			}
+			src = strings.Join(out, "\n")
+		}
+		src = regexp.MustCompile(`UNI_STATIC_(\w+)\.with\(\|c\| c\.borrow\(\)(?:\.clone\(\))?\)`).ReplaceAllString(src, "$1")
+	}
+	if lang == "csharp" {
+		// 💡 予約語エスケープ @base を戻す
+		src = replaceOutsideStrings(src, regexp.MustCompile(`@(\w+)`), "$1")
+	}
+	// 💡 async 本体の __uni_impl を async 関数へ戻し、wrapper/thunk を落とす
+	if lang == "java" || lang == "csharp" || lang == "kotlin" || lang == "swift" || lang == "c" || lang == "cpp" {
+		lines := strings.Split(src, "\n")
+		var out []string
+		for i := 0; i < len(lines); i++ {
+			t := strings.TrimSpace(lines[i])
+			// 💡 C thunk 定義とプロトタイプ
+			if strings.Contains(t, "__uni_thunk(") {
+				if strings.HasSuffix(t, ";") {
+					continue
+				}
+				if strings.HasSuffix(t, "{") {
+					depth := 1
+					for i+1 < len(lines) && depth > 0 {
+						i++
+						depth += braceDelta(lines[i])
+					}
+					continue
+				}
+			}
+			// 💡 wrapper 定義（次行が UniTask/uniMakeTask を返す）
+			if i+1 < len(lines) && (strings.Contains(lines[i+1], "return new UniTask(") || strings.Contains(lines[i+1], "return UniTask {") || strings.Contains(lines[i+1], "return uniMakeTask(")) && strings.Contains(t, "(") && strings.HasSuffix(t, "{") {
+				depth := 1
+				i++
+				for i+1 < len(lines) && depth > 0 {
+					i++
+					depth += braceDelta(lines[i])
+				}
+				continue
+			}
+			if lang == "c" && i+2 < len(lines) && strings.Contains(lines[i+2], "return uniMakeTask(") && strings.HasSuffix(t, "{") {
+				depth := 1
+				i++
+				for i+1 < len(lines) && depth > 0 {
+					i++
+					depth += braceDelta(lines[i])
+				}
+				continue
+			}
+			// 💡 impl プロトタイプ
+			if strings.Contains(t, "__uni_impl(") && strings.HasSuffix(t, ";") {
+				continue
+			}
+			if strings.Contains(t, "__uni_impl(") && strings.HasSuffix(t, "{") {
+				h := strings.Replace(t, "__uni_impl", "", 1)
+				h = strings.ReplaceAll(h, "__uni_arg", "")
+				switch lang {
+				case "java", "csharp":
+					h = strings.Replace(h, "static ", "static async ", 1)
+				case "kotlin":
+					h = "suspend " + h
+				case "swift":
+					h = strings.Replace(h, ") throws", ") async throws", 1)
+				case "c", "cpp":
+					h = "async " + h
+				}
+				out = append(out, h)
+				continue
+			}
+			if m := regexp.MustCompile(`^(?:var|let) (\w+)(?:: [^=]+)? = (\w+)__uni_arg$`).FindStringSubmatch(t); m != nil && m[1] == m[2] {
+				continue
+			}
+			out = append(out, lines[i])
+		}
+		src = strings.Join(out, "\n")
+	}
 	c := newRevCtx(lang, src)
 	lines := revLines(src, false)
 	c.prescanDispatch(lines)
@@ -2555,6 +2706,12 @@ func braceToUni(lang, src string) (string, error) {
 	for i, raw := range lines {
 		c.lineNo = i + 1
 		if c.skipLines[i] {
+			if c.skipDepth >= 0 {
+				c.depth += braceDelta(raw)
+				if c.depth <= c.skipDepth {
+					c.skipDepth = -1
+				}
+			}
 			continue
 		}
 		content := raw
@@ -2585,6 +2742,16 @@ func braceToUni(lang, src string) (string, error) {
 			c.depth += braceDelta(content)
 			if c.depth <= c.skipDepth {
 				c.skipDepth = -1
+			}
+			continue
+		}
+		if c.isPreludeLine(content) {
+			if braceDelta(content) > 0 {
+				c.skipDepth = c.depth
+				c.depth += braceDelta(content)
+				if c.depth <= c.skipDepth {
+					c.skipDepth = -1
+				}
 			}
 			continue
 		}
@@ -2749,6 +2916,18 @@ func (c *revCtx) isPreludeLine(content string) bool {
 			// 💡 ヘルパー名で判定する
 		}
 	}
+	if strings.HasPrefix(content, "struct UniTaskState") || strings.HasPrefix(content, "static class UniTask") ||
+		strings.HasPrefix(content, "final class UniTask") || strings.HasPrefix(content, "typedef V (*UniTaskRun)") ||
+		strings.HasPrefix(content, "typedef struct UniTaskState") || strings.HasPrefix(content, "static UniTaskState** uniTasks") ||
+		strings.HasPrefix(content, "static int uniTaskCount") || strings.HasPrefix(content, "static int uniTaskCap") {
+		return true
+	}
+	if strings.HasPrefix(content, "thread_local!") || strings.HasPrefix(content, "typealias ") ||
+		strings.HasPrefix(content, "struct UniThrow") || strings.HasPrefix(content, "final class UniList") ||
+		strings.HasPrefix(content, "final class UniDict") || strings.HasPrefix(content, "class UniTask") ||
+		strings.HasPrefix(content, "import Foundation") {
+		return true
+	}
 	name := ""
 	patterns := []*regexp.Regexp{
 		regexp.MustCompile(`^(?:pub\s+)?fn\s+(\w+)`),
@@ -2763,6 +2942,10 @@ func (c *revCtx) isPreludeLine(content string) bool {
 			name = m[1]
 			break
 		}
+	}
+	switch name {
+	case "uniCallValue", "uniCallMember", "uniDisplayValue", "uniLenValue", "uniCallValueTyped", "uniSubstType":
+		return false
 	}
 	if name != "" && (helperNames[c.lang][name] || name == "uniTypeParts" || name == "uniTypeNameCompatible" || name == "uniCheckType" || name == "UniTypeParts" || name == "UniTypeNameCompatible" || name == "UniCheckType" || name == "uni_type_parts" || name == "uni_type_name_compatible" || name == "uni_check_type" || name == "uniActualType" || name == "uni_actual_type" || strings.HasPrefix(name, "uni_") || strings.HasPrefix(name, "uni") || strings.HasPrefix(name, "Uni")) {
 		return true
@@ -2797,7 +2980,7 @@ func (c *revCtx) processLine(content string) error {
 	}
 	// 💡 Swift の _ = 形式
 	if c.lang == "swift" && strings.HasPrefix(content, "_ = ") {
-		content = strings.TrimSpace(content[4:])
+		content = "_uniDiscard = " + strings.TrimSpace(content[4:])
 	}
 	// 💡 ブロック終了・else・catch
 	if content == "}" || content == "};" {
@@ -3473,8 +3656,8 @@ func (c *revCtx) parseFnHeader(content string) (*fnHeader, bool, error) {
 			}
 		}
 	case "php":
-		if m := regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+)?(static\s+)?(?:abstract\s+|final\s+)?function\s+(\w+)\s*\((.*)\)\s*(?::\s*\??[\w|]+)?\s*\{(.*)$`).FindStringSubmatch(content); m != nil {
-			return &fnHeader{name: m[2], params: m[3], rest: m[4], isStatic: m[1] != ""}, true, nil
+		if m := regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+)?(static\s+)?(?:abstract\s+|final\s+)?(async\s+)?function\s+(\w+)\s*\((.*)\)\s*(?::\s*\??[\w|]+)?\s*\{(.*)$`).FindStringSubmatch(content); m != nil {
+			return &fnHeader{name: m[3], params: m[4], rest: m[5], isStatic: m[1] != "", async: m[2] != ""}, true, nil
 		}
 		if strings.Contains(content, "function") {
 			return nil, true, c.errf("無名関数・クロージャは未対応です: %s", content)
@@ -3888,9 +4071,9 @@ func (c *revCtx) processField(content string) (bool, error) {
 	isField := false
 	switch c.lang {
 	case "typescript":
-		isField = regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)*\w+[?!]?\s*:\s*[\w<>\[\]| ]+$`).MatchString(s) ||
-			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)+\w+(\s*:\s*[\w<>\[\]| ]+)?$`).MatchString(s) ||
-			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+)*\w+\??\s*(?::\s*[\w<>\[\]| ]+)?\s*=\s*.+$`).MatchString(s)
+		isField = regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*\w+[?!]?\s*:\s*[\w<>\[\]| ]+$`).MatchString(s) ||
+			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)+\w+(\s*:\s*[\w<>\[\]| ]+)?$`).MatchString(s) ||
+			regexp.MustCompile(`^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*\w+\??\s*(?::\s*[\w<>\[\]| ]+)?\s*=\s*.+$`).MatchString(s)
 	case "php":
 		isField = regexp.MustCompile(`^(?:public|private|protected|var)(?:\s+\??[\w|]+)?\s+\$\w+$`).MatchString(s)
 	case "kotlin":
@@ -3913,15 +4096,19 @@ func (c *revCtx) processField(content string) (bool, error) {
 			}
 		}
 		if fname := extractFieldName(s); fname != "" {
+			prefix := "let "
+			if strings.HasPrefix(s, "static ") {
+				prefix = "static let "
+			}
 			if hasInit {
 				init := strings.TrimSpace(s[strings.Index(s, "=")+1:])
 				v, err := c.expr(init)
 				if err != nil {
 					return true, err
 				}
-				c.emit("let " + fname + " = " + v)
+				c.emit(prefix + fname + " = " + v)
 			} else {
-				c.emit("let " + fname)
+				c.emit(prefix + fname + " = null")
 			}
 		}
 		return true, nil
@@ -3968,7 +4155,11 @@ func (c *revCtx) processDecl(content string) (bool, error) {
 		if m == nil {
 			return false, nil
 		}
-		for _, part := range splitTop(m[1], ',') {
+		parts := splitTop(m[1], ',')
+		if strings.Contains(m[1], "Record<") || strings.Contains(m[1], "Array<") || strings.Contains(m[1], "Map<") {
+			parts = []string{m[1]}
+		}
+		for _, part := range parts {
 			part = strings.TrimSpace(part)
 			dm := regexp.MustCompile(`^(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$`).FindStringSubmatch(part)
 			if dm == nil {
@@ -4425,6 +4616,56 @@ func splitShift(s string) []string {
 
 // 💡 rubyToUni は Ruby の部分集合を変換する（end ブロック形式）
 func rubyToUni(src string) (string, error) {
+	// 💡 生成ヘルパー定義を読み飛ばし、instance_variable 形式を戻す
+	{
+		var kept []string
+		skipDepth := 0
+		for _, line := range strings.Split(src, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if skipDepth == 0 && (regexp.MustCompile(`^def\s+(uni_str|uniCheckType|uni_type_parts|uni_actual_type|uni_type_name_compatible|uni_await)\b`).MatchString(trimmed) || strings.HasPrefix(trimmed, "class UniTask")) {
+				skipDepth = 1
+				continue
+			}
+			if skipDepth > 0 {
+				if regexp.MustCompile(`^(?:def|class|module|if|unless|case|begin|while|until|for)\b`).MatchString(trimmed) || strings.Contains(trimmed, " do |") || strings.HasSuffix(trimmed, " do") {
+					skipDepth++
+				}
+				if trimmed == "end" {
+					skipDepth--
+				}
+				continue
+			}
+			kept = append(kept, line)
+		}
+		src = strings.Join(kept, "\n")
+		// 💡 async 本体の UniTask 外枠を外し、def へ印を付ける
+		{
+			lines := strings.Split(src, "\n")
+			var out []string
+			for i := 0; i < len(lines); i++ {
+				if i+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), "def ") && strings.TrimSpace(lines[i+1]) == "return UniTask.new(-> {" {
+					out = append(out, "async "+strings.TrimSpace(lines[i]))
+					i++
+					for i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "})" {
+						i++
+						out = append(out, lines[i])
+					}
+					i++
+					continue
+				}
+				out = append(out, lines[i])
+			}
+			src = strings.Join(out, "\n")
+		}
+		src = replaceOutsideStrings(src, regexp.MustCompile(`\buni_str\(`), "str(")
+		src = replaceOutsideStrings(src, regexp.MustCompile(`\buni_await\(`), "await (")
+		// 💡 Counter.instance_variable_set(:@make, v) → Counter_make = v
+		src = regexp.MustCompile(`(?m)^([A-Z]\w*)\.instance_variable_set\(:@(\w+),\s*(.+)\)$`).ReplaceAllString(src, "$1_$2 = $3")
+		src = regexp.MustCompile(`([A-Z]\w*)\.instance_variable_get\(:@(\w+)\)`).ReplaceAllString(src, "$1_$2")
+		// 💡 obj.instance_variable_get(:@field) → obj.field
+		src = regexp.MustCompile(`([\w\]]+)\.instance_variable_get\(:@(\w+)\)`).ReplaceAllString(src, "$1.$2")
+		src = regexp.MustCompile(`(?m)^([\w\]]+)\.instance_variable_set\(:@(\w+),\s*(.+)\)$`).ReplaceAllString(src, "$1.$2 = $3")
+	}
 	c := newRevCtx("ruby", src)
 	lines := revLines(src, true)
 	type frame struct{ kind string }
@@ -4485,13 +4726,13 @@ func rubyToUni(src string) (string, error) {
 			c.emit(header + " {")
 			c.depth++
 			stack = append(stack, frame{"class"})
-		case regexp.MustCompile(`^def\s+(?:self\.)?(\w+)(?:\((.*)\))?$`).MatchString(content):
-			m := regexp.MustCompile(`^def\s+(self\.)?(\w+)(?:\((.*)\))?$`).FindStringSubmatch(content)
-			name := m[2]
+		case regexp.MustCompile(`^(async\s+)?def\s+(?:self\.)?(\w+)(?:\((.*)\))?$`).MatchString(content):
+			m := regexp.MustCompile(`^(async\s+)?def\s+(self\.)?(\w+)(?:\((.*)\))?$`).FindStringSubmatch(content)
+			name := m[3]
 			if name == "initialize" {
 				name = "init"
 			}
-			params, err := c.parseParamsRuby(m[3])
+			params, err := c.parseParamsRuby(m[4])
 			if err != nil {
 				return "", err
 			}
@@ -4503,8 +4744,11 @@ func rubyToUni(src string) (string, error) {
 				c.classMethods[cls][name] = true
 			}
 			prefix := "fn "
-			if m[1] != "" && len(c.classStack) > 0 {
-				prefix = "static fn "
+			if m[1] != "" {
+				prefix = "async fn "
+			}
+			if m[2] != "" && len(c.classStack) > 0 {
+				prefix = "static " + prefix
 			}
 			c.openBlock(prefix+name+"("+strings.Join(params, ", ")+") {", nil)
 			stack = append(stack, frame{"def"})

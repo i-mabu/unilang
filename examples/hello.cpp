@@ -32,6 +32,9 @@ static std::string uniToStr(const V& v) {
             return o + "]";
         }
         case 5: {
+            bool hasLambda = false, hasEnv = false;
+            for (auto& kv : *v.map) { if (kv.first == "__uni_lambda") hasLambda = true; if (kv.first == "__uni_env") hasEnv = true; }
+            if (hasLambda && hasEnv) return "<lambda>";
             std::string o = "{";
             bool first = true; for (size_t i = 0; i < v.map->size(); i++) { if ((*v.map)[i].first.rfind("_uni_priv_", 0) == 0) continue; if (!first) o += ", "; first = false; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
             return o + "}";

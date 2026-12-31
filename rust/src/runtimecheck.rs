@@ -304,7 +304,7 @@ pub fn infer_type_from_value(v: &Value) -> String {
             for e in xs.borrow().iter() {
                 elem = unify_elem(&elem, &infer_type_from_value(e));
             }
-            if elem.is_empty() || elem == "unknown" {
+            if elem.is_empty() || elem == "unknown" || elem == "null" {
                 "list".to_string()
             } else {
                 format!("list<{}>", elem)
@@ -317,7 +317,7 @@ pub fn infer_type_from_value(v: &Value) -> String {
                 let val = m.vals.get(k).cloned().unwrap_or(Value::Null);
                 elem = unify_elem(&elem, &infer_type_from_value(&val));
             }
-            if elem.is_empty() || elem == "unknown" {
+            if elem.is_empty() || elem == "unknown" || elem == "null" {
                 "dict".to_string()
             } else {
                 format!("dict<string,{}>", elem)

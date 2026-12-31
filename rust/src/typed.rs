@@ -9,6 +9,7 @@ struct TypedGen {
     target: String,
     sb: String,
     indent: usize,
+    temp: usize,
     async_: bool,
     // 💡 globals は静的フィールド lowering 先の変数名集合（Rust thread_local 用）
     globals: HashSet<String>,
@@ -35,9 +36,6 @@ pub fn generate_typed(
     target: &str,
     _info: Option<&crate::genruntime::TypedInfo>,
 ) -> Result<String, String> {
-    if target == "rust" {
-        lower::check_try_body(prog, target)?;
-    }
     let classes = lower::effective_classes(prog);
     let async_ = lower::has_async(prog);
     let prog = lower::lower_classes(prog);
@@ -45,6 +43,7 @@ pub fn generate_typed(
         target: target.to_string(),
         sb: String::new(),
         indent: 0,
+        temp: 0,
         async_,
         globals: HashSet::new(),
     };
@@ -141,7 +140,8 @@ pub fn generate_typed(
                     v, name
                 ));
             } else {
-                g.line(&format!("{} = {};", name, v));
+                let escaped = g.ident_name(name);
+                g.line(&format!("{} = {};", escaped, v));
             }
             continue;
         }
@@ -243,21 +243,76 @@ impl TypedGen {
         }
     }
 
+    // 💡 ident_name はターゲット予約語をエスケープする
+    fn ident_name(&self, name: &str) -> String {
+        match self.target.as_str() {
+            "csharp" => match name {
+                "abstract" | "as" | "base" | "bool" | "break" | "byte" | "case" | "catch"
+                | "char" | "checked" | "class" | "const" | "continue" | "decimal" | "default"
+                | "delegate" | "do" | "double" | "else" | "enum" | "event" | "explicit"
+                | "extern" | "false" | "finally" | "fixed" | "float" | "for" | "foreach"
+                | "goto" | "if" | "implicit" | "in" | "int" | "interface" | "internal" | "is"
+                | "lock" | "long" | "namespace" | "new" | "null" | "object" | "operator"
+                | "out" | "override" | "params" | "private" | "protected" | "public"
+                | "readonly" | "ref" | "return" | "sbyte" | "sealed" | "short" | "sizeof"
+                | "stackalloc" | "static" | "string" | "struct" | "switch" | "this" | "throw"
+                | "true" | "try" | "typeof" | "uint" | "ulong" | "unchecked" | "unsafe"
+                | "ushort" | "using" | "virtual" | "void" | "volatile" | "while" => {
+                    format!("@{}", name)
+                }
+                _ => name.to_string(),
+            },
+            "java" => match name {
+                "abstract" | "assert" | "boolean" | "break" | "byte" | "case" | "catch"
+                | "char" | "class" | "const" | "continue" | "default" | "do" | "double"
+                | "else" | "enum" | "extends" | "final" | "finally" | "float" | "for" | "goto"
+                | "if" | "implements" | "import" | "instanceof" | "int" | "interface" | "long"
+                | "native" | "new" | "package" | "private" | "protected" | "public" | "return"
+                | "short" | "static" | "strictfp" | "super" | "switch" | "synchronized"
+                | "this" | "throw" | "throws" | "transient" | "try" | "void" | "volatile"
+                | "while" | "true" | "false" | "null" | "var" | "yield" | "record" | "sealed"
+                | "permits" => format!("{}_uni", name),
+                _ => name.to_string(),
+            },
+            "rust" => match name {
+                "as" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "false"
+                | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod"
+                | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct" | "trait"
+                | "true" | "type" | "unsafe" | "use" | "where" | "while" | "async" | "await"
+                | "dyn" | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override"
+                | "priv" | "typeof" | "unsized" | "virtual" | "yield" | "try" => {
+                    format!("r#{}", name)
+                }
+                "self" | "Self" | "super" | "crate" => format!("{}_uni", name),
+                _ => name.to_string(),
+            },
+            _ => name.to_string(),
+        }
+    }
+
     // 💡 fnHeader は関数名と引数名から宣言行を作る
     fn fn_header(&self, name: &str, param_names: &[String]) -> String {
         let mut params = vec![String::new(); param_names.len()];
         for (i, p) in param_names.iter().enumerate() {
             match self.target.as_str() {
-                "rust" => params[i] = format!("{}: V", p),
-                "java" => params[i] = format!("Object {}", p),
-                "csharp" => params[i] = format!("object {}", p),
+                "rust" => params[i] = format!("{}: V", self.ident_name(p)),
+                "java" => params[i] = format!("Object {}", self.ident_name(p)),
+                "csharp" => params[i] = format!("object {}", self.ident_name(p)),
                 _ => {}
             }
         }
         match self.target.as_str() {
-            "rust" => format!("fn {}({}) -> V {{", name, params.join(", ")),
-            "java" => format!("static Object {}({}) {{", name, params.join(", ")),
-            _ => format!("static object {}({}) {{", name, params.join(", ")),
+            "rust" => format!("fn {}({}) -> V {{", self.ident_name(name), params.join(", ")),
+            "java" => format!(
+                "static Object {}({}) {{",
+                self.ident_name(name),
+                params.join(", ")
+            ),
+            _ => format!(
+                "static object {}({}) {{",
+                self.ident_name(name),
+                params.join(", ")
+            ),
         }
     }
 
@@ -269,10 +324,15 @@ impl TypedGen {
         let header = self.fn_header(&f.name, &f.params);
         self.line(&header);
         self.indent += 1;
+        let mut abrupt = false;
         for s in &f.body {
             self.stmt(s)?;
+            if self.target == "java" && lower::ends_with_exit(std::slice::from_ref(s)) {
+                abrupt = true;
+                break;
+            }
         }
-        if !lower::ends_with_return(&f.body) {
+        if !abrupt && !lower::ends_with_exit(&f.body) {
             if self.target == "rust" {
                 self.line("V::Null");
             } else {
@@ -297,7 +357,11 @@ impl TypedGen {
         self.indent += 1;
         if self.target == "rust" {
             for p in &f.params {
-                self.line(&format!("let mut {}: V = {}__uni_arg;", p, p));
+                self.line(&format!(
+                    "let mut {}: V = {};",
+                    self.ident_name(p),
+                    self.ident_name(&format!("{}__uni_arg", p))
+                ));
             }
         }
         for s in &f.body {
@@ -315,26 +379,31 @@ impl TypedGen {
         let header = self.fn_header(&f.name, &f.params);
         self.line(&header);
         self.indent += 1;
-        let joined = f.params.join(", ");
+        let joined = f
+            .params
+            .iter()
+            .map(|p| self.ident_name(p))
+            .collect::<Vec<_>>()
+            .join(", ");
         match self.target.as_str() {
             "rust" => {
                 self.line(&format!(
                     "return uni_make_task(Box::new(move || {}({})));",
-                    lower::async_impl_name(&f.name),
+                    self.ident_name(&lower::async_impl_name(&f.name)),
                     joined
                 ));
             }
             "java" => {
                 self.line(&format!(
                     "return new UniTask(() -> {}({}));",
-                    lower::async_impl_name(&f.name),
+                    self.ident_name(&lower::async_impl_name(&f.name)),
                     joined
                 ));
             }
             "csharp" => {
                 self.line(&format!(
                     "return new UniTask(() => {}({}));",
-                    lower::async_impl_name(&f.name),
+                    self.ident_name(&lower::async_impl_name(&f.name)),
                     joined
                 ));
             }
@@ -350,6 +419,9 @@ impl TypedGen {
         self.indent += 1;
         for s in stmts {
             self.stmt(s)?;
+            if self.target == "java" && lower::ends_with_exit(std::slice::from_ref(s)) {
+                break;
+            }
         }
         self.indent -= 1;
         Ok(())
@@ -373,19 +445,24 @@ impl TypedGen {
             } => {
                 let v = self.expr(val)?;
                 match self.target.as_str() {
-                    "rust" => self.line(&format!("let mut {}: V = {};", name, v)),
+                    "rust" => {
+                        let escaped = self.ident_name(name);
+                        self.line(&format!("let mut {}: V = {};", escaped, v))
+                    }
                     "java" => {
+                        let escaped = self.ident_name(name);
                         if *global {
-                            self.line(&format!("static Object {};", name));
+                            self.line(&format!("static Object {};", escaped));
                         } else {
-                            self.line(&format!("Object {} = {};", name, v));
+                            self.line(&format!("Object {} = {};", escaped, v));
                         }
                     }
                     "csharp" => {
+                        let escaped = self.ident_name(name);
                         if *global {
-                            self.line(&format!("static object {};", name));
+                            self.line(&format!("static object {};", escaped));
                         } else {
-                            self.line(&format!("object {} = {};", name, v));
+                            self.line(&format!("object {} = {};", escaped, v));
                         }
                     }
                     _ => {}
@@ -401,7 +478,8 @@ impl TypedGen {
                             v, name
                         ));
                     } else {
-                        self.line(&format!("{} = {};", name, v));
+                        let escaped = self.ident_name(name);
+                        self.line(&format!("{} = {};", escaped, v));
                     }
                 } else if let Node::Index { obj, idx } = &**target {
                     let o = self.expr(obj)?;
@@ -451,10 +529,17 @@ impl TypedGen {
             Node::For { var, iter, body } => {
                 let iter = self.expr(iter)?;
                 match self.target.as_str() {
-                    "rust" => self.line(&format!("for {} in list({}) {{", var, iter)),
-                    "java" => self.line(&format!("for (Object {} : list({})) {{", var, iter)),
+                    "rust" => {
+                        let escaped = self.ident_name(var);
+                        self.line(&format!("for {} in list({}) {{", escaped, iter))
+                    }
+                    "java" => {
+                        let escaped = self.ident_name(var);
+                        self.line(&format!("for (Object {} : list({})) {{", escaped, iter))
+                    }
                     "csharp" => {
-                        self.line(&format!("foreach (object {} in ListOf({})) {{", var, iter))
+                        let escaped = self.ident_name(var);
+                        self.line(&format!("foreach (object {} in ListOf({})) {{", escaped, iter))
                     }
                     _ => {}
                 }
@@ -517,7 +602,8 @@ impl TypedGen {
                         self.line("Ok(_) => {}");
                         self.line("Err(_ex) => {");
                         self.indent += 1;
-                        self.line(&format!("let mut {}: V = V::Str(if let Some(x) = _ex.downcast_ref::<String>() {{ x.clone() }} else if let Some(x) = _ex.downcast_ref::<&str>() {{ x.to_string() }} else {{ String::new() }});", catch_var));
+                        let escaped = self.ident_name(catch_var);
+                        self.line(&format!("let mut {}: V = V::Str(if let Some(x) = _ex.downcast_ref::<String>() {{ x.clone() }} else if let Some(x) = _ex.downcast_ref::<&str>() {{ x.to_string() }} else {{ String::new() }});", escaped));
                         for st in catch {
                             self.stmt(st)?;
                         }
@@ -532,11 +618,14 @@ impl TypedGen {
                         }
                     }
                     "java" => {
+                        self.temp += 1;
+                        let ex_name = format!("_ex{}", self.temp);
                         self.line("try {");
                         self.block(body)?;
-                        self.line("} catch (RuntimeException _ex) {");
+                        self.line(&format!("}} catch (RuntimeException {}) {{", ex_name));
                         self.indent += 1;
-                        self.line(&format!("Object {} = _ex.getMessage();", catch_var));
+                        let escaped = self.ident_name(catch_var);
+                        self.line(&format!("Object {} = {}.getMessage();", escaped, ex_name));
                         self.indent -= 1;
                         self.block(catch)?;
                         if !finally.is_empty() {
@@ -546,11 +635,14 @@ impl TypedGen {
                         self.line("}");
                     }
                     "csharp" => {
+                        self.temp += 1;
+                        let ex_name = format!("_ex{}", self.temp);
                         self.line("try {");
                         self.block(body)?;
-                        self.line("} catch (Exception _ex) {");
+                        self.line(&format!("}} catch (Exception {}) {{", ex_name));
                         self.indent += 1;
-                        self.line(&format!("object {} = _ex.Message;", catch_var));
+                        let escaped = self.ident_name(catch_var);
+                        self.line(&format!("object {} = {}.Message;", escaped, ex_name));
                         self.indent -= 1;
                         self.block(catch)?;
                         if !finally.is_empty() {
@@ -633,9 +725,9 @@ impl TypedGen {
                     if self.globals.contains(name) {
                         return Ok(format!("UNI_STATIC_{}.with(|c| c.borrow().clone())", name));
                     }
-                    Ok(format!("{}.clone()", name))
+                    Ok(format!("{}.clone()", self.ident_name(name)))
                 } else {
-                    Ok(name.clone())
+                    Ok(self.ident_name(name))
                 }
             }
             Node::List(elems) => {
@@ -693,12 +785,23 @@ impl TypedGen {
                         _ => {}
                     }
                 }
+                if self.target == "rust" {
+                    return Ok(format!("V::Bool(!{})", self.truthy_wrap(&v)));
+                }
                 Ok(format!("(!{})", self.truthy_wrap(&v)))
             }
             Node::Binary { op, l, r } => {
                 let l = self.expr(l)?;
                 let r = self.expr(r)?;
                 if op == "&&" || op == "||" {
+                    if self.target == "rust" {
+                        return Ok(format!(
+                            "V::Bool({} {} {})",
+                            self.truthy_wrap(&l),
+                            op,
+                            self.truthy_wrap(&r)
+                        ));
+                    }
                     return Ok(format!(
                         "({} {} {})",
                         self.truthy_wrap(&l),
@@ -807,7 +910,7 @@ impl TypedGen {
                     },
                     _ => {}
                 }
-                Ok(format!("{}({})", name, joined))
+                Ok(format!("{}({})", self.ident_name(name), joined))
             }
             _ => Err(format!("変換未対応の式です: {}", go_type_name(n))),
         }
@@ -844,6 +947,8 @@ fn go_type_name(n: &Node) -> &'static str {
         Node::Try { .. } => "*main.Try",
         Node::Member { .. } => "*main.Member",
         Node::MethodCall { .. } => "*main.MethodCall",
+        Node::Lambda { .. } => "*main.Lambda",
+        Node::CallExpr { .. } => "*main.CallExpr",
     }
 }
 
@@ -1082,7 +1187,7 @@ fn s(v: &V) -> String {
         V::Num(n) => if n.fract() == 0.0 { format!("{}", *n as i64) } else { format!("{}", n) },
         V::Str(x) => x.clone(),
         V::List(xs) => format!("[{}]", xs.borrow().iter().map(|e| s(e)).collect::<Vec<_>>().join(", ")),
-        V::Dict(m) => format!("{{{}}}", m.borrow().iter().filter(|(k, _)| !k.starts_with("_uni_priv_")).map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")),
+        V::Dict(m) => if m.borrow().contains_key("__uni_lambda") && m.borrow().contains_key("__uni_env") { "<lambda>".to_string() } else { format!("{{{}}}", m.borrow().iter().filter(|(k, _)| !k.starts_with("_uni_priv_")).map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")) },
     }
 }
 fn num(v: &V) -> f64 { match v { V::Num(n) => *n, V::Str(x) => x.parse().unwrap_or(0.0), _ => 0.0 } }
@@ -1117,7 +1222,7 @@ public class Main {
         if (v == null) return "null";
         if (v instanceof Double) { double d = (Double) v; return d == Math.floor(d) ? String.valueOf((long) d) : String.valueOf(d); }
         if (v instanceof List) { List<?> xs = (List<?>) v; List<String> p = new ArrayList<>(); for (Object e : xs) p.add(s(e)); return "[" + String.join(", ", p) + "]"; }
-        if (v instanceof Map) { Map<?, ?> m = (Map<?, ?>) v; List<String> p = new ArrayList<>(); for (Map.Entry<?, ?> e : m.entrySet()) { if (!String.valueOf(e.getKey()).startsWith("_uni_priv_")) p.add(e.getKey() + ": " + s(e.getValue())); } return "{" + String.join(", ", p) + "}"; }
+        if (v instanceof Map) { Map<?, ?> m = (Map<?, ?>) v; if (m.containsKey("__uni_lambda") && m.containsKey("__uni_env")) return "<lambda>"; List<String> p = new ArrayList<>(); for (Map.Entry<?, ?> e : m.entrySet()) { if (!String.valueOf(e.getKey()).startsWith("_uni_priv_")) p.add(e.getKey() + ": " + s(e.getValue())); } return "{" + String.join(", ", p) + "}"; }
         return String.valueOf(v);
     }
     static double num(Object v) { return v instanceof Number ? ((Number) v).doubleValue() : Double.parseDouble(String.valueOf(v)); }
@@ -1155,7 +1260,7 @@ class Program {
         if (v is double) { double d = (double)v; return d == Math.Floor(d) ? ((long)d).ToString() : d.ToString(); }
         if (v is bool) return ((bool)v) ? "true" : "false";
         if (v is List<object>) { var p = new List<string>(); foreach (var e in (List<object>)v) p.Add(S(e)); return "[" + string.Join(", ", p) + "]"; }
-        if (v is Dictionary<string, object>) { var p = new List<string>(); foreach (var kv in (Dictionary<string, object>)v) { if (!kv.Key.StartsWith("_uni_priv_")) p.Add(kv.Key + ": " + S(kv.Value)); } return "{" + string.Join(", ", p) + "}"; }
+        if (v is Dictionary<string, object>) { var m = (Dictionary<string, object>)v; if (m.ContainsKey("__uni_lambda") && m.ContainsKey("__uni_env")) return "<lambda>"; var p = new List<string>(); foreach (var kv in m) { if (!kv.Key.StartsWith("_uni_priv_")) p.Add(kv.Key + ": " + S(kv.Value)); } return "{" + string.Join(", ", p) + "}"; }
         return v.ToString();
     }
     static double Num(object v) { return v is double ? (double)v : double.Parse(S(v)); }

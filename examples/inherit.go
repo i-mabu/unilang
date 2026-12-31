@@ -33,6 +33,11 @@ func uniStr(v any) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case map[string]any:
+		if _, isLambda := x["__uni_lambda"]; isLambda {
+			if _, hasEnv := x["__uni_env"]; hasEnv {
+				return "<lambda>"
+			}
+		}
 		keys := make([]string, 0, len(x))
 		for k := range x {
 			if !strings.HasPrefix(k, "_uni_priv_") {
@@ -325,34 +330,125 @@ func uniCallMethod(obj any, name string, args ...any) any {
 
 func Animal(name any) map[string]any {
     var _this map[string]any = map[string]any{"__class": "Animal"}
+    _ = _this
     uniSetIndex(_this, "name", name)
     return _this
 }
 func Animal_speak(_this map[string]any) any {
     return uniAdd(uniIndex(_this, "name"), " speaks")
 }
-func Dog(name string) map[string]any {
+func Dog(name any) map[string]any {
     var _this map[string]any = map[string]any{"__class": "Dog"}
+    _ = _this
     uniSetIndex(_this, "name", name)
     return _this
 }
 func Dog_speak(_this map[string]any) any {
     return uniAdd(Animal_speak(_this), " (wan)")
 }
-func Box[T any](v string) map[string]any {
+func Box[T any](v any) map[string]any {
     var _this map[string]any = map[string]any{"__class": "Box"}
+    _ = _this
     uniSetIndex(_this, "v", v)
     return _this
 }
 func Box_get[T any](_this map[string]any) any {
     return uniIndex(_this, "v")
 }
-func identity(x float64) float64 {
+func uniCallValue(__uniF any, __uniArgs []any) any {
+    var __uniId any = nil
+    _ = __uniId
+    func() {
+        defer func() {
+            if _r := recover(); _r != nil {
+                var __uniCallErr any = _r
+                _ = __uniCallErr
+                    __uniId = nil
+            }
+        }()
+            __uniId = uniIndex(__uniF, "__uni_lambda")
+    }()
+    if (uniTruthy(uniEq(__uniId, "Animal"))) {
+        if (uniTruthy(uniNe(uniLen(__uniArgs), 1.0))) {
+            panic(uniAdd("引数の数が一致しません: ", __uniId))
+        }
+        var __uniCallResult map[string]any = Animal(uniIndex(__uniArgs, 0.0))
+        _ = __uniCallResult
+        uniCheckType(__uniCallResult, "Animal", "Animal,Dog")
+        return __uniCallResult
+    }
+    if (uniTruthy(uniEq(__uniId, "Dog"))) {
+        if (uniTruthy(uniNe(uniLen(__uniArgs), 1.0))) {
+            panic(uniAdd("引数の数が一致しません: ", __uniId))
+        }
+        var __uniCallResult1 map[string]any = Dog(uniIndex(__uniArgs, 0.0))
+        _ = __uniCallResult1
+        uniCheckType(__uniCallResult1, "Dog", "Dog")
+        return __uniCallResult1
+    }
+    if (uniTruthy(uniEq(__uniId, "identity"))) {
+        if (uniTruthy(uniNe(uniLen(__uniArgs), 1.0))) {
+            panic(uniAdd("引数の数が一致しません: ", __uniId))
+        }
+        return identity(uniIndex(__uniArgs, 0.0))
+    }
+    if (uniTruthy(uniEq(__uniId, "Box"))) {
+        if (uniTruthy(uniNe(uniLen(__uniArgs), 1.0))) {
+            panic(uniAdd("引数の数が一致しません: ", __uniId))
+        }
+        var __uniCallResult2 map[string]any = Box(uniIndex(__uniArgs, 0.0))
+        _ = __uniCallResult2
+        uniCheckType(__uniCallResult2, "Box<T>", "Box")
+        return __uniCallResult2
+    }
+    panic("呼び出せない値です")
+    return nil
+}
+func uniCallMember(__uniObj map[string]any, __uniMemberName string, __uniMemberArgs []any) any {
+    var __uniMemberV any = nil
+    _ = __uniMemberV
+    __uniMemberV = nil
+    func() {
+        defer func() {
+            if _r := recover(); _r != nil {
+                var __uniMemberErr any = _r
+                _ = __uniMemberErr
+                    __uniMemberV = nil
+            }
+        }()
+            __uniMemberV = uniIndex(__uniObj, __uniMemberName)
+    }()
+    var __uniMemberId any = nil
+    _ = __uniMemberId
+    func() {
+        defer func() {
+            if _r := recover(); _r != nil {
+                var __uniMemberErr any = _r
+                _ = __uniMemberErr
+                    __uniMemberId = nil
+            }
+        }()
+            __uniMemberId = uniIndex(__uniMemberV, "__uni_lambda")
+    }()
+    if (uniTruthy((uniTruthy((uniTruthy((uniTruthy(uniEq(__uniMemberId, "Animal")) || uniTruthy(uniEq(__uniMemberId, "Dog")))) || uniTruthy(uniEq(__uniMemberId, "identity")))) || uniTruthy(uniEq(__uniMemberId, "Box"))))) {
+        return uniCallValue(__uniMemberV, __uniMemberArgs)
+    }
+    if (uniTruthy((uniTruthy(uniEq(__uniMemberName, "speak")) && uniTruthy(uniEq(uniLen(__uniMemberArgs), 0.0))))) {
+        return uniCallMethod(__uniObj, "speak")
+    }
+    if (uniTruthy((uniTruthy(uniEq(__uniMemberName, "get")) && uniTruthy(uniEq(uniLen(__uniMemberArgs), 0.0))))) {
+        return uniCallMethod(__uniObj, "get")
+    }
+    panic(uniAdd("未定義のメソッド: ", __uniMemberName))
+    return nil
+}
+func identity(x any) any {
     return x
 }
 func main() {
     var d map[string]any = Dog("Pochi")
-    uniPrint(uniCallMethod(d, "speak"))
+    _ = d
+    uniPrint(uniCallMember(d, "speak", []any{}))
     uniPrint(identity(42.0))
     uniPrint(uniCallMethod(uniCheckType(Box("hi"), "Box<string>", "Box"), "get"))
 }

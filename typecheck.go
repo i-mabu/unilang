@@ -258,10 +258,20 @@ func newChecker(prog *Program) *checker {
 type checkCtx struct {
 	callerClass *Class
 	inStatic    bool
-	typeParams  map[string]bool
-	returnType  string
-	fnName      string
-	qualPrefix  string
+	// 💡 nested は関数・メソッド・ラムダ本体内か（入れ子 fn の判定用）
+	nested     bool
+	typeParams map[string]bool
+	returnType string
+	fnName     string
+	qualPrefix string
+	// 💡 loopDepth は break/continue が属するループの深さ（関数・ラムダ境界で0）
+	loopDepth int
+	// 💡 canReturn は return が書ける文脈か（トップレベルは不可）
+	canReturn bool
+	// 💡 awaitAllowed は await が書ける文脈か（トップレベル・async内のみ）
+	awaitAllowed bool
+	// 💡 inLambda はラムダ本体内か（super はラムダ内では使えない）
+	inLambda bool
 }
 
 type scope struct {
@@ -315,7 +325,7 @@ func (c *checker) check() error {
 		return err
 	}
 	top := newScope(nil)
-	return c.walkStmts(c.prog.Stmts, top, checkCtx{})
+	return c.walkStmts(c.prog.Stmts, top, checkCtx{awaitAllowed: true})
 }
 
 // 💡 checkDecls はクラス・関数の宣言自体の整合（重複・親・循環・型名）を検査する
@@ -669,6 +679,7 @@ func (c *checker) walkStmt(s Node, sc *scope, ctx checkCtx) error {
 		if _, err := c.exprType(n.Cond, sc, ctx); err != nil {
 			return err
 		}
+		ctx.loopDepth++
 		return c.walkStmts(n.Body, sc, ctx)
 	case *For:
 		iterType, err := c.exprType(n.Iter, sc, ctx)
@@ -685,12 +696,16 @@ func (c *checker) walkStmt(s Node, sc *scope, ctx checkCtx) error {
 		}
 		sc.set(n.Var, elem, false)
 		c.recordInferred(ctx, n.Var, elem)
+		ctx.loopDepth++
 		return c.walkStmts(n.Body, sc, ctx)
 	case *Fn:
 		return c.checkFn(n, sc, ctx)
 	case *Class:
 		return c.checkClass(n, sc, ctx)
 	case *Return:
+		if !ctx.canReturn {
+			return fmt.Errorf("return は関数・メソッド・ラムダ内でのみ使えます")
+		}
 		got, err := c.exprType(n.Val, sc, ctx)
 		if err != nil {
 			return err
@@ -712,7 +727,14 @@ func (c *checker) walkStmt(s Node, sc *scope, ctx checkCtx) error {
 			return err
 		}
 		return c.walkStmts(n.Finally, sc, ctx)
-	case *Break, *Continue:
+	case *Break:
+		if ctx.loopDepth == 0 {
+			return fmt.Errorf("break はループ内でのみ使えます（switch arm 内の break は外側ループを抜けます）")
+		}
+	case *Continue:
+		if ctx.loopDepth == 0 {
+			return fmt.Errorf("continue はループ内でのみ使えます")
+		}
 	}
 	return nil
 }
@@ -749,8 +771,13 @@ func (c *checker) recordParamInferred(key, typ string) {
 }
 
 // 💡 checkFn は関数本体を検査する（クラス外文脈）
-func (c *checker) checkFn(fn *Fn, outer *scope, _ checkCtx) error {
+func (c *checker) checkFn(fn *Fn, outer *scope, outerCtx checkCtx) error {
 	tp := typeParamSet(fn.TypeParams)
+	if outerCtx.nested {
+		for name := range outerCtx.typeParams {
+			tp[name] = true
+		}
+	}
 	for _, pt := range fn.ParamTypes {
 		if err := c.checkTypeName(pt, tp); err != nil {
 			return err
@@ -760,7 +787,14 @@ func (c *checker) checkFn(fn *Fn, outer *scope, _ checkCtx) error {
 		return err
 	}
 	sc := newScope(outer)
-	ctx := checkCtx{typeParams: tp, returnType: fn.ReturnType, fnName: fn.Name, qualPrefix: fn.Name}
+	ctx := checkCtx{typeParams: tp, returnType: fn.ReturnType, fnName: fn.Name, qualPrefix: fn.Name, canReturn: true, awaitAllowed: fn.Async, nested: true}
+	if outerCtx.nested {
+		// 💡 入れ子関数はラムダとして扱う（this はキャプチャ可、super は不可）
+		ctx.callerClass = outerCtx.callerClass
+		ctx.inStatic = outerCtx.inStatic
+		ctx.inLambda = true
+		ctx.qualPrefix = ""
+	}
 	for i, p := range fn.Params {
 		typ := "unknown"
 		if i < len(fn.ParamTypes) && fn.ParamTypes[i] != "" {
@@ -836,6 +870,7 @@ func (c *checker) checkClass(cls *Class, outer *scope, _ checkCtx) error {
 			callerClass: cls, inStatic: m.Static, typeParams: mtp,
 			returnType: m.ReturnType, fnName: cls.Name + "." + m.Name,
 			qualPrefix: cls.Name + "." + m.Name,
+			canReturn:  true, awaitAllowed: m.Async, nested: true,
 		}
 		for i, p := range m.Params {
 			typ := "unknown"
@@ -923,7 +958,7 @@ func (c *checker) simpleType(n Node, vars map[string]string) string {
 		for _, e := range x.Elems {
 			elem = unifyType(elem, c.simpleType(e, vars))
 		}
-		if elem != "" && elem != "unknown" {
+		if elem != "" && elem != "unknown" && elem != "null" {
 			return "list<" + elem + ">"
 		}
 		return "list"
@@ -932,7 +967,7 @@ func (c *checker) simpleType(n Node, vars map[string]string) string {
 		for _, v := range x.Vals {
 			elem = unifyType(elem, c.simpleType(v, vars))
 		}
-		if elem != "" && elem != "unknown" {
+		if elem != "" && elem != "unknown" && elem != "null" {
 			return "dict<string," + elem + ">"
 		}
 		return "dict"
@@ -1155,10 +1190,17 @@ func (c *checker) exprType(n Node, sc *scope, ctx checkCtx) (string, error) {
 			}
 			return classTypeName(ctx.callerClass), nil
 		case "super":
+			if ctx.inLambda {
+				return "", fmt.Errorf("super はラムダ内では使えません")
+			}
 			return "", fmt.Errorf("super はメソッド呼び出しでのみ使えます")
 		}
 		if t, ok := sc.lookup(x.Name); ok {
 			return t, nil
+		}
+		switch x.Name {
+		case "print", "len", "range", "str", "int", "push":
+			return "", fmt.Errorf("組み込み関数 %s は値として使えません（lambda で包んでください）", x.Name)
 		}
 		return "unknown", nil
 	case *List:
@@ -1170,7 +1212,7 @@ func (c *checker) exprType(n Node, sc *scope, ctx checkCtx) (string, error) {
 			}
 			elem = unifyElem(elem, t)
 		}
-		if elem == "" || elem == "unknown" {
+		if elem == "" || elem == "unknown" || elem == "null" {
 			return "list", nil
 		}
 		return "list<" + elem + ">", nil
@@ -1183,7 +1225,7 @@ func (c *checker) exprType(n Node, sc *scope, ctx checkCtx) (string, error) {
 			}
 			elem = unifyElem(elem, t)
 		}
-		if elem == "" || elem == "unknown" {
+		if elem == "" || elem == "unknown" || elem == "null" {
 			return "dict", nil
 		}
 		return "dict<string," + elem + ">", nil
@@ -1224,7 +1266,20 @@ func (c *checker) exprType(n Node, sc *scope, ctx checkCtx) (string, error) {
 	case *Binary:
 		return c.binaryType(x, sc, ctx)
 	case *Await:
+		if !ctx.awaitAllowed {
+			return "", fmt.Errorf("await は async 関数・async ラムダ内（またはトップレベル）でのみ使えます")
+		}
 		return c.exprType(x.Val, sc, ctx)
+	case *Lambda:
+		return c.lambdaType(x, sc, ctx)
+	case *CallExpr:
+		if _, err := c.exprType(x.Fn, sc, ctx); err != nil {
+			return "", err
+		}
+		if _, err := c.argTypes(x.Args, sc, ctx); err != nil {
+			return "", err
+		}
+		return "unknown", nil
 	case *Call:
 		return c.callType(x, sc, ctx)
 	case *Member:
@@ -1303,6 +1358,15 @@ func (c *checker) callType(x *Call, sc *scope, ctx checkCtx) (string, error) {
 	argTypes, err := c.argTypes(x.Args, sc, ctx)
 	if err != nil {
 		return "", err
+	}
+	// 💡 同名のローカル変数（ラムダ等）があれば値呼び出しとして扱う
+	if _, isVar := sc.lookup(x.Name); isVar {
+		for _, ta := range x.TypeArgs {
+			if err := c.checkTypeName(ta, ctx.typeParams); err != nil {
+				return "", err
+			}
+		}
+		return "unknown", nil
 	}
 	switch x.Name {
 	case "print":
@@ -1601,10 +1665,14 @@ func (c *checker) methodCallType(x *MethodCall, sc *scope, ctx checkCtx) (string
 	// 💡 ClassName.method() は静的メソッド呼び出し
 	if cls, ok := c.classRef(x.Obj, sc); ok {
 		m, defining, found := c.findMethod(cls, x.Name)
-		if !found {
-			if _, _, isField := c.findStaticField(cls, x.Name); isField {
-				return "", fmt.Errorf("静的フィールド %s.%s は呼び出せません", cls.Name, x.Name)
+		if f, fDef, isField := c.findStaticField(cls, x.Name); isField {
+			// 💡 静的フィールドが保持するラムダの呼び出しを許可する
+			if err := c.checkPrivateAccess(fDef, f.Visibility, x.Name, ctx); err != nil {
+				return "", err
 			}
+			return "unknown", nil
+		}
+		if !found {
 			return "", fmt.Errorf("未定義の静的メソッド: %s.%s", cls.Name, x.Name)
 		}
 		if !m.Static {
@@ -1617,6 +1685,9 @@ func (c *checker) methodCallType(x *MethodCall, sc *scope, ctx checkCtx) (string
 	}
 	isSuper := false
 	if id, ok := x.Obj.(*Ident); ok && id.Name == "super" {
+		if ctx.inLambda {
+			return "", fmt.Errorf("super はラムダ内では使えません")
+		}
 		isSuper = true
 	}
 	cls, recvType, err := c.receiverClass(x.Obj, sc, ctx)
@@ -1626,6 +1697,13 @@ func (c *checker) methodCallType(x *MethodCall, sc *scope, ctx checkCtx) (string
 	if cls == nil {
 		// 💡 レシーバ型不明（辞書・unknown 等）は緩く通す
 		_ = recvType
+		return "unknown", nil
+	}
+	// 💡 宣言フィールドがある場合は、保持するラムダを優先して呼ぶ意味論にする
+	if f, fDef, isField := c.findInstanceField(cls, x.Name); isField {
+		if err := c.checkPrivateAccess(fDef, f.Visibility, x.Name, ctx); err != nil {
+			return "", err
+		}
 		return "unknown", nil
 	}
 	m, defining, found := c.findMethod(cls, x.Name)
@@ -1736,4 +1814,40 @@ func (c *checker) checkMethodArgsBound(
 		result = "null"
 	}
 	return substType(result, bindings), nil
+}
+
+// 💡 lambdaType はラムダ本体を検査する（キャプチャ変数は外側スコープで解決する）
+func (c *checker) lambdaType(x *Lambda, sc *scope, ctx checkCtx) (string, error) {
+	for _, pt := range x.ParamTypes {
+		if err := c.checkTypeName(pt, ctx.typeParams); err != nil {
+			return "", err
+		}
+	}
+	if err := c.checkTypeName(x.ReturnType, ctx.typeParams); err != nil {
+		return "", err
+	}
+	child := newScope(sc)
+	if x.Name != "" {
+		child.set(x.Name, "unknown", false)
+	}
+	for i, param := range x.Params {
+		typ := "unknown"
+		if i < len(x.ParamTypes) && x.ParamTypes[i] != "" {
+			typ = normalizeType(x.ParamTypes[i])
+		}
+		child.set(param, typ, typ != "unknown")
+	}
+	lctx := ctx
+	lctx.loopDepth = 0
+	lctx.canReturn = true
+	lctx.awaitAllowed = x.Async
+	lctx.inLambda = true
+	lctx.nested = true
+	lctx.returnType = x.ReturnType
+	lctx.fnName = "lambda"
+	lctx.qualPrefix = ""
+	if err := c.walkStmts(x.Body, child, lctx); err != nil {
+		return "", err
+	}
+	return "unknown", nil
 }

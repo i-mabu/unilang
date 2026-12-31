@@ -591,6 +591,17 @@ fn helper_names(lang: &str, name: &str) -> bool {
                 | "intv"
                 | "pushv"
                 | "uni_call_method"
+                | "uniCheckType"
+                | "uni_type_parts"
+                | "uni_actual_type"
+                | "uni_type_name_compatible"
+                | "uni_as_num"
+                | "uni_as_string"
+                | "uni_as_bool"
+                | "uni_make_task"
+                | "uni_task_id"
+                | "uni_task_str"
+                | "uni_await"
         ),
         "java" => matches!(
             name,
@@ -620,6 +631,11 @@ fn helper_names(lang: &str, name: &str) -> bool {
                 | "dictOf"
                 | "setindex"
                 | "callMethod"
+                | "uniAwait"
+                | "uniTaskStr"
+                | "uniMakeTask"
+                | "uniIsTask"
+                | "uniTasks"
         ),
         "csharp" => matches!(
             name,
@@ -649,8 +665,18 @@ fn helper_names(lang: &str, name: &str) -> bool {
                 | "DictOf"
                 | "SetIndex"
                 | "CallMethod"
+                | "UniAwait"
+                | "UniTaskStr"
         ),
-        "php" => matches!(name, "uni_str" | "uni_add"),
+        "php" => matches!(
+            name,
+            "uni_str"
+                | "uni_add"
+                | "uniCheckType"
+                | "uni_type_parts"
+                | "uni_actual_type"
+                | "uni_type_name_compatible"
+        ),
         "kotlin" => matches!(
             name,
             "uniStr"
@@ -678,6 +704,8 @@ fn helper_names(lang: &str, name: &str) -> bool {
                 | "uniInt"
                 | "uniPush"
                 | "uniCallMethod"
+                | "uniAwait"
+                | "uniTaskStr"
         ),
         "swift" => matches!(
             name,
@@ -706,6 +734,8 @@ fn helper_names(lang: &str, name: &str) -> bool {
                 | "uniInt"
                 | "uniPush"
                 | "uniCallMethod"
+                | "uniAwait"
+                | "uniTaskStr"
         ),
         "c" => matches!(
             name,
@@ -744,6 +774,11 @@ fn helper_names(lang: &str, name: &str) -> bool {
                 | "uniPush"
                 | "uniThrow"
                 | "uniCallMethod"
+                | "uniAwait"
+                | "uniTaskStr"
+                | "uniMakeTask"
+                | "uniIsTask"
+                | "uniTasks"
         ),
         "cpp" => matches!(
             name,
@@ -781,7 +816,7 @@ fn helper_names(lang: &str, name: &str) -> bool {
         ),
         "typescript" | "javascript" => matches!(
             name,
-            "uniTypeParts" | "uniTypeNameCompatible" | "uniCheckType"
+            "uniTypeParts" | "uniTypeNameCompatible" | "uniCheckType" | "uni_str" | "uniActualType"
         ),
         "go" => matches!(
             name,
@@ -842,8 +877,14 @@ fn generated_markers(lang: &str) -> Vec<String> {
             "typedef struct V".to_string(),
         ],
         "cpp" => vec!["static V uniPrint(".to_string(), "struct V {".to_string()],
-        "php" => vec!["function uni_str(".to_string()],
-        "typescript" => vec!["function uniCheckType(".to_string()],
+        "php" => vec![
+            "function uni_str(".to_string(),
+            "function uniCheckType(".to_string(),
+        ],
+        "typescript" => vec![
+            "function uniCheckType(".to_string(),
+            "function uni_str(".to_string(),
+        ],
         "go" => vec![
             "func uniCheckType(".to_string(),
             "func uniPrint(".to_string(),
@@ -2089,6 +2130,14 @@ impl RevCtx {
         }
         if (self.generated && (self.lang.clone() == "rust")) {
             s = replace_outside(&s.clone(), "\\bV::Null\\b", "null");
+            s = replace_outside(&s.clone(), "\\.to_string\\(\\)", "");
+            s = replace_outside(&s.clone(), "\\.clone\\(\\)", "");
+        }
+        if (self.lang.clone() == "php") {
+            s = replace_outside(&s.clone(), "\\bnew\\s+ArrayObject\\(", "(");
+        }
+        if (self.lang.clone() == "swift") {
+            s = replace_outside(&s.clone(), "\\[:\\]", "{}");
         }
         s = replace_outside(&s.clone(), "\\b(mutableListOf|mutableMapOf|listOf|mapOf|hashMapOf|arrayListOf|ArrayList|HashMap|LinkedHashMap|List|Map|Dictionary)<[^>]*>\\(", "$1(");
         s = replace_outside(&s.clone(), "===", "==");
@@ -2918,7 +2967,7 @@ impl RevCtx {
                 match name {
                     "uniCheckType" | "UniCheckType" | "uni_check_type" => {
                         if !args.is_empty() {
-                            return Ok((args[0].clone(), true));
+                            return Ok((format!("uniCheckType({})", args.join(", ")), true));
                         }
                     }
                     "neg" | "Neg" | "uniNeg" => {
@@ -2995,6 +3044,11 @@ impl RevCtx {
                                 return Ok((a, true));
                             }
                             return Ok((format!("str({})", a), true));
+                        }
+                    }
+                    "uni_task_str" | "uniTaskStr" | "UniTaskStr" => {
+                        if args.len() == 1 {
+                            return Ok((args[0].clone(), true));
                         }
                     }
                     "uniAwait" | "UniAwait" | "uni_await" => {
@@ -3077,7 +3131,7 @@ impl RevCtx {
                             ));
                         }
                     }
-                    "vnull" | "V::Null" => {
+                    "vnull" | "V::Null" | "V" => {
                         return Ok(("null".to_string(), true));
                     }
                     "vec!" => {
@@ -4306,39 +4360,44 @@ impl RevCtx {
             // 💡 Rust: catch_unwind 形式
             if ((self.lang.clone() == "rust") && (&t.clone()).contains("catch_unwind")) {
                 rewrite.insert(i, "try {".to_string());
-                let mut end = block_end(lines, i);
+                let end = block_end(lines, i);
                 let mut catch_var = "_e".to_string();
-                let mut j = (i + 1);
-                'lp108: loop {
-                    if !((j <= end) && (j < (lines.len() as i64))) {
-                        break;
-                    }
-                    let mut m = re_captures(
-                        "let\\s+mut\\s+(\\w+)\\s*:",
-                        &(trimmed.clone()[(j) as usize].clone()),
-                    );
-                    if (!m.clone().is_empty()
-                        && (&(trimmed.clone()[(j) as usize].clone())).contains("_ex"))
-                    {
-                        catch_var = m.clone()[(1) as usize].clone();
-                        self.skip_lines.insert(j, true);
-                    }
-                    j += 1;
+                // 💡 外側の深さだけを見て、入れ子 try の catch 変数で上書きしない
+                let mut depth_before: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+                let mut depth = 0i64;
+                for j in i..=end {
+                    if j >= lines.len() as i64 { break; }
+                    depth_before.insert(j, depth);
+                    depth += brace_delta(&lines[j as usize]);
                 }
-                let mut j = (i + 1);
-                'lp109: loop {
-                    if !((j <= end) && (j < (lines.len() as i64))) {
+                for j in i + 1..=end {
+                    if j >= lines.len() as i64 { break; }
+                    if depth_before.get(&j).copied().unwrap_or(0) == 1
+                        && trimmed[j as usize].starts_with("Err(_ex) =>")
+                    {
+                        for k in j + 1..=end {
+                            if k >= lines.len() as i64 { break; }
+                            let m = re_captures(r"let\s+mut\s+(\w+)\s*:", &trimmed[k as usize]);
+                            if !m.is_empty() && trimmed[k as usize].contains("_ex") {
+                                catch_var = m[1].clone();
+                                self.skip_lines.insert(k, true);
+                            }
+                            break;
+                        }
                         break;
                     }
-                    if (&(trimmed.clone()[(j) as usize].clone())).starts_with("}))") {
-                        rewrite.insert(j, (("} catch ".to_string() + &catch_var.clone()) + " {"));
+                }
+                for j in i + 1..=end {
+                    if j >= lines.len() as i64 { break; }
+                    if depth_before.get(&j).copied().unwrap_or(0) != 1 { continue; }
+                    if trimmed[j as usize].starts_with("}))") {
+                        rewrite.insert(j, format!("}} catch {} {{", catch_var));
                     }
-                    if ((&(trimmed.clone()[(j) as usize].clone())).starts_with("Ok(_) =>")
-                        || (&(trimmed.clone()[(j) as usize].clone())).starts_with("Err(_ex) =>"))
+                    if trimmed[j as usize].starts_with("Ok(_) =>")
+                        || trimmed[j as usize].starts_with("Err(_ex) =>")
                     {
                         self.skip_lines.insert(j, true);
                     }
-                    j += 1;
                 }
                 // 💡 Err ブロックの閉じが catch の閉じになり、match の閉じは落とす
                 self.skip_lines.insert(end, true);
@@ -4443,7 +4502,7 @@ impl RevCtx {
             if ((&t.clone()).contains("catch") && (&t.clone()).contains("_ex")) {
                 let mut n = next_meaningful(&trimmed, i);
                 if (n >= 0) {
-                    let mut patterns: Vec<String> = vec!["^(?:Object|object|var|V|String|string)\\s+(\\w+)\\s*=\\s*_ex\\.(?:getMessage\\(\\)|Message|message);?$".to_string(), "^var\\s+(\\w+)\\s*:\\s*Any\\?\\s*=\\s*_ex\\.message;?$".to_string(), "^V\\s+(\\w+)\\s*=\\s*_ex;?$".to_string(), "^\\$(\\w+)\\s*=\\s*\\$_ex->getMessage\\(\\);?$".to_string()];
+                    let mut patterns: Vec<String> = vec!["^(?:Object|object|var|V|String|string)\\s+(\\w+)\\s*=\\s*_ex\\d*\\.(?:getMessage\\(\\)|Message|message);?$".to_string(), "^var\\s+(\\w+)\\s*:\\s*Any\\?\\s*=\\s*_ex\\d*\\.message;?$".to_string(), "^V\\s+(\\w+)\\s*=\\s*_ex\\d*;?$".to_string(), "^\\$(\\w+)\\s*=\\s*\\$_ex->getMessage\\(\\);?$".to_string()];
                     'lp113: for (_, re) in patterns.clone().into_iter().enumerate() {
                         let mut re = re;
                         let mut m =
@@ -4563,6 +4622,164 @@ impl RevCtx {
 
 // 📌 波括弧言語の変換本体
 // 💡 braceToUni は TypeScript/PHP/Rust/Java/C#/Kotlin/Swift/C/C++ の部分集合を変換する
+// 💡 brace_preprocess は async 外枠・静的フィールド形式を通常形へ寄せる
+fn brace_preprocess(lang: &str, src: &str) -> String {
+    let mut src = src.to_string();
+    if lang == "php" {
+        src = re_replace_all(r"([A-Z]\w*)::\$(\w+)", &src, "$1_$2");
+        let lines: Vec<String> = src.split('\n').map(|x| x.to_string()).collect();
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < lines.len() {
+            if i + 1 < lines.len()
+                && lines[i].contains("function ")
+                && lines[i + 1].trim().starts_with("return new UniTask(function() use (")
+            {
+                out.push(format!("async {}", lines[i].trim()));
+                i += 1;
+                while i + 1 < lines.len() && lines[i + 1].trim() != "});" {
+                    i += 1;
+                    out.push(lines[i].clone());
+                }
+                i += 2;
+                continue;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        src = out.join("\n");
+    }
+    if lang == "rust" {
+        let mut lines: Vec<String> = src.split('\n').map(|x| x.to_string()).collect();
+        for line in lines.iter_mut() {
+            let m = re_captures(
+                r"^(\s*)\{ let _uni_v = (.+); UNI_STATIC_(\w+)\.with\(\|c\| \*c\.borrow_mut\(\) = _uni_v\); \}$",
+                line,
+            );
+            if !m.is_empty() {
+                *line = format!("{}{} = {};", m[1], m[3], m[2]);
+            }
+        }
+        src = lines.join("\n");
+        let lines: Vec<String> = src.split('\n').map(|x| x.to_string()).collect();
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < lines.len() {
+            let t = lines[i].trim().to_string();
+            let m = re_captures(r"^fn\s+(\w+)__uni_impl\((.*)\)\s*->\s*V\s*\{$", &t);
+            if !m.is_empty() {
+                let params = m[2].replace("__uni_arg", "");
+                out.push(format!("async fn {}({}) -> V {{", m[1], params));
+                i += 1;
+                continue;
+            }
+            let m = re_captures(r"^fn\s+(\w+)\((.*)\)\s*->\s*V\s*\{$", &t);
+            if !m.is_empty()
+                && i + 2 < lines.len()
+                && lines[i + 1].contains(&format!("uni_make_task(Box::new(move || {}__uni_impl(", m[1]))
+            {
+                i += 3;
+                continue;
+            }
+            let m = re_captures(r"^let mut (\w+): V = (\w+)__uni_arg;$", &t);
+            if !m.is_empty() && m[1] == m[2] {
+                i += 1;
+                continue;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        src = out.join("\n");
+        src = re_replace_all(
+            r"UNI_STATIC_(\w+)\.with\(\|c\| c\.borrow\(\)(?:\.clone\(\))?\)",
+            &src,
+            "$1",
+        );
+    }
+    if lang == "csharp" {
+        src = replace_outside(&src, r"@(\w+)", "$1");
+    }
+    if matches!(lang, "java" | "csharp" | "kotlin" | "swift" | "c" | "cpp") {
+        let lines: Vec<String> = src.split('\n').map(|x| x.to_string()).collect();
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < lines.len() {
+            let t = lines[i].trim().to_string();
+            if t.contains("__uni_thunk(") {
+                if t.ends_with(';') {
+                    i += 1;
+                    continue;
+                }
+                if t.ends_with('{') {
+                    let mut depth = 1i64;
+                    while i + 1 < lines.len() && depth > 0 {
+                        i += 1;
+                        depth += brace_delta(&lines[i]);
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            if i + 1 < lines.len()
+                && (lines[i + 1].contains("return new UniTask(")
+                    || lines[i + 1].contains("return UniTask {")
+                    || lines[i + 1].contains("return uniMakeTask("))
+                && t.contains('(')
+                && t.ends_with('{')
+            {
+                let mut depth = 1i64;
+                i += 1;
+                while i + 1 < lines.len() && depth > 0 {
+                    i += 1;
+                    depth += brace_delta(&lines[i]);
+                }
+                i += 1;
+                continue;
+            }
+            if lang == "c"
+                && i + 2 < lines.len()
+                && lines[i + 2].contains("return uniMakeTask(")
+                && t.ends_with('{')
+            {
+                let mut depth = 1i64;
+                i += 1;
+                while i + 1 < lines.len() && depth > 0 {
+                    i += 1;
+                    depth += brace_delta(&lines[i]);
+                }
+                i += 1;
+                continue;
+            }
+            if t.contains("__uni_impl(") && t.ends_with(';') {
+                i += 1;
+                continue;
+            }
+            if t.contains("__uni_impl(") && t.ends_with('{') {
+                let mut h = t.replacen("__uni_impl", "", 1).replace("__uni_arg", "");
+                match lang {
+                    "java" | "csharp" => h = h.replacen("static ", "static async ", 1),
+                    "kotlin" => h = format!("suspend {}", h),
+                    "swift" => h = h.replacen(") throws", ") async throws", 1),
+                    "c" | "cpp" => h = format!("async {}", h),
+                    _ => {}
+                }
+                out.push(h);
+                i += 1;
+                continue;
+            }
+            let m = re_captures(r"^(?:var|let) (\w+)(?:: [^=]+)? = (\w+)__uni_arg$", &t);
+            if !m.is_empty() && m[1] == m[2] {
+                i += 1;
+                continue;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        src = out.join("\n");
+    }
+    src
+}
+
 #[allow(
     unused_mut,
     unused_parens,
@@ -4571,6 +4788,8 @@ impl RevCtx {
     unused_assignments
 )]
 fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
+    let src_owned = brace_preprocess(lang, src);
+    let src = src_owned.as_str();
     let mut c = new_rev_ctx(lang, src);
     let mut lines = rev_lines(src.to_string(), false);
     c.prescan_dispatch(&lines.clone());
@@ -4582,6 +4801,12 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
         let mut raw = raw;
         c.line_no = (i + 1);
         if c.skip_lines.get(&(i)).copied().unwrap_or(false) {
+            if c.skip_depth >= 0 {
+                c.depth += brace_delta(&raw);
+                if c.depth <= c.skip_depth {
+                    c.skip_depth = -1;
+                }
+            }
             continue 'lp116;
         }
         let mut content = raw.clone();
@@ -4614,6 +4839,16 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
             c.depth += brace_delta(&content.clone());
             if (c.depth <= c.skip_depth) {
                 c.skip_depth = (-1);
+            }
+            continue 'lp116;
+        }
+        if c.is_prelude_line(&content) {
+            if brace_delta(&content) > 0 {
+                c.skip_depth = c.depth;
+                c.depth += brace_delta(&content);
+                if c.depth <= c.skip_depth {
+                    c.skip_depth = -1;
+                }
             }
             continue 'lp116;
         }
@@ -4854,6 +5089,27 @@ impl RevCtx {
                 // 💡 ヘルパー名で判定する
             }
         }
+        if content.starts_with("struct UniTaskState")
+            || content.starts_with("static class UniTask")
+            || content.starts_with("final class UniTask")
+            || content.starts_with("typedef V (*UniTaskRun)")
+            || content.starts_with("typedef struct UniTaskState")
+            || content.starts_with("static UniTaskState** uniTasks")
+            || content.starts_with("static int uniTaskCount")
+            || content.starts_with("static int uniTaskCap")
+        {
+            return true;
+        }
+        if content.starts_with("thread_local!")
+            || content.starts_with("typealias ")
+            || content.starts_with("struct UniThrow")
+            || content.starts_with("final class UniList")
+            || content.starts_with("final class UniDict")
+            || content.starts_with("class UniTask")
+            || content.starts_with("import Foundation")
+        {
+            return true;
+        }
         let mut name = "".to_string();
         let mut patterns: Vec<String> = vec![
             "^(?:pub\\s+)?fn\\s+(\\w+)".to_string(),
@@ -4871,6 +5127,12 @@ impl RevCtx {
                 name = m.clone()[(1) as usize].clone();
                 break 'lp122;
             }
+        }
+        if matches!(
+            name.as_str(),
+            "uniCallValue" | "uniCallMember" | "uniDisplayValue" | "uniLenValue" | "uniCallValueTyped" | "uniSubstType"
+        ) {
+            return false;
         }
         if !name.is_empty()
             && (helper_names(&self.lang.clone(), &name)
@@ -4937,7 +5199,7 @@ impl RevCtx {
         }
         // 💡 Swift の _ = 形式
         if ((self.lang.clone() == "swift") && (&content.clone()).starts_with("_ = ")) {
-            content = trim_space(&(slice_from(&content.clone(), 4)));
+            content = format!("_uniDiscard = {}", trim_space(&(slice_from(&content.clone(), 4))));
         }
         // 💡 ブロック終了・else・catch
         if ((content.clone() == "}") || (content.clone() == "};")) {
@@ -5886,14 +6148,15 @@ impl RevCtx {
                     }
                 }
                 "php" => {
-                    let mut m = re_captures("^(?:public\\s+|private\\s+|protected\\s+)?(static\\s+)?(?:abstract\\s+|final\\s+)?function\\s+(\\w+)\\s*\\((.*)\\)\\s*(?::\\s*\\??[\\w|]+)?\\s*\\{(.*)$", content);
+                    let mut m = re_captures("^(?:public\\s+|private\\s+|protected\\s+)?(static\\s+)?(?:abstract\\s+|final\\s+)?(async\\s+)?function\\s+(\\w+)\\s*\\((.*)\\)\\s*(?::\\s*\\??[\\w|]+)?\\s*\\{(.*)$", content);
                     if !m.clone().is_empty() {
                         return Ok((
                             Some(FnHeader {
-                                name: m.clone()[(2) as usize].clone(),
-                                params: m.clone()[(3) as usize].clone(),
-                                rest: m.clone()[(4) as usize].clone(),
+                                name: m.clone()[(3) as usize].clone(),
+                                params: m.clone()[(4) as usize].clone(),
+                                rest: m.clone()[(5) as usize].clone(),
                                 is_static: (m.clone()[(1) as usize].clone() != ""),
+                                async_: (m.clone()[(2) as usize].clone() != ""),
                                 ..Default::default()
                             }),
                             true,
@@ -6579,9 +6842,9 @@ impl RevCtx {
         'sw137: {
             match self.lang.as_str() {
                 "typescript" => {
-                    is_field = re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+)*\w+[?!]?\s*:\s*[\w<>\[\]| ]+$", &s)
-                        || re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+)+\w+(\s*:\s*[\w<>\[\]| ]+)?$", &s)
-                        || re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+)*\w+\??\s*(?::\s*[\w<>\[\]| ]+)?\s*=\s*.+$", &s);
+                    is_field = re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*\w+[?!]?\s*:\s*[\w<>\[\]| ]+$", &s)
+                        || re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)+\w+(\s*:\s*[\w<>\[\]| ]+)?$", &s)
+                        || re_match(r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*\w+\??\s*(?::\s*[\w<>\[\]| ]+)?\s*=\s*.+$", &s);
                 }
                 "php" => {
                     is_field = re_match(
@@ -6633,12 +6896,13 @@ impl RevCtx {
             }
             let fname = extract_field_name(&s);
             if !fname.is_empty() {
+                let prefix = if s.starts_with("static ") { "static let " } else { "let " };
                 if has_init {
                     let init = s[s.find('=').unwrap() + 1..].trim().to_string();
                     let v = self.expr(init)?;
-                    self.emit(&format!("let {} = {}", fname, v));
+                    self.emit(&format!("{}{} = {}", prefix, fname, v));
                 } else {
-                    self.emit(&format!("let {}", fname));
+                    self.emit(&format!("{}{} = null", prefix, fname));
                 }
             }
             return Ok(true);
@@ -6713,10 +6977,15 @@ impl RevCtx {
                     if m.clone().is_empty() {
                         return Ok(false);
                     }
-                    'lp139: for (_, part) in split_top(&(m.clone()[(1) as usize].clone()), b',')
-                        .into_iter()
-                        .enumerate()
+                    let decl_parts = if m[1].contains("Record<")
+                        || m[1].contains("Array<")
+                        || m[1].contains("Map<")
                     {
+                        vec![m[1].clone()]
+                    } else {
+                        split_top(&m[1], b',')
+                    };
+                    'lp139: for (_, part) in decl_parts.into_iter().enumerate() {
                         let mut part = part;
                         part = trim_space(&part.clone());
                         let mut dm = re_captures(
@@ -7368,6 +7637,87 @@ fn split_shift(s: &str) -> Vec<String> {
     unused_assignments
 )]
 pub fn ruby_to_uni(src: &str) -> Result<String, String> {
+    // 💡 生成ヘルパー定義を読み飛ばし、instance_variable 形式を戻す
+    let src_owned: String = {
+        let mut kept: Vec<String> = Vec::new();
+        let mut skip_depth = 0i64;
+        for line in src.split('\n') {
+            let trimmed = line.trim();
+            if skip_depth == 0
+                && (re_match(
+                    r"^def\s+(uni_str|uniCheckType|uni_type_parts|uni_actual_type|uni_type_name_compatible|uni_await)\b",
+                    trimmed,
+                ) || trimmed.starts_with("class UniTask"))
+            {
+                skip_depth = 1;
+                continue;
+            }
+            if skip_depth > 0 {
+                if re_match(
+                    r"^(?:def|class|module|if|unless|case|begin|while|until|for)\b",
+                    trimmed,
+                ) || trimmed.contains(" do |")
+                    || trimmed.ends_with(" do")
+                {
+                    skip_depth += 1;
+                }
+                if trimmed == "end" {
+                    skip_depth -= 1;
+                }
+                continue;
+            }
+            kept.push(line.to_string());
+        }
+        let mut src2 = kept.join("\n");
+        // 💡 async 本体の UniTask 外枠を外し、def へ印を付ける
+        {
+            let lines: Vec<String> = src2.split('\n').map(|x| x.to_string()).collect();
+            let mut out: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < lines.len() {
+                if i + 1 < lines.len()
+                    && lines[i].trim().starts_with("def ")
+                    && lines[i + 1].trim() == "return UniTask.new(-> {"
+                {
+                    out.push(format!("async {}", lines[i].trim()));
+                    i += 1;
+                    while i + 1 < lines.len() && lines[i + 1].trim() != "})" {
+                        i += 1;
+                        out.push(lines[i].clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                out.push(lines[i].clone());
+                i += 1;
+            }
+            src2 = out.join("\n");
+        }
+        src2 = replace_outside(&src2, r"\buni_str\(", "str(");
+        src2 = replace_outside(&src2, r"\buni_await\(", "await (");
+        src2 = re_replace_all(
+            r"(?m)^([A-Z]\w*)\.instance_variable_set\(:@(\w+),\s*(.+)\)$",
+            &src2,
+            "$1_$2 = $3",
+        );
+        src2 = re_replace_all(
+            r"([A-Z]\w*)\.instance_variable_get\(:@(\w+)\)",
+            &src2,
+            "$1_$2",
+        );
+        src2 = re_replace_all(
+            r"([\w\]]+)\.instance_variable_get\(:@(\w+)\)",
+            &src2,
+            "$1.$2",
+        );
+        src2 = re_replace_all(
+            r"(?m)^([\w\]]+)\.instance_variable_set\(:@(\w+),\s*(.+)\)$",
+            &src2,
+            "$1.$2 = $3",
+        );
+        src2
+    };
+    let src = src_owned.as_str();
     let mut c = new_rev_ctx("ruby", src);
     let mut lines = rev_lines(src.to_string(), true);
     let mut stack: Vec<String> = Vec::new();
@@ -7472,14 +7822,14 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 c.emit(&(header.clone() + " {"));
                 c.depth += 1;
                 stack.push("class".to_string());
-            } else if re_match(r"^def\s+(?:self\.)?(\w+)(?:\((.*)\))?$", &content) {
-                let mut m = re_captures(r"^def\s+(self\.)?(\w+)(?:\((.*)\))?$", &content);
-                let mut name = m[2].clone();
+            } else if re_match(r"^(async\s+)?def\s+(?:self\.)?(\w+)(?:\((.*)\))?$", &content) {
+                let mut m = re_captures(r"^(async\s+)?def\s+(self\.)?(\w+)(?:\((.*)\))?$", &content);
+                let mut name = m[3].clone();
                 if (name.clone() == "initialize") {
                     name = "init".to_string();
                 }
                 let (mut params, mut err) =
-                    split_result(c.parse_params_ruby(m[3].clone()));
+                    split_result(c.parse_params_ruby(m[4].clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
                 }
@@ -7502,11 +7852,15 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                         .or_default()
                         .insert(name.clone(), true);
                 }
-                let prefix = if !m[1].is_empty() && !c.class_stack.is_empty() {
-                    "static fn "
+                let mut prefix = if !m[1].is_empty() {
+                    "async fn ".to_string()
                 } else {
-                    "fn "
+                    "fn ".to_string()
                 };
+                if !m[2].is_empty() && !c.class_stack.is_empty() {
+                    prefix = format!("static {}", prefix);
+                }
+                let prefix = prefix.as_str();
                 c.open_block(
                     format!("{}{}({}) {{", prefix, name, params.join(", ")),
                     None,

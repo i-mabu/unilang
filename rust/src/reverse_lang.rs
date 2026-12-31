@@ -88,6 +88,34 @@ fn replace_outside_strings(s: &str, re: &Regex, repl: &str) -> String {
     out
 }
 
+
+// 💡 split_top は最上位カンマで分割する
+fn split_top(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() { cur.push(n); }
+            } else if c == q { quote = None; }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => { quote = Some(c); cur.push(c); }
+            '(' | '[' | '{' => { depth += 1; cur.push(c); }
+            ')' | ']' | '}' => { depth -= 1; cur.push(c); }
+            ',' if depth == 0 => { parts.push(cur); cur = String::new(); }
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
 // 📌 Python 部分集合
 static_re!(py_true_re, r"\bTrue\b");
 static_re!(py_false_re, r"\bFalse\b");
@@ -95,7 +123,7 @@ static_re!(py_none_re, r"\bNone\b");
 static_re!(py_and_re, r"\band\b");
 static_re!(py_or_re, r"\bor\b");
 static_re!(py_not_re, r"\bnot\s+");
-static_re!(py_self_re, r"\bself\.");
+static_re!(py_self_re, r"\bself\b");
 static_re!(py_super_init_re, r"\bsuper\(\)\.__init__\(");
 static_re!(py_super_re, r"\bsuper\(\)\.");
 static_re!(py_def_re, r"^(async\s+)?def\s+(\w+)\s*\(([^)]*)\)\s*:$");
@@ -110,8 +138,29 @@ static_re!(
     r#"^([A-Za-z_][\w.\[\]"']*)\s*(\+|-|\*|/)?=\s*([^=].*)$"#
 );
 static_re!(word_only_re, r"^\w+$");
+static_re!(py_uni_str_re, r"\buni_str\(");
+static_re!(static_assign_re, r"^([A-Z]\w*)\.(\w+) = (.+)$");
+static_re!(py_push_re, r"^(.+?)\s*\+\s*\[(.*)\]$");
 
 fn python_to_uni(src: &str) -> Result<String, String> {
+    // 💡 生成コードの asyncio 外枠を外す
+    let src_owned: String = {
+        let mut kept: Vec<String> = Vec::new();
+        let mut in_main = false;
+        for l in src.split('\n') {
+            let t = l.trim();
+            if t == "import asyncio" || t == "asyncio.run(__uni_main())" { continue; }
+            if t == "async def __uni_main():" { in_main = true; continue; }
+            if in_main {
+                if let Some(rest) = l.strip_prefix("    ") { kept.push(rest.to_string()); continue; }
+                if t.is_empty() { kept.push(l.to_string()); continue; }
+                in_main = false;
+            }
+            kept.push(l.to_string());
+        }
+        kept.join("\n")
+    };
+    let src = src_owned.as_str();
     let unsupported = [
         "import ",
         "from ",
@@ -126,11 +175,27 @@ fn python_to_uni(src: &str) -> Result<String, String> {
     let mut declared: HashSet<String> = HashSet::new();
     let mut stack: Vec<(usize, usize)> = Vec::new(); // (indent, parent)
     let mut out: Vec<String> = Vec::new();
+    let mut skip_indent: i64 = -1;
     for (idx, raw) in src.split('\n').enumerate() {
         let line_no = idx + 1;
         let trimmed_right = raw.trim_end_matches([' ', '\t', '\r']);
         let content = trimmed_right.trim();
         if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        let indent0 = (trimmed_right.len() - trimmed_right.trim_start_matches(' ').len()) as i64;
+        if skip_indent >= 0 {
+            if indent0 > skip_indent { continue; }
+            skip_indent = -1;
+        }
+        if let Some(m) = py_def_re().captures(content) {
+            if matches!(cap(&m, 2).as_str(), "uni_str" | "uniCheckType" | "uni_type_parts" | "uni_actual_type" | "uni_type_name_compatible" | "uni_await") {
+                skip_indent = indent0;
+                continue;
+            }
+        }
+        if content.starts_with("class UniTask") {
+            skip_indent = indent0;
             continue;
         }
         for u in unsupported {
@@ -197,19 +262,55 @@ fn python_to_uni(src: &str) -> Result<String, String> {
     while stack.pop().is_some() {
         out.push("}".to_string());
     }
+    // 💡 クラス外の静的フィールド代入をグローバル変数へ寄せる
+    let mut statics: Vec<(String, String)> = Vec::new();
+    for line in out.iter_mut() {
+        if let Some(m) = static_assign_re().captures(line) {
+            statics.push((cap(&m, 1), cap(&m, 2)));
+            *line = format!("let {}_{} = {}", cap(&m, 1), cap(&m, 2), cap(&m, 3));
+        }
+    }
+    for (cls, field) in &statics {
+        let re = Regex::new(&format!(r"\b{}\.{}\b", cls, field)).unwrap();
+        for line in out.iter_mut() {
+            *line = replace_outside_strings(line, &re, &format!("{}_{}", cls, field));
+        }
+    }
     Ok(out.join("\n") + "\n")
 }
 
+// 💡 python_push_expr は fs + [x] 形式を push(fs, x) へ戻す
+fn python_push_expr(s: &str) -> String {
+    let mut t = s.trim().to_string();
+    if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+        t = t[1..t.len() - 1].trim().to_string();
+    }
+    if let Some(m) = py_push_re().captures(&t) {
+        if !cap(&m, 2).trim().is_empty() {
+            let mut res = cap(&m, 1).trim().to_string();
+            for e in split_top(&cap(&m, 2)) {
+                if !e.trim().is_empty() {
+                    res = format!("push({}, {})", res, python_expr(e.trim()));
+                }
+            }
+            return res;
+        }
+    }
+    s.to_string()
+}
+
 fn python_expr(s: &str) -> String {
-    let s = replace_outside_strings(s, py_true_re(), "true");
+    let s = python_push_expr(s);
+    let s = replace_outside_strings(&s, py_true_re(), "true");
     let s = replace_outside_strings(&s, py_false_re(), "false");
     let s = replace_outside_strings(&s, py_none_re(), "null");
     let s = replace_outside_strings(&s, py_and_re(), "&&");
     let s = replace_outside_strings(&s, py_or_re(), "||");
     let s = replace_outside_strings(&s, py_not_re(), "!");
-    let s = replace_outside_strings(&s, py_self_re(), "this.");
+    let s = replace_outside_strings(&s, py_self_re(), "this");
     let s = replace_outside_strings(&s, py_super_init_re(), "super.init(");
-    replace_outside_strings(&s, py_super_re(), "super.")
+    let s = replace_outside_strings(&s, py_super_re(), "super.");
+    replace_outside_strings(&s, py_uni_str_re(), "str(")
 }
 
 fn python_line(
@@ -392,12 +493,29 @@ static_re!(js_switch_re, r"^switch\s*\((.+)\)\s*\{$");
 static_re!(js_field_init_re, r"^(?:static\s+)?(\w+)\s*=\s*(.+);$");
 static_re!(js_field_re, r"^(?:static\s+)?(\w+);$");
 static_re!(js_case_re, r"^case\s+(.+):$");
+static_re!(js_helper_fn_re, r"^(?:async\s+)?function\s+(uni_str|uniCheckType|uniTypeParts|uniActualType|uniTypeNameCompatible)\s*\(");
+static_re!(js_spread_push_re, r"^(.+?)\s*=\s*\(\[\.\.\.\(([^()]+)\),\s*(.+)\]\);?$");
+static_re!(js_uni_str_re, r"\buni_str\(");
+static_re!(js_len_paren_re, r"\((\w+)\)\.length\b");
+static_re!(js_len_re, r"(\w+)\.length\b");
 
 fn js_to_uni(src: &str) -> Result<String, String> {
+    // 💡 生成コードの async IIFE 外枠を外す
+    let src_owned: String = src
+        .split('\n')
+        .filter(|l| {
+            let t = l.trim();
+            t != "(async () => {" && t != "})();"
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src = src_owned.as_str();
     if src.contains('`') {
         return Err("javascript逆変換: テンプレートリテラルは未対応です".to_string());
     }
     let mut out: Vec<String> = Vec::new();
+    let mut skip_depth: i32 = -1;
+    let mut depth: i32 = 0;
     let mut in_class: i32 = 0;
     let mut switch_depth: i32 = -1;
     let mut arm_open = false;
@@ -418,8 +536,27 @@ fn js_to_uni(src: &str) -> Result<String, String> {
             }
         }
         let indent = &raw[..raw.len() - raw.trim_start_matches([' ', '\t']).len()];
+        if skip_depth >= 0 {
+            depth += content.matches('{').count() as i32 - content.matches('}').count() as i32;
+            if depth <= skip_depth { skip_depth = -1; }
+            continue;
+        }
+        if js_helper_fn_re().is_match(content) {
+            skip_depth = depth;
+            depth += content.matches('{').count() as i32 - content.matches('}').count() as i32;
+            if depth <= skip_depth { skip_depth = -1; }
+            continue;
+        }
+        depth += content.matches('{').count() as i32 - content.matches('}').count() as i32;
         let mut s = content.to_string();
+        // 💡 spread push を戻す
+        if let Some(m) = js_spread_push_re().captures(&s) {
+            s = format!("{} = push({}, {})", cap(&m, 1), cap(&m, 2), cap(&m, 3));
+        }
         s = replace_outside_strings(&s, js_console_re(), "print(");
+        s = replace_outside_strings(&s, js_uni_str_re(), "str(");
+        s = replace_outside_strings(&s, js_len_paren_re(), "len($1)");
+        s = replace_outside_strings(&s, js_len_re(), "len($1)");
         s = replace_outside_strings(&s, js_strict_eq_re(), "==");
         s = replace_outside_strings(&s, js_strict_ne_re(), "!=");
         s = replace_outside_strings(&s, js_new_re(), "$1(");
@@ -539,6 +676,20 @@ fn js_to_uni(src: &str) -> Result<String, String> {
             in_class = 0;
         }
     }
+    // 💡 クラス外の静的フィールド代入をグローバル変数へ寄せる
+    let mut statics: Vec<(String, String)> = Vec::new();
+    for line in out.iter_mut() {
+        if let Some(m) = static_assign_re().captures(line) {
+            statics.push((cap(&m, 1), cap(&m, 2)));
+            *line = format!("let {}_{} = {}", cap(&m, 1), cap(&m, 2), cap(&m, 3));
+        }
+    }
+    for (cls, field) in &statics {
+        let re = Regex::new(&format!(r"\b{}\.{}\b", cls, field)).unwrap();
+        for line in out.iter_mut() {
+            *line = replace_outside_strings(line, &re, &format!("{}_{}", cls, field));
+        }
+    }
     Ok(out.join("\n") + "\n")
 }
 
@@ -546,10 +697,9 @@ fn js_to_uni(src: &str) -> Result<String, String> {
 static_re!(go_main_re, r"^func\s+main\s*\(\s*\)\s*\{$");
 static_re!(go_println_re, r"\bfmt\.Println\(");
 static_re!(go_nil_re, r"\bnil\b");
-static_re!(go_map_re, r"map\[string\]any\{");
 static_re!(
     go_func_re,
-    r"^func\s+(\w+)(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*(?:[\w\[\]<>., ]+?\s*)?\{$"
+    r"^(async\s+)?func\s+(\w+)(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*(?:[\w\[\]<>., ]+?\s*)?\{$"
 );
 static_re!(
     go_for_range_re,
@@ -571,6 +721,73 @@ static_re!(
     go_funclit_re,
     r"^(\w+)\s*:=\s*func\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$"
 );
+
+
+static_re!(go_var_noinit_re, r"^var\s+(\w+)(?:\s+[\w\[\]<>., ]+)?$");
+
+// 💡 convert_go_composite_literals は []any{...} / map[string]any{...} を戻す
+fn convert_go_composite_literals(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' || b[i] == b'`' {
+            let q = b[i];
+            let mut j = i + 1;
+            while j < b.len() && b[j] != q {
+                if b[j] == b'\\' { j += 1; }
+                j += 1;
+            }
+            if j < b.len() { j += 1; }
+            out.push_str(&s[i..j]);
+            i = j;
+            continue;
+        }
+        let rest = &s[i..];
+        if rest.starts_with("[]any{") || rest.starts_with("map[string]any{") {
+            let is_list = rest.starts_with("[]any{");
+            let open = i + if is_list { "[]any".len() } else { "map[string]any".len() };
+            let mut depth = 0i32;
+            let mut end: Option<usize> = None;
+            let mut j = open;
+            while j < b.len() {
+                if b[j] == b'"' || b[j] == b'\'' || b[j] == b'`' {
+                    let q = b[j];
+                    j += 1;
+                    while j < b.len() && b[j] != q {
+                        if b[j] == b'\\' { j += 1; }
+                        j += 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if b[j] == b'{' { depth += 1; }
+                if b[j] == b'}' {
+                    depth -= 1;
+                    if depth == 0 { end = Some(j); break; }
+                }
+                j += 1;
+            }
+            let Some(end) = end else {
+                out.push_str(&s[i..]);
+                break;
+            };
+            let inner = convert_go_composite_literals(&s[open + 1..end]);
+            if is_list {
+                out.push_str(&format!("[{}]", inner));
+            } else {
+                out.push_str(&format!("{{{}}}", inner));
+            }
+            i = end + 1;
+            continue;
+        }
+        // 💡 UTF-8 の1文字分進める
+        let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
 
 fn go_to_uni(src: &str) -> Result<String, String> {
     let src_owned = go_prescan_generated(src);
@@ -724,17 +941,11 @@ fn go_to_uni(src: &str) -> Result<String, String> {
         }
         s = replace_outside_strings(&s, go_println_re(), "print(");
         s = replace_outside_strings(&s, go_nil_re(), "null");
-        if s.contains("[]any{") {
-            s = s.replacen("[]any{", "[", 1);
-            if let Some(i) = s.rfind('}') {
-                s = format!("{}]{}", &s[..i], &s[i + 1..]);
-            }
-        }
-        s = replace_outside_strings(&s, go_map_re(), "{");
+        s = convert_go_composite_literals(&s);
         // 💡 関数宣言（型を落とす）
         if let Some(m) = go_func_re().captures(&s) {
             let mut params: Vec<String> = Vec::new();
-            let params_src = cap(&m, 2);
+            let params_src = cap(&m, 3);
             if !params_src.trim().is_empty() {
                 for p in params_src.split(',') {
                     if let Some(first) = p.trim().split_whitespace().next() {
@@ -743,7 +954,8 @@ fn go_to_uni(src: &str) -> Result<String, String> {
                     }
                 }
             }
-            s = format!("fn {}({}) {{", cap(&m, 1), params.join(", "));
+            let prefix = if cap(&m, 1).is_empty() { "fn " } else { "async fn " };
+            s = format!("{}{}({}) {{", prefix, cap(&m, 2), params.join(", "));
             out.push(format!("{}{}", indent, s));
             continue;
         }
@@ -764,6 +976,15 @@ fn go_to_uni(src: &str) -> Result<String, String> {
             if !cap(&m, 1).contains(';') {
                 s = format!("while {} {{", cap(&m, 1));
                 out.push(format!("{}{}", indent, s));
+                continue;
+            }
+        }
+        // 💡 var 宣言（初期化子なし）
+        if !s.contains('=') {
+            if let Some(m) = go_var_noinit_re().captures(&s) {
+                let name = cap(&m, 1);
+                declared.insert(name.clone());
+                out.push(format!("{}let {} = null", indent, name));
                 continue;
             }
         }
@@ -802,8 +1023,109 @@ fn go_to_uni(src: &str) -> Result<String, String> {
     Ok(out.join("\n") + "\n")
 }
 
+
+// 💡 rewrite_go_helper_calls は生成Goヘルパー呼び出しを UniLang 式へ戻す
+fn rewrite_go_helper_calls(s: &str) -> String {
+    let ops: std::collections::HashMap<&str, &str> = [
+        ("uniAdd", "+"), ("uniSub", "-"), ("uniMul", "*"), ("uniDiv", "/"), ("uniMod", "%"),
+        ("uniEq", "=="), ("uniNe", "!="), ("uniLt", "<"), ("uniLe", "<="), ("uniGt", ">"), ("uniGe", ">="),
+        ("uniAnd", "&&"), ("uniOr", "||"),
+    ].into_iter().collect();
+    let names = ["uniCheckType", "uniAwait", "uniSetIndex", "uniCallMethod", "uniTruthy", "uniIndex", "uniPrint", "uniList", "uniLen", "uniStr", "uniInt", "uniNot", "uniAdd", "uniSub", "uniMul", "uniDiv", "uniMod", "uniEq", "uniNe", "uniLt", "uniLe", "uniGt", "uniGe", "uniAnd", "uniOr", "append"];
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' || b[i] == b'`' {
+            let q = b[i];
+            let mut j = i + 1;
+            while j < b.len() && b[j] != q {
+                if b[j] == b'\\' { j += 1; }
+                j += 1;
+            }
+            if j < b.len() { j += 1; }
+            out.push_str(&s[i..j]);
+            i = j;
+            continue;
+        }
+        let mut matched = false;
+        for name in names {
+            if !s[i..].starts_with(&format!("{}(", name)) { continue; }
+            if i > 0 && (b[i - 1] == b'_' || b[i - 1].is_ascii_alphanumeric()) { continue; }
+            let open = i + name.len();
+            let mut depth = 0i32;
+            let mut end: Option<usize> = None;
+            let mut j = open;
+            while j < b.len() {
+                if b[j] == b'"' || b[j] == b'\'' || b[j] == b'`' {
+                    let q = b[j];
+                    j += 1;
+                    while j < b.len() && b[j] != q {
+                        if b[j] == b'\\' { j += 1; }
+                        j += 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if b[j] == b'(' || b[j] == b'[' || b[j] == b'{' { depth += 1; }
+                if b[j] == b')' || b[j] == b']' || b[j] == b'}' {
+                    depth -= 1;
+                    if depth == 0 { end = Some(j); break; }
+                }
+                j += 1;
+            }
+            let Some(end) = end else { continue };
+            let inner = &s[open + 1..end];
+            let args: Vec<String> = if inner.trim().is_empty() {
+                Vec::new()
+            } else {
+                split_top(inner).iter().map(|a| rewrite_go_helper_calls(a.trim())).collect()
+            };
+            if let Some(op) = ops.get(name) {
+                if args.len() == 2 {
+                    out.push_str(&format!("({} {} {})", args[0], op, args[1]));
+                    i = end + 1; matched = true; break;
+                }
+            }
+            match (name, args.len()) {
+                ("uniAwait", 1) => out.push_str(&format!("(await {})", args[0])),
+                ("uniCheckType", _) if !args.is_empty() => out.push_str(&format!("uniCheckType({})", args.join(", "))),
+                ("uniTruthy", 1) => out.push_str(&args[0]),
+                ("uniNot", 1) => out.push_str(&format!("(!{})", args[0])),
+                ("uniIndex", 2) => out.push_str(&format!("{}[{}]", args[0], args[1])),
+                ("uniSetIndex", 3) => out.push_str(&format!("{}[{}] = {}", args[0], args[1], args[2])),
+                ("uniLen", 1) => out.push_str(&format!("len({})", args[0])),
+                ("uniPrint", _) => out.push_str(&format!("print({})", args.join(", "))),
+                ("uniStr", 1) => out.push_str(&format!("str({})", args[0])),
+                ("uniInt", 1) => out.push_str(&format!("int({})", args[0])),
+                ("uniList", 1) => out.push_str(&args[0]),
+                ("append", 2) => out.push_str(&format!("push({}, {})", args[0], args[1])),
+                _ => out.push_str(&format!("{}({})", name, args.join(", "))),
+            }
+            i = end + 1;
+            matched = true;
+            break;
+        }
+        if matched { continue; }
+        let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 // 💡 go_prescan_generated は生成Goコードのヘルパー除去と try 形への並べ替えを行う
 fn go_prescan_generated(src: &str) -> String {
+    let mut cur = src.to_string();
+    for _ in 0..4 {
+        let next = go_prescan_generated_once(&cur);
+        if next == cur { break; }
+        cur = next;
+    }
+    cur
+}
+
+fn go_prescan_generated_once(src: &str) -> String {
     let lines: Vec<&str> = src.split('\n').collect();
     let trimmed: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
     let mut skip: HashSet<usize> = HashSet::new();
@@ -833,8 +1155,29 @@ fn go_prescan_generated(src: &str) -> String {
     }
     let uni_fn_re = Regex::new(r"^func\s+(uni\w+)\s*\(").unwrap();
     let catch_var_re = Regex::new(r"^var\s+(\w+)\s+any\s*=\s*_r").unwrap();
+    let async_chan_re = Regex::new(r"^func\s+(\w+)(\[[^\]]*\])?\s*\((.*)\)\s+chan any\s*\{$").unwrap();
     for (i, t) in trimmed.iter().enumerate() {
-        if uni_fn_re.is_match(t) {
+        if skip.contains(&i) {
+            continue;
+        }
+        if let Some(m) = async_chan_re.captures(t) {
+            let end = block_end(i);
+            if end > i + 4
+                && trimmed[i + 1].contains("make(chan any")
+                && trimmed[i + 2].starts_with("go func()")
+            {
+                rewrite.insert(i, format!("async func {}{}({}) {{", cap(&m, 1), cap(&m, 2), cap(&m, 3)));
+                skip.insert(i + 1);
+                skip.insert(i + 2);
+                skip.insert(end - 2);
+                skip.insert(end - 1);
+                continue;
+            }
+        }
+        if let Some(m) = uni_fn_re.captures(t) {
+            if matches!(cap(&m, 1).as_str(), "uniCallValue" | "uniCallMember" | "uniDisplayValue" | "uniLenValue" | "uniCallValueTyped" | "uniSubstType") {
+                continue;
+            }
             let end = block_end(i);
             for x in i..=end {
                 skip.insert(x);
@@ -853,13 +1196,20 @@ fn go_prescan_generated(src: &str) -> String {
                 let seg = &lines[j + 1..dend];
                 if seg.join("\n").contains("recover()") {
                     let mut c: Vec<String> = Vec::new();
-                    for l in seg {
+                    let mut dropped_recover = false;
+                    for (idx, l) in seg.iter().enumerate() {
                         let lt = l.trim();
                         if let Some(m) = catch_var_re.captures(lt) {
-                            catch_var = cap(&m, 1);
+                            if catch_var == "_e" {
+                                catch_var = cap(&m, 1);
+                                continue;
+                            }
+                        }
+                        if lt.starts_with("if _r :=") && !dropped_recover {
+                            dropped_recover = true;
                             continue;
                         }
-                        if lt.starts_with("if _r :=") || lt == "}" {
+                        if (lt == "}" && idx == seg.len() - 1) || lt == format!("_ = {}", catch_var) {
                             continue;
                         }
                         c.push(l.to_string());
@@ -893,10 +1243,6 @@ fn go_prescan_generated(src: &str) -> String {
     }
     // 💡 生成ヘルパー呼び出しの書き戻し（行単位・単純形）
     let res: Vec<(Regex, &str)> = vec![
-        (
-            Regex::new(r#"uniCheckType\(([^,()]+(?:\([^)]*\))?),\s*"[^"]*",\s*"[^"]*"\)"#).unwrap(),
-            "$1",
-        ),
         (Regex::new(r"uniTruthy\(([^()]*(?:\([^()]*\))?[^()]*)\)").unwrap(), "$1"),
         (
             Regex::new(r"uniEq\(([^,()]+),\s*([^()]*)\)").unwrap(),
@@ -917,16 +1263,19 @@ fn go_prescan_generated(src: &str) -> String {
         ),
         (Regex::new(r"(?m)^(\s*)panic\((.*)\)$").unwrap(), "${1}throw $2"),
     ];
+    let call_re = Regex::new(r#"uniCallMethod\((\w+),\s*"(\w+)"\)"#).unwrap();
     let mut out: Vec<String> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         if skip.contains(&i) {
             continue;
         }
         let mut l = rewrite.get(&i).cloned().unwrap_or_else(|| l.to_string());
+        if l.contains("uni") || l.contains("append(") {
+            l = rewrite_go_helper_calls(&l);
+        }
         loop {
             let prev = l.clone();
             // 💡 uniCallMethod はディスパッチ表で直接関数呼び出しへ戻す
-            let call_re = Regex::new(r#"uniCallMethod\((\w+),\s*"(\w+)"\)"#).unwrap();
             l = call_re
                 .replace_all(&l, |caps: &Captures<'_>| {
                     let obj = cap(caps, 1);
@@ -939,7 +1288,7 @@ fn go_prescan_generated(src: &str) -> String {
                 .into_owned();
             for (idx, (re, repl)) in res.iter().enumerate() {
                 l = re.replace_all(&l, *repl).into_owned();
-                if idx == 2 {
+                if idx == 1 {
                     l = l.replace("uniPrint(", "print(");
                 }
             }
