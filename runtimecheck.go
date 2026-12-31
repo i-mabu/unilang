@@ -286,7 +286,7 @@ func inferTypeFromValue(v interface{}) string {
 		for _, e := range x {
 			elem = unifyElem(elem, inferTypeFromValue(e))
 		}
-		if elem == "" || elem == "unknown" {
+		if elem == "" || elem == "unknown" || elem == "null" {
 			return "list"
 		}
 		return "list<" + elem + ">"
@@ -295,7 +295,7 @@ func inferTypeFromValue(v interface{}) string {
 		for _, k := range x.Keys {
 			elem = unifyElem(elem, inferTypeFromValue(x.Vals[k]))
 		}
-		if elem == "" || elem == "unknown" {
+		if elem == "" || elem == "unknown" || elem == "null" {
 			return "dict"
 		}
 		return "dict<string," + elem + ">"

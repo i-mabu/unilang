@@ -11,6 +11,7 @@ type typedGen struct {
 	target string
 	sb     strings.Builder
 	indent int
+	temp   int
 	async  bool
 	// 💡 globals は静的フィールド lowering 先の変数名集合（Rust thread_local 用）
 	globals map[string]bool
@@ -22,11 +23,6 @@ func (g *typedGen) line(s string) {
 func (g *typedGen) semi() string { return ";" }
 
 func generateTyped(prog *Program, target string, info *typedInfo) (string, error) {
-	if target == "rust" {
-		if err := checkTryBody(prog, target); err != nil {
-			return "", err
-		}
-	}
 	classes := effectiveClasses(prog)
 	async := hasAsync(prog)
 	prog = lowerClasses(prog)
@@ -109,7 +105,7 @@ func generateTyped(prog *Program, target string, info *typedInfo) (string, error
 			if target == "rust" {
 				g.line("{ let _uni_v = " + v + "; UNI_STATIC_" + l.Name + ".with(|c| *c.borrow_mut() = _uni_v); }")
 			} else {
-				g.line(l.Name + " = " + v + ";")
+				g.line(g.identName(l.Name) + " = " + v + ";")
 			}
 			continue
 		}
@@ -191,25 +187,49 @@ func (g *typedGen) dispatch(classes []*Class) {
 }
 
 // 💡 fnHeader は関数名と引数名から宣言行を作る
+// 💡 identName はターゲット予約語をエスケープする
+func (g *typedGen) identName(name string) string {
+	switch g.target {
+	case "csharp":
+		switch name {
+		case "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while":
+			return "@" + name
+		}
+	case "java":
+		switch name {
+		case "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public", "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try", "void", "volatile", "while", "true", "false", "null", "var", "yield", "record", "sealed", "permits":
+			return name + "_uni"
+		}
+	case "rust":
+		switch name {
+		case "as", "break", "const", "continue", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try":
+			return "r#" + name
+		case "self", "Self", "super", "crate":
+			return name + "_uni"
+		}
+	}
+	return name
+}
+
 func (g *typedGen) fnHeader(name string, paramNames []string) string {
 	params := make([]string, len(paramNames))
 	for i, p := range paramNames {
 		switch g.target {
 		case "rust":
-			params[i] = p + ": V"
+			params[i] = g.identName(p) + ": V"
 		case "java":
-			params[i] = "Object " + p
+			params[i] = "Object " + g.identName(p)
 		case "csharp":
-			params[i] = "object " + p
+			params[i] = "object " + g.identName(p)
 		}
 	}
 	switch g.target {
 	case "rust":
-		return "fn " + name + "(" + strings.Join(params, ", ") + ") -> V {"
+		return "fn " + g.identName(name) + "(" + strings.Join(params, ", ") + ") -> V {"
 	case "java":
-		return "static Object " + name + "(" + strings.Join(params, ", ") + ") {"
+		return "static Object " + g.identName(name) + "(" + strings.Join(params, ", ") + ") {"
 	default:
-		return "static object " + name + "(" + strings.Join(params, ", ") + ") {"
+		return "static object " + g.identName(name) + "(" + strings.Join(params, ", ") + ") {"
 	}
 }
 
@@ -219,12 +239,17 @@ func (g *typedGen) fn(f *Fn) error {
 	}
 	g.line(g.fnHeader(f.Name, f.Params))
 	g.indent++
+	abrupt := false
 	for _, s := range f.Body {
 		if err := g.stmt(s); err != nil {
 			return err
 		}
+		if g.target == "java" && endsWithExit([]Node{s}) {
+			abrupt = true
+			break
+		}
 	}
-	if !endsWithReturn(f.Body) {
+	if !abrupt && !endsWithExit(f.Body) {
 		if g.target == "rust" {
 			g.line("V::Null")
 		} else {
@@ -251,7 +276,7 @@ func (g *typedGen) asyncFn(f *Fn) error {
 	g.indent++
 	if g.target == "rust" {
 		for _, p := range f.Params {
-			g.line("let mut " + p + ": V = " + p + "__uni_arg;")
+			g.line("let mut " + g.identName(p) + ": V = " + g.identName(p+"__uni_arg") + ";")
 		}
 	}
 	for _, s := range f.Body {
@@ -270,14 +295,18 @@ func (g *typedGen) asyncFn(f *Fn) error {
 	g.line("}")
 	g.line(g.fnHeader(f.Name, f.Params))
 	g.indent++
-	joined := strings.Join(f.Params, ", ")
+	escapedParams := make([]string, len(f.Params))
+	for i, p := range f.Params {
+		escapedParams[i] = g.identName(p)
+	}
+	joined := strings.Join(escapedParams, ", ")
 	switch g.target {
 	case "rust":
-		g.line("return uni_make_task(Box::new(move || " + asyncImplName(f.Name) + "(" + joined + ")));")
+		g.line("return uni_make_task(Box::new(move || " + g.identName(asyncImplName(f.Name)) + "(" + joined + ")));")
 	case "java":
-		g.line("return new UniTask(() -> " + asyncImplName(f.Name) + "(" + joined + "));")
+		g.line("return new UniTask(() -> " + g.identName(asyncImplName(f.Name)) + "(" + joined + "));")
 	case "csharp":
-		g.line("return new UniTask(() => " + asyncImplName(f.Name) + "(" + joined + "));")
+		g.line("return new UniTask(() => " + g.identName(asyncImplName(f.Name)) + "(" + joined + "));")
 	}
 	g.indent--
 	g.line("}")
@@ -289,6 +318,9 @@ func (g *typedGen) block(stmts []Node) error {
 	for _, s := range stmts {
 		if err := g.stmt(s); err != nil {
 			return err
+		}
+		if g.target == "java" && endsWithExit([]Node{s}) {
+			break
 		}
 	}
 	g.indent--
@@ -316,18 +348,18 @@ func (g *typedGen) stmt(s Node) error {
 		}
 		switch g.target {
 		case "rust":
-			g.line("let mut " + n.Name + ": V = " + v + ";")
+			g.line("let mut " + g.identName(n.Name) + ": V = " + v + ";")
 		case "java":
 			if n.Global {
-				g.line("static Object " + n.Name + ";")
+				g.line("static Object " + g.identName(n.Name) + ";")
 			} else {
-				g.line("Object " + n.Name + " = " + v + ";")
+				g.line("Object " + g.identName(n.Name) + " = " + v + ";")
 			}
 		case "csharp":
 			if n.Global {
-				g.line("static object " + n.Name + ";")
+				g.line("static object " + g.identName(n.Name) + ";")
 			} else {
-				g.line("object " + n.Name + " = " + v + ";")
+				g.line("object " + g.identName(n.Name) + " = " + v + ";")
 			}
 		}
 	case *Assign:
@@ -340,7 +372,7 @@ func (g *typedGen) stmt(s Node) error {
 				// 💡 右辺を先に評価してから借りる（C.count = C.count + 1 対策）
 				g.line("{ let _uni_v = " + v + "; UNI_STATIC_" + id.Name + ".with(|c| *c.borrow_mut() = _uni_v); }")
 			} else {
-				g.line(id.Name + " = " + v + ";")
+				g.line(g.identName(id.Name) + " = " + v + ";")
 			}
 		} else if idx, ok := n.Target.(*Index); ok {
 			o, err := g.expr(idx.Obj)
@@ -409,11 +441,11 @@ func (g *typedGen) stmt(s Node) error {
 		}
 		switch g.target {
 		case "rust":
-			g.line("for " + n.Var + " in list(" + iter + ") {")
+			g.line("for " + g.identName(n.Var) + " in list(" + iter + ") {")
 		case "java":
-			g.line("for (Object " + n.Var + " : list(" + iter + ")) {")
+			g.line("for (Object " + g.identName(n.Var) + " : list(" + iter + ")) {")
 		case "csharp":
-			g.line("foreach (object " + n.Var + " in ListOf(" + iter + ")) {")
+			g.line("foreach (object " + g.identName(n.Var) + " in ListOf(" + iter + ")) {")
 		}
 		if err := g.block(n.Body); err != nil {
 			return err
@@ -462,7 +494,7 @@ func (g *typedGen) stmt(s Node) error {
 			g.line("Ok(_) => {}")
 			g.line("Err(_ex) => {")
 			g.indent++
-			g.line("let mut " + catchVar + ": V = V::Str(if let Some(x) = _ex.downcast_ref::<String>() { x.clone() } else if let Some(x) = _ex.downcast_ref::<&str>() { x.to_string() } else { String::new() });")
+			g.line("let mut " + g.identName(catchVar) + ": V = V::Str(if let Some(x) = _ex.downcast_ref::<String>() { x.clone() } else if let Some(x) = _ex.downcast_ref::<&str>() { x.to_string() } else { String::new() });")
 			for _, st := range n.Catch {
 				if err := g.stmt(st); err != nil {
 					return err
@@ -480,13 +512,15 @@ func (g *typedGen) stmt(s Node) error {
 				g.line("}")
 			}
 		case "java":
+			g.temp++
+			exName := "_ex" + strconv.Itoa(g.temp)
 			g.line("try {")
 			if err := g.block(n.Body); err != nil {
 				return err
 			}
-			g.line("} catch (RuntimeException _ex) {")
+			g.line("} catch (RuntimeException " + exName + ") {")
 			g.indent++
-			g.line("Object " + catchVar + " = _ex.getMessage();")
+			g.line("Object " + g.identName(catchVar) + " = " + exName + ".getMessage();")
 			g.indent--
 			if err := g.block(n.Catch); err != nil {
 				return err
@@ -499,13 +533,15 @@ func (g *typedGen) stmt(s Node) error {
 			}
 			g.line("}")
 		case "csharp":
+			g.temp++
+			exName := "_ex" + strconv.Itoa(g.temp)
 			g.line("try {")
 			if err := g.block(n.Body); err != nil {
 				return err
 			}
-			g.line("} catch (Exception _ex) {")
+			g.line("} catch (Exception " + exName + ") {")
 			g.indent++
-			g.line("object " + catchVar + " = _ex.Message;")
+			g.line("object " + g.identName(catchVar) + " = " + exName + ".Message;")
 			g.indent--
 			if err := g.block(n.Catch); err != nil {
 				return err
@@ -583,9 +619,9 @@ func (g *typedGen) expr(n Node) (string, error) {
 			if g.globals[x.Name] {
 				return "UNI_STATIC_" + x.Name + ".with(|c| c.borrow().clone())", nil
 			}
-			return x.Name + ".clone()", nil
+			return g.identName(x.Name) + ".clone()", nil
 		}
-		return x.Name, nil
+		return g.identName(x.Name), nil
 	case *List:
 		parts := []string{}
 		for _, e := range x.Elems {
@@ -658,6 +694,9 @@ func (g *typedGen) expr(n Node) (string, error) {
 				return "Neg(" + v + ")", nil
 			}
 		}
+		if g.target == "rust" {
+			return "V::Bool(!" + g.truthyWrap(v) + ")", nil
+		}
 		return "(!" + g.truthyWrap(v) + ")", nil
 	case *Binary:
 		l, err := g.expr(x.L)
@@ -669,6 +708,9 @@ func (g *typedGen) expr(n Node) (string, error) {
 			return "", err
 		}
 		if x.Op == "&&" || x.Op == "||" {
+			if g.target == "rust" {
+				return "V::Bool(" + g.truthyWrap(l) + " " + x.Op + " " + g.truthyWrap(r) + ")", nil
+			}
 			return "(" + g.truthyWrap(l) + " " + x.Op + " " + g.truthyWrap(r) + ")", nil
 		}
 		names := map[string][3]string{
@@ -772,7 +814,7 @@ func (g *typedGen) expr(n Node) (string, error) {
 				return "Push(" + joined + ")", nil
 			}
 		}
-		return x.Name + "(" + joined + ")", nil
+		return g.identName(x.Name) + "(" + joined + ")", nil
 	}
 	return "", fmt.Errorf("変換未対応の式です: %T", n)
 }
@@ -889,7 +931,7 @@ fn s(v: &V) -> String {
         V::Num(n) => if n.fract() == 0.0 { format!("{}", *n as i64) } else { format!("{}", n) },
         V::Str(x) => x.clone(),
         V::List(xs) => format!("[{}]", xs.borrow().iter().map(|e| s(e)).collect::<Vec<_>>().join(", ")),
-        V::Dict(m) => format!("{{{}}}", m.borrow().iter().filter(|(k, _)| !k.starts_with("_uni_priv_")).map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")),
+        V::Dict(m) => if m.borrow().contains_key("__uni_lambda") && m.borrow().contains_key("__uni_env") { "<lambda>".to_string() } else { format!("{{{}}}", m.borrow().iter().filter(|(k, _)| !k.starts_with("_uni_priv_")).map(|(k, e)| format!("{}: {}", k, s(e))).collect::<Vec<_>>().join(", ")) },
     }
 }
 fn num(v: &V) -> f64 { match v { V::Num(n) => *n, V::Str(x) => x.parse().unwrap_or(0.0), _ => 0.0 } }
@@ -924,7 +966,7 @@ public class Main {
         if (v == null) return "null";
         if (v instanceof Double) { double d = (Double) v; return d == Math.floor(d) ? String.valueOf((long) d) : String.valueOf(d); }
         if (v instanceof List) { List<?> xs = (List<?>) v; List<String> p = new ArrayList<>(); for (Object e : xs) p.add(s(e)); return "[" + String.join(", ", p) + "]"; }
-        if (v instanceof Map) { Map<?, ?> m = (Map<?, ?>) v; List<String> p = new ArrayList<>(); for (Map.Entry<?, ?> e : m.entrySet()) { if (!String.valueOf(e.getKey()).startsWith("_uni_priv_")) p.add(e.getKey() + ": " + s(e.getValue())); } return "{" + String.join(", ", p) + "}"; }
+        if (v instanceof Map) { Map<?, ?> m = (Map<?, ?>) v; if (m.containsKey("__uni_lambda") && m.containsKey("__uni_env")) return "<lambda>"; List<String> p = new ArrayList<>(); for (Map.Entry<?, ?> e : m.entrySet()) { if (!String.valueOf(e.getKey()).startsWith("_uni_priv_")) p.add(e.getKey() + ": " + s(e.getValue())); } return "{" + String.join(", ", p) + "}"; }
         return String.valueOf(v);
     }
     static double num(Object v) { return v instanceof Number ? ((Number) v).doubleValue() : Double.parseDouble(String.valueOf(v)); }
@@ -962,7 +1004,7 @@ class Program {
         if (v is double) { double d = (double)v; return d == Math.Floor(d) ? ((long)d).ToString() : d.ToString(); }
         if (v is bool) return ((bool)v) ? "true" : "false";
         if (v is List<object>) { var p = new List<string>(); foreach (var e in (List<object>)v) p.Add(S(e)); return "[" + string.Join(", ", p) + "]"; }
-        if (v is Dictionary<string, object>) { var p = new List<string>(); foreach (var kv in (Dictionary<string, object>)v) { if (!kv.Key.StartsWith("_uni_priv_")) p.Add(kv.Key + ": " + S(kv.Value)); } return "{" + string.Join(", ", p) + "}"; }
+        if (v is Dictionary<string, object>) { var m = (Dictionary<string, object>)v; if (m.ContainsKey("__uni_lambda") && m.ContainsKey("__uni_env")) return "<lambda>"; var p = new List<string>(); foreach (var kv in m) { if (!kv.Key.StartsWith("_uni_priv_")) p.Add(kv.Key + ": " + S(kv.Value)); } return "{" + string.Join(", ", p) + "}"; }
         return v.ToString();
     }
     static double Num(object v) { return v is double ? (double)v : double.Parse(S(v)); }

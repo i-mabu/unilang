@@ -17,6 +17,8 @@ pub struct FnDecl {
     pub visibility: String,
     pub param_types: Vec<String>,
     pub return_type: String,
+    // 💡 defining_class はメソッド内ラムダを lifting した関数の定義クラス名
+    pub defining_class: String,
 }
 
 impl FnDecl {
@@ -157,6 +159,20 @@ pub enum Node {
         name: String,
         args: Vec<Node>,
         type_args: Vec<String>,
+    },
+    // 💡 Lambda はインラインラムダ式（let 束縛以外でも一般の式値として使える）
+    Lambda {
+        name: String,
+        params: Vec<String>,
+        param_types: Vec<String>,
+        return_type: String,
+        body: Vec<Node>,
+        async_: bool,
+    },
+    // 💡 CallExpr は値（ラムダ等）の呼び出し f(args) / fs[0](args)
+    CallExpr {
+        fn_: Box<Node>,
+        args: Vec<Node>,
     },
 }
 

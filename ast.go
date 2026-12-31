@@ -47,6 +47,9 @@ type Fn struct {
 	ParamTypes []string
 	// 💡 ReturnType は fn f(x): int { ... } の戻り値型注釈（無ければ ""）
 	ReturnType string
+	// 💡 DefiningClass はメソッド内で定義されたラムダを lifting した関数の
+	// 定義クラス名（private 解決用、通常の関数は ""）
+	DefiningClass string
 }
 type Return struct{ Val Node }
 
@@ -155,6 +158,26 @@ type MethodCall struct {
 	TypeArgs []string
 }
 type Await struct{ Val Node }
+
+// 💡 Lambda はインラインラムダ式（let 束縛以外でも一般の式値として使える）。
+// クロージャ意味論は transformProgram が全ターゲット共通に lowering する:
+// キャプチャ変数は参照共有（箱）で、作成後の外側の代入もラムダ内の代入も
+// 互いに見える。for 変数は反復ごとに新しい束縛をキャプチャする。
+type Lambda struct {
+	// 💡 Name は fn fact(n) { ... } 形式の自己参照名（無ければ ""）
+	Name       string
+	Params     []string
+	ParamTypes []string
+	ReturnType string
+	Body       []Node
+	Async      bool
+}
+
+// 💡 CallExpr は値（ラムダ等）の呼び出し f(args) / fs[0](args) / (lambda(x) x)(1)
+type CallExpr struct {
+	Fn   Node
+	Args []Node
+}
 type Unary struct {
 	Op string
 	V  Node
@@ -187,3 +210,5 @@ func (*Throw) node()      {}
 func (*Try) node()        {}
 func (*Member) node()     {}
 func (*MethodCall) node() {}
+func (*Lambda) node()     {}
+func (*CallExpr) node()   {}

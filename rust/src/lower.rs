@@ -408,6 +408,7 @@ pub fn lower_classes(prog: &Program) -> Program {
                 visibility: m.visibility.clone(),
                 param_types: method_param_types,
                 return_type: m.return_type.clone(),
+                defining_class: m.defining_class.clone(),
             })));
         }
     }
@@ -506,13 +507,24 @@ pub fn lower_stmt_ctx(s: &Node, ctx: &LowerCtx) -> Node {
         Node::Fn(n) => Node::Fn(Rc::new(FnDecl {
             name: n.name.clone(),
             params: n.params.clone(),
-            body: lower_stmts_ctx(&n.body, ctx),
+            body: lower_stmts_ctx(
+                &n.body,
+                &if !n.defining_class.is_empty() {
+                    match ctx.classes.get(&n.defining_class) {
+                        Some(c) => ctx.with_defining(c),
+                        None => ctx.clone(),
+                    }
+                } else {
+                    ctx.clone()
+                },
+            ),
             async_: n.async_,
             type_params: n.type_params.clone(),
             static_: n.static_,
             visibility: n.visibility.clone(),
             param_types: n.param_types.clone(),
             return_type: n.return_type.clone(),
+            defining_class: n.defining_class.clone(),
         })),
         Node::Return { val } => Node::Return {
             val: val.as_ref().map(|v| Box::new(lower_expr_ctx(v, ctx))),
@@ -1022,6 +1034,10 @@ pub fn has_async(prog: &Program) -> bool {
                 let _ = walk_expr(val);
                 true
             }
+            Node::Lambda { body, async_, .. } => *async_ || walk_stmts(body),
+            Node::CallExpr { fn_, args } => {
+                walk_expr(fn_) || args.iter().any(walk_expr)
+            }
             Node::Binary { l, r, .. } => walk_expr(l) || walk_expr(r),
             Node::Unary { v, .. } => walk_expr(v),
             Node::Index { obj, idx } => walk_expr(obj) || walk_expr(idx),
@@ -1071,7 +1087,10 @@ pub fn has_async(prog: &Program) -> bool {
 // 💡 async 本体の末尾に到達不能な戻り値を足さないために使う
 pub fn ends_with_exit(stmts: &[Node]) -> bool {
     match stmts.last() {
-        Some(Node::Return { .. }) | Some(Node::Throw(_)) => true,
+        Some(Node::Return { .. })
+        | Some(Node::Throw(_))
+        | Some(Node::Break)
+        | Some(Node::Continue) => true,
         Some(Node::If { then, else_, .. }) => {
             !else_.is_empty() && ends_with_exit(then) && ends_with_exit(else_)
         }

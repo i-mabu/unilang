@@ -398,9 +398,15 @@ pub fn stringify(v: &Value) -> String {
 }
 
 fn stringify_map(map: &OrderedMap) -> String {
+    if map.vals.contains_key(crate::transform::LAMBDA_KEY)
+        && map.vals.contains_key(crate::transform::ENV_KEY)
+    {
+        return "<lambda>".to_string();
+    }
     let parts: Vec<String> = map
         .keys
         .iter()
+        .filter(|k| !k.starts_with("_uni_priv_"))
         .map(|k| {
             let v = map.vals.get(k).cloned().unwrap_or(Value::Null);
             format!("{}: {}", k, stringify(&v))
@@ -1029,24 +1035,37 @@ fn eval(env: &EnvRef, node: &Node) -> EvalResult<Value> {
             let idx = eval(env, idx)?;
             match obj {
                 Value::List(list) => {
-                    let i = index_of(&idx)?;
-                    match list.borrow().get(i).cloned() {
-                        Some(v) => Ok(v),
-                        None => Err(EvalError::msg(format!("添字が範囲外です: {}", i))),
+                    if let Value::Num(n) = idx {
+                        let i = n as i64;
+                        if i >= 0 {
+                            if let Some(v) = list.borrow().get(i as usize).cloned() {
+                                return Ok(v);
+                            }
+                        }
                     }
+                    Ok(Value::Null)
                 }
                 Value::Str(s) => {
-                    let i = index_of(&idx)?;
-                    match s.chars().nth(i) {
-                        Some(c) => Ok(Value::Str(c.to_string())),
-                        None => Err(EvalError::msg(format!("添字が範囲外です: {}", i))),
+                    if let Value::Num(n) = idx {
+                        let i = n as i64;
+                        if i >= 0 {
+                            if let Some(c) = s.chars().nth(i as usize) {
+                                return Ok(Value::Str(c.to_string()));
+                            }
+                        }
                     }
+                    Ok(Value::Null)
                 }
                 Value::Map(map) => Ok(map
                     .borrow()
                     .get_cloned(&stringify(&idx))
                     .unwrap_or(Value::Null)),
-                _ => Err(EvalError::msg("添字参照できない値です")),
+                Value::Instance(inst) => Ok(inst
+                    .fields
+                    .borrow()
+                    .get_cloned(&stringify(&idx))
+                    .unwrap_or(Value::Null)),
+                _ => Ok(Value::Null),
             }
         }
         Node::Unary { op, v } => {
@@ -1105,10 +1124,7 @@ fn eval(env: &EnvRef, node: &Node) -> EvalResult<Value> {
                     Ok(Value::Null)
                 }
                 Value::Map(map) => Ok(map.borrow().get_cloned(name).unwrap_or(Value::Null)),
-                _ => Err(EvalError::msg(format!(
-                    "メンバー参照できない値です: {}",
-                    name
-                ))),
+                _ => Ok(Value::Null),
             }
         }
         Node::MethodCall {
@@ -1296,6 +1312,35 @@ fn call(env: &EnvRef, name: &str, arg_nodes: &[Node], type_args: &[String]) -> E
             out.push(item);
             return Ok(Value::List(Rc::new(RefCell::new(out))));
         }
+        "uniCheckType" => {
+            if args.len() >= 2 {
+                let want = stringify(&args[1]);
+                let allowed = if args.len() >= 3 {
+                    stringify(&args[2])
+                } else {
+                    String::new()
+                };
+                let (base, _) = crate::typecheck::type_base_args(
+                    &crate::typecheck::normalize_type(&want),
+                );
+                match base.as_str() {
+                    "" | "unknown" | "any" | "int" | "float" | "string" | "bool" | "null"
+                    | "void" | "list" | "dict" => {}
+                    _ => {
+                        if allowed.is_empty() {
+                            return Ok(args[0].clone());
+                        }
+                    }
+                }
+                crate::runtimecheck::check_value_type(
+                    &args[0],
+                    &want,
+                    &classes_map(env),
+                    &HashSet::new(),
+                )?;
+                return Ok(args[0].clone());
+            }
+        }
         _ => {}
     }
     if let Some(cls) = lookup_class(env, name) {
@@ -1389,6 +1434,15 @@ fn call(env: &EnvRef, name: &str, arg_nodes: &[Node], type_args: &[String]) -> E
     let is_async = decl.async_;
     let run = move || -> EvalResult<Value> {
         let child = child_env(&caller);
+        if !decl.defining_class.is_empty() {
+            let cls = caller
+                .borrow()
+                .classes
+                .borrow()
+                .get(&decl.defining_class)
+                .cloned();
+            child.borrow_mut().caller_class = cls;
+        }
         child.borrow_mut().type_bindings = bindings.clone();
         if !decl.return_type.is_empty() {
             child.borrow_mut().return_type =
@@ -1972,13 +2026,83 @@ fn call_static_from(
 
 // 📌 プログラム実行（出力・環境・エラー文字列を返す）
 pub fn run_program(prog: &Program) -> (String, Env, Option<String>) {
+    let (transformed, info) = match crate::transform::transform_program(prog) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let env = Env::new();
+            return (String::new(), env, Some(e));
+        }
+    };
     let env: EnvRef = Rc::new(RefCell::new(Env::new()));
-    let error = match exec(&env, &prog.stmts) {
+    let error = match exec(&env, &transformed.stmts) {
         Ok(Flow::Throw(v)) => Some(format!("未捕捉の例外: {}", stringify(&v))),
         Ok(_) => None,
         Err(e) => Some(e.to_string()),
     };
     let out = env.borrow().out.borrow().clone();
+    // 💡 形式変換へ箱・一時変数・ラムダ内部表現を漏らさない
+    {
+        let mut e = env.borrow_mut();
+        for name in &info.temp_names {
+            e.vars.remove(name);
+        }
+        for name in &info.boxed_top {
+            if let Some(Value::Map(map)) = e.vars.get(name).cloned() {
+                let v = map
+                    .borrow()
+                    .get_cloned(crate::transform::BOX_KEY)
+                    .unwrap_or(Value::Null);
+                e.vars.insert(name.clone(), v);
+            }
+        }
+        let mut order: Vec<String> = Vec::new();
+        for name in e.order.clone() {
+            if let Some(v) = e.vars.get(&name).cloned() {
+                e.vars.insert(name.clone(), sanitize_env_value(&v));
+                order.push(name);
+            }
+        }
+        e.order = order;
+    }
     let env = env.borrow().clone();
     (out, env, error)
+}
+
+// 💡 sanitize_env_value はラムダ辞書を表示用文字列へ置き換えた複製を返す
+fn sanitize_env_value(v: &Value) -> Value {
+    match v {
+        Value::Map(map) => {
+            let map = map.borrow();
+            if map.vals.contains_key(crate::transform::LAMBDA_KEY)
+                && map.vals.contains_key(crate::transform::ENV_KEY)
+            {
+                return Value::Str("<lambda>".to_string());
+            }
+            let mut out = OrderedMap::new();
+            out.keys = map.keys.clone();
+            for k in &map.keys {
+                let val = map.vals.get(k).cloned().unwrap_or(Value::Null);
+                out.vals.insert(k.clone(), sanitize_env_value(&val));
+            }
+            Value::Map(Rc::new(RefCell::new(out)))
+        }
+        Value::List(list) => Value::List(Rc::new(RefCell::new(
+            list.borrow().iter().map(sanitize_env_value).collect(),
+        ))),
+        Value::Instance(inst) => {
+            let cp = Rc::new(Instance {
+                class: inst.class.clone(),
+                fields: Rc::new(RefCell::new(OrderedMap::new())),
+                privates: inst.privates.clone(),
+                type_args: RefCell::new(inst.type_args.borrow().clone()),
+            });
+            if let Value::Map(fields) =
+                sanitize_env_value(&Value::Map(inst.fields.clone()))
+            {
+                *cp.fields.borrow_mut() = fields.borrow().clone();
+            }
+            Value::Instance(cp)
+        }
+        _ => v.clone(),
+    }
 }

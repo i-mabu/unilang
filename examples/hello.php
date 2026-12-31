@@ -2,6 +2,8 @@
 function uni_str($v) {
     if ($v === null) { return "null"; }
     if (is_bool($v)) { return $v ? "true" : "false"; }
+    if ($v instanceof ArrayObject) { $v = $v->getArrayCopy(); }
+    if (is_array($v) && isset($v["__uni_lambda"]) && isset($v["__uni_env"])) { return "<lambda>"; }
     if (is_array($v)) {
         $parts = [];
         foreach ($v as $k => $x) { $parts[] = is_int($k) ? uni_str($x) : $k . ": " . uni_str($x); }

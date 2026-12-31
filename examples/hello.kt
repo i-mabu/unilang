@@ -5,7 +5,7 @@ fun uniStr(v: Any?): String {
         is Double -> if (v == Math.floor(v)) v.toLong().toString() else v.toString()
         is String -> v
         is List<*> -> "[" + v.joinToString(", ") { uniStr(it) } + "]"
-        is Map<*, *> -> "{" + v.entries.filter { !it.key.toString().startsWith("_uni_priv_") }.joinToString(", ") { it.key.toString() + ": " + uniStr(it.value) } + "}"
+        is Map<*, *> -> if (v.containsKey("__uni_lambda") && v.containsKey("__uni_env")) "<lambda>" else "{" + v.entries.filter { !it.key.toString().startsWith("_uni_priv_") }.joinToString(", ") { it.key.toString() + ": " + uniStr(it.value) } + "}"
         else -> v.toString()
     }
 }

@@ -111,6 +111,19 @@ impl Parser {
     // 💡 文を1つ読む
     fn stmt(&mut self) -> Result<Node, String> {
         let t = self.peek();
+        // 💡 ラムダ式文（fn(x) => ... / async lambda(x) ...）は式文として読む
+        let tok_at = |i: usize| -> String {
+            self.toks.get(i).map(|x| x.text.clone()).unwrap_or_default()
+        };
+        if t.text == "lambda"
+            || (t.text == "fn" && tok_at(self.pos + 1) == "(")
+            || (t.text == "async"
+                && (tok_at(self.pos + 1) == "lambda"
+                    || (tok_at(self.pos + 1) == "fn" && tok_at(self.pos + 2) == "(")))
+        {
+            let e = self.expr()?;
+            return Ok(Node::ExprStmt { val: Box::new(e) });
+        }
         match t.text.as_str() {
             "let" => {
                 self.next();
@@ -120,9 +133,6 @@ impl Parser {
                 }
                 let typ = self.opt_type_annot()?;
                 self.expect("=")?;
-                if self.peek().text == "lambda" || self.peek().text == "fn" {
-                    return self.lambda_decl(name.text);
-                }
                 let v = self.expr()?;
                 Ok(Node::Let {
                     name: name.text,
@@ -395,6 +405,14 @@ impl Parser {
     fn postfix(&mut self) -> Result<Node, String> {
         let mut e = self.primary()?;
         loop {
+            if self.accept("(") {
+                let args = self.call_args()?;
+                e = Node::CallExpr {
+                    fn_: Box::new(e),
+                    args,
+                };
+                continue;
+            }
             if self.accept("[") {
                 let idx = self.expr()?;
                 self.expect("]")?;
@@ -449,6 +467,20 @@ impl Parser {
             "num" => Ok(Node::Num(t.num)),
             "str" => Ok(Node::Str(t.text)),
             "kw" => match t.text.as_str() {
+                "lambda" | "fn" => {
+                    self.pos -= 1;
+                    self.lambda_expr(false)
+                }
+                "async" => {
+                    if self.peek().text == "lambda" || self.peek().text == "fn" {
+                        self.lambda_expr(true)
+                    } else {
+                        Err(format!(
+                            "{}行目: async の後には lambda / fn が必要です",
+                            t.line
+                        ))
+                    }
+                }
                 "true" => Ok(Node::Bool(true)),
                 "false" => Ok(Node::Bool(false)),
                 "null" => Ok(Node::Null),
@@ -682,6 +714,7 @@ impl Parser {
             visibility: mods.visibility,
             param_types,
             return_type: ret_type,
+            defining_class: String::new(),
         })
     }
 
@@ -796,6 +829,7 @@ impl Parser {
                 // 💡 ブロックなしは次の case/default/} まで文を並べる
                 while self.peek().text != "}"
                     && self.peek().text != "case"
+                    && self.peek().text != "when"
                     && self.peek().text != "default"
                     && self.peek().kind != "eof"
                 {
@@ -820,25 +854,26 @@ impl Parser {
                     if self.accept(";") {
                         continue;
                     }
-                    if self.peek().text == "break" {
-                        self.next();
-                        self.accept(";");
-                        break;
-                    }
                     let st = self.stmt()?;
                     a.body.push(st);
                 }
             }
-            // 💡 末尾 break は switch 脱出として落とす
-            if matches!(a.body.last(), Some(Node::Break)) {
-                a.body.pop();
-            }
+            // 💡 arm 内の break は switch ではなく外側ループを抜ける
             arms.push(a);
         }
         let mut chain: Vec<Node> = Vec::new();
+        let mut seen_default = false;
+        for a in arms.iter() {
+            if a.def {
+                if seen_default {
+                    return Err("switch の default が重複しています".to_string());
+                }
+                seen_default = true;
+                chain = a.body.clone();
+            }
+        }
         for a in arms.into_iter().rev() {
             if a.def {
-                chain = a.body;
                 continue;
             }
             let mut cond: Option<Node> = None;
@@ -878,10 +913,14 @@ impl Parser {
         })
     }
 
-    // 💡 lambda_decl は let f = lambda(x) 式 / let f = fn(x) => 式 /
-    // let f = lambda(x) { ... } を名前付き関数宣言へ展開する。
-    fn lambda_decl(&mut self, name: String) -> Result<Node, String> {
-        self.next(); // lambda / fn
+    // 💡 lambda_expr は lambda(x) 式 / fn(x) => 式 / lambda(x) { ... } /
+    // fn fact(n) { ... }（自己参照名付き）/ async lambda(x) 式 を読む。
+    fn lambda_expr(&mut self, async_: bool) -> Result<Node, String> {
+        let kw = self.next(); // lambda / fn
+        let mut name = String::new();
+        if kw.text == "fn" && self.peek().kind == "ident" {
+            name = self.next().text;
+        }
         self.expect("(")?;
         let mut params: Vec<String> = Vec::new();
         let mut param_types: Vec<String> = Vec::new();
@@ -900,7 +939,7 @@ impl Parser {
                 self.expect(",")?;
             }
         }
-        let ret_type = self.opt_type_annot()?;
+        let return_type = self.opt_type_annot()?;
         self.accept("=>");
         let body: Vec<Node> = if self.peek().text == "{" {
             self.block()?
@@ -908,14 +947,14 @@ impl Parser {
             let v = self.expr()?;
             vec![Node::Return { val: Some(Box::new(v)) }]
         };
-        Ok(Node::Fn(Rc::new(FnDecl {
+        Ok(Node::Lambda {
             name,
             params,
             param_types,
-            return_type: ret_type,
+            return_type,
             body,
-            ..Default::default()
-        })))
+            async_,
+        })
     }
 }
 

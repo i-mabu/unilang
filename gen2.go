@@ -20,11 +20,6 @@ func (g *gen2) line(s string) {
 }
 
 func generateGen2(prog *Program, target string, info *typedInfo) (string, error) {
-	if target == "c" {
-		if err := checkTryBody(prog, target); err != nil {
-			return "", err
-		}
-	}
 	classes := effectiveClasses(prog)
 	async := hasAsync(prog)
 	prog = lowerClasses(prog)
@@ -284,10 +279,12 @@ func (g *gen2) fn(f *Fn) error {
 			return err
 		}
 	}
-	if !endsWithReturn(f.Body) {
+	if !endsWithExit(f.Body) {
 		switch g.target {
-		case "kotlin", "swift":
+		case "kotlin":
 			g.line("return null")
+		case "swift":
+			g.line("return nil")
 		case "c", "cpp":
 			g.line("return vnull();")
 		}

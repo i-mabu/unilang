@@ -27,7 +27,7 @@ func (info *typedInfo) estimateExprType(n Node, vars map[string]string, typePara
 		for _, e := range x.Elems {
 			elem = unifyType(elem, info.estimateExprType(e, vars, typeParams))
 		}
-		if elem == "" || elem == "unknown" {
+		if elem == "" || elem == "unknown" || elem == "null" {
 			return "list"
 		}
 		return "list<" + elem + ">"
@@ -36,7 +36,7 @@ func (info *typedInfo) estimateExprType(n Node, vars map[string]string, typePara
 		for _, v := range x.Vals {
 			elem = unifyType(elem, info.estimateExprType(v, vars, typeParams))
 		}
-		if elem == "" || elem == "unknown" {
+		if elem == "" || elem == "unknown" || elem == "null" {
 			return "dict"
 		}
 		return "dict<string," + elem + ">"
@@ -310,7 +310,7 @@ func (info *typedInfo) guaranteedExprType(n Node, gvars map[string]guaranteedTyp
 			elem = unifyType(elem, g.typ)
 			mergeDeps(deps, g.deps)
 		}
-		if elem == "" {
+		if elem == "" || elem == "null" {
 			return guaranteedType{typ: "list", deps: deps}, true
 		}
 		if elem == "unknown" {
@@ -328,7 +328,7 @@ func (info *typedInfo) guaranteedExprType(n Node, gvars map[string]guaranteedTyp
 			elem = unifyType(elem, g.typ)
 			mergeDeps(deps, g.deps)
 		}
-		if elem == "" {
+		if elem == "" || elem == "null" {
 			return guaranteedType{typ: "dict", deps: deps}, true
 		}
 		if elem == "unknown" {
@@ -849,6 +849,7 @@ func (t *checkTransform) fnNode(fn *Fn, qual string, cls *Class) Node {
 		Async: fn.Async, TypeParams: append([]string{}, fn.TypeParams...),
 		Static: fn.Static, Visibility: fn.Visibility,
 		ParamTypes: append([]string{}, fn.ParamTypes...), ReturnType: fn.ReturnType,
+		DefiningClass: fn.DefiningClass,
 	}
 }
 
@@ -872,6 +873,24 @@ func (t *checkTransform) classNode(cls *Class) Node {
 		out.StaticFields = append(out.StaticFields, &StaticField{
 			Name: f.Name, Val: val, Visibility: f.Visibility, Type: f.Type,
 		})
+	}
+	for _, f := range cls.Fields {
+		nf := &InstanceField{Name: f.Name, Visibility: f.Visibility, Type: f.Type}
+		if f.Val != nil {
+			child := t.cloneState()
+			child.qual = cls.Name
+			child.cls = cls
+			child.typeParams = typeParamSet(cls.TypeParams)
+			child.vars["this"] = cls.Name
+			estimate := t.info.estimateExprType(f.Val, child.vars, child.typeParams)
+			val := child.expr(f.Val)
+			if f.Type != "" {
+				val = child.wrap(val, f.Type, estimate)
+			}
+			t.hasChecks = t.hasChecks || child.hasChecks
+			nf.Val = val
+		}
+		out.Fields = append(out.Fields, nf)
 	}
 	for _, m := range cls.Methods {
 		node := t.fnNode(m, cls.Name+"."+m.Name, cls)

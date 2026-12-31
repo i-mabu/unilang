@@ -6,7 +6,7 @@ class Program {
         if (v is double) { double d = (double)v; return d == Math.Floor(d) ? ((long)d).ToString() : d.ToString(); }
         if (v is bool) return ((bool)v) ? "true" : "false";
         if (v is List<object>) { var p = new List<string>(); foreach (var e in (List<object>)v) p.Add(S(e)); return "[" + string.Join(", ", p) + "]"; }
-        if (v is Dictionary<string, object>) { var p = new List<string>(); foreach (var kv in (Dictionary<string, object>)v) { if (!kv.Key.StartsWith("_uni_priv_")) p.Add(kv.Key + ": " + S(kv.Value)); } return "{" + string.Join(", ", p) + "}"; }
+        if (v is Dictionary<string, object>) { var m = (Dictionary<string, object>)v; if (m.ContainsKey("__uni_lambda") && m.ContainsKey("__uni_env")) return "<lambda>"; var p = new List<string>(); foreach (var kv in m) { if (!kv.Key.StartsWith("_uni_priv_")) p.Add(kv.Key + ": " + S(kv.Value)); } return "{" + string.Join(", ", p) + "}"; }
         return v.ToString();
     }
     static double Num(object v) { return v is double ? (double)v : double.Parse(S(v)); }

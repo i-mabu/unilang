@@ -196,9 +196,10 @@ impl Gen2 {
         for s in &f.body {
             self.stmt(s)?;
         }
-        if !lower::ends_with_return(&f.body) {
+        if !lower::ends_with_exit(&f.body) {
             match self.target.as_str() {
-                "kotlin" | "swift" => self.line("return null"),
+                "kotlin" => self.line("return null"),
+                "swift" => self.line("return nil"),
                 "c" | "cpp" => self.line("return vnull();"),
                 _ => {}
             }
@@ -840,9 +841,6 @@ pub fn generate_gen2(
     target: &str,
     _info: Option<&crate::genruntime::TypedInfo>,
 ) -> Result<String, String> {
-    if target == "c" {
-        lower::check_try_body(prog, target)?;
-    }
     let classes = lower::effective_classes(prog);
     let async_ = lower::has_async(prog);
     let prog = lower::lower_classes(prog);
@@ -1007,6 +1005,8 @@ fn node_type_name(n: &Node) -> &'static str {
         Node::Try { .. } => "*main.Try",
         Node::Member { .. } => "*main.Member",
         Node::MethodCall { .. } => "*main.MethodCall",
+        Node::Lambda { .. } => "*main.Lambda",
+        Node::CallExpr { .. } => "*main.CallExpr",
     }
 }
 

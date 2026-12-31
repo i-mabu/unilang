@@ -33,6 +33,11 @@ func uniStr(v any) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case map[string]any:
+		if _, isLambda := x["__uni_lambda"]; isLambda {
+			if _, hasEnv := x["__uni_env"]; hasEnv {
+				return "<lambda>"
+			}
+		}
 		keys := make([]string, 0, len(x))
 		for k := range x {
 			if !strings.HasPrefix(k, "_uni_priv_") {
@@ -321,6 +326,7 @@ func main2() chan any {
     _ch := make(chan any, 1)
     go func() { _ch <- func() any {
             var a any = uniAwait(fetch(21.0))
+            _ = a
             uniPrint(a)
             return uniAdd(a, 1.0)
     }() }()

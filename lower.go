@@ -434,10 +434,15 @@ func lowerStmtCtx(s Node, ctx lowerCtx) Node {
 	case *For:
 		return &For{n.Var, lowerExprCtx(n.Iter, ctx), lowerStmtsCtx(n.Body, ctx)}
 	case *Fn:
+		fnCtx := ctx
+		if n.DefiningClass != "" && ctx.classes != nil {
+			fnCtx.defining = ctx.classes[n.DefiningClass]
+		}
 		return &Fn{
-			Name: n.Name, Params: n.Params, Body: lowerStmtsCtx(n.Body, ctx),
+			Name: n.Name, Params: n.Params, Body: lowerStmtsCtx(n.Body, fnCtx),
 			Async: n.Async, TypeParams: n.TypeParams, Static: n.Static,
 			Visibility: n.Visibility, ParamTypes: n.ParamTypes, ReturnType: n.ReturnType,
+			DefiningClass: n.DefiningClass,
 		}
 	case *Return:
 		return &Return{lowerExprCtx(n.Val, ctx)}
@@ -661,6 +666,7 @@ func rewriteSuperClasses(classes []*Class, byName map[string]*Class) []*Class {
 				Name: m.Name, Params: m.Params, Body: m.Body, Async: m.Async,
 				TypeParams: m.TypeParams, Static: m.Static, Visibility: m.Visibility,
 				ParamTypes: m.ParamTypes, ReturnType: m.ReturnType,
+				DefiningClass: m.DefiningClass,
 			})
 		}
 		out[i] = cp
@@ -820,6 +826,16 @@ func hasAsync(prog *Program) bool {
 		case *Await:
 			found = true
 			walkExpr(x.Val)
+		case *Lambda:
+			if x.Async {
+				found = true
+			}
+			walkStmts(x.Body)
+		case *CallExpr:
+			walkExpr(x.Fn)
+			for _, a := range x.Args {
+				walkExpr(a)
+			}
 		case *Binary:
 			walkExpr(x.L)
 			walkExpr(x.R)
@@ -911,7 +927,7 @@ func endsWithExit(stmts []Node) bool {
 		return false
 	}
 	switch n := stmts[len(stmts)-1].(type) {
-	case *Return, *Throw:
+	case *Return, *Throw, *Break, *Continue:
 		return true
 	case *If:
 		return len(n.Else) > 0 && endsWithExit(n.Then) && endsWithExit(n.Else)

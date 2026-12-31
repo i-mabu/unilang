@@ -38,7 +38,7 @@ impl TypedInfo {
                 for e in elems {
                     elem = unify_type(&elem, &self.estimate_expr_type(e, vars, type_params));
                 }
-                if elem.is_empty() || elem == "unknown" {
+                if elem.is_empty() || elem == "unknown" || elem == "null" {
                     "list".to_string()
                 } else {
                     format!("list<{}>", elem)
@@ -49,7 +49,7 @@ impl TypedInfo {
                 for v in vals {
                     elem = unify_type(&elem, &self.estimate_expr_type(v, vars, type_params));
                 }
-                if elem.is_empty() || elem == "unknown" {
+                if elem.is_empty() || elem == "unknown" || elem == "null" {
                     "dict".to_string()
                 } else {
                     format!("dict<string,{}>", elem)
@@ -395,7 +395,7 @@ impl TypedInfo {
                     elem = unify_type(&elem, &g.typ);
                     merge_deps(&mut deps, &g.deps);
                 }
-                if elem.is_empty() {
+                if elem.is_empty() || elem == "null" {
                     return Some(GuaranteedType {
                         typ: "list".to_string(),
                         deps,
@@ -417,7 +417,7 @@ impl TypedInfo {
                     elem = unify_type(&elem, &g.typ);
                     merge_deps(&mut deps, &g.deps);
                 }
-                if elem.is_empty() {
+                if elem.is_empty() || elem == "null" {
                     return Some(GuaranteedType {
                         typ: "dict".to_string(),
                         deps,
@@ -1245,11 +1245,12 @@ impl CheckTransform {
             visibility: f.visibility.clone(),
             param_types: f.param_types.clone(),
             return_type: f.return_type.clone(),
+            defining_class: f.defining_class.clone(),
         }))
     }
 
     fn class_node(&mut self, info: &mut TypedInfo, cls: &Rc<ClassDecl>) -> Node {
-        // 💡 Go版と同じく宣言フィールドは引き継がない（init 代入で生成される）
+        // 💡 宣言フィールドも引き継ぐ（フィールド保持ラムダ等の生成に必要）
         let mut out = ClassDecl {
             name: cls.name.clone(),
             methods: Vec::new(),
@@ -1280,6 +1281,32 @@ impl CheckTransform {
             let _ = estimate;
             self.has_checks = self.has_checks || child.has_checks;
             out.static_fields.push(Rc::new(StaticField {
+                name: f.name.clone(),
+                val,
+                visibility: f.visibility.clone(),
+                type_: f.type_.clone(),
+            }));
+        }
+        for f in &cls.fields {
+            let val = match &f.val {
+                Some(v) => {
+                    let mut child = self.clone();
+                    child.qual = cls.name.clone();
+                    child.cls = Some(cls.clone());
+                    child.type_params = type_param_set(&cls.type_params);
+                    child.vars.insert("this".to_string(), cls.name.clone());
+                    let estimate =
+                        info.estimate_expr_type(v, &child.vars, &child.type_params);
+                    let mut val = child.expr(info, v);
+                    if !f.type_.is_empty() {
+                        val = child.wrap(info, val, &f.type_.clone(), &estimate);
+                    }
+                    self.has_checks = self.has_checks || child.has_checks;
+                    Some(Box::new(val))
+                }
+                None => None,
+            };
+            out.fields.push(Rc::new(InstanceField {
                 name: f.name.clone(),
                 val,
                 visibility: f.visibility.clone(),

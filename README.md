@@ -104,8 +104,9 @@ source and every conversion result.
   explicit error on the nine lowering targets). Generics are checked
   statically and also at runtime against the supplied type arguments;
   statically typed targets emit natural typed code with runtime checks.
-  Inline lambdas as general values are not supported (let-bound only);
-  `break` inside a switch arm does not exit an enclosing loop.
+  Inline lambdas are general values with closure semantics on all
+  13 targets; `break` inside a switch arm exits an enclosing loop,
+  and `finally` runs across `return` / `break` / `continue` / throw.
 - Static/private/multiple-inheritance classes and declared instance
   fields (`let` / `private let` in a class body) generate for all 13
   targets. Native-class targets (Python/JavaScript/TypeScript/Ruby/PHP)
