@@ -14,9 +14,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
-          go-version: "1.23"
+          # 💡 配布バイナリは最新安定版（1.27系）の最新パッチでビルドする
+          go-version: "1.27"
+          check-latest: true
+          cache: false
       - name: Check version matches tag
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -27,7 +30,7 @@ jobs:
       - name: Test
         run: |
           go vet .
-          go test .
+          go test . -count=1
       - name: Build binaries
         env:
           CGO_ENABLED: "0"
@@ -46,6 +49,10 @@ jobs:
             /^## \[/ {flag=0}
             flag {print}
           ' CHANGELOG.md > /tmp/changelog-section.md
+          if ! grep -q '[^[:space:]]' /tmp/changelog-section.md; then
+            echo "CHANGELOG.md に $GITHUB_REF_NAME の節がありません"
+            exit 1
+          fi
           {
             echo "🌐 **UniLang ${GITHUB_REF_NAME}**"
             echo ""

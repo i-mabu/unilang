@@ -1,0 +1,27 @@
+# 📌 依存更新はPRで提案し、CIが通ったものだけ取り込む
+version: 2
+updates:
+  # 💡 Go modules（現在は外部依存なし。追加された場合に備える）
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  # 💡 Actionsも同じくminor/patchをまとめ、majorは分ける
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch

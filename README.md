@@ -5,7 +5,17 @@ UniLang（Universal + Language）は、1つのソース（`.uni`）をそのま�
 作った静的リンクの単一バイナリで動き、UniLang自体の実行にPythonや
 Node.jsなどの実行系は要りません。
 
-[English README](README.en.md)
+[English README](README.en.md)（日本語版が正本です）
+
+[![CI](https://github.com/i-mabu/unilang/actions/workflows/ci.yml/badge.svg)](https://github.com/i-mabu/unilang/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/i-mabu/unilang)](https://github.com/i-mabu/unilang/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+現行の公開版は **v0.1.0** です。`main` 側の未リリース変更（言語生成13種・
+クラス／継承・例外・ジェネリクス・非同期・逆変換の拡大）は次版
+**v0.2.0** として提案中で、内容は [CHANGELOG.md](CHANGELOG.md) の
+[Unreleased] 節と
+[リリースノート下書き](docs/release-notes-v0.2.0-draft.md) にまとめています。
 
 ## 機能
 
@@ -30,7 +40,7 @@ Node.jsなどの実行系は要りません。
 プラットフォーム向けバイナリを入手し、`PATH`の通った場所へ置いてください。
 必要に応じて `SHA256SUMS` で照合できます。
 
-ソースからビルドする場合（Go 1.23以降）:
+ソースからビルドする場合（Go 1.26以降、推奨は最新安定版の1.27系。外部依存はありません）:
 
 ```sh
 CGO_ENABLED=0 go build -o unilang .
@@ -83,6 +93,21 @@ print(total(scores))
 
 設計と段階計画は [docs/design.md](docs/design.md) を参照してください。
 
+## 開発
+
+```sh
+gofmt -l *.go
+go vet .
+go test . -count=1
+CGO_ENABLED=0 go build -o unilang .
+```
+
+CI では Go 1.26／1.27 の両方で上記確認と、Linux（amd64／arm64）・
+Windows（amd64）・macOS（arm64）向けクロスビルドを行います。
+貢献方法は [CONTRIBUTING.md](CONTRIBUTING.md)、脆弱性の報告は
+[SECURITY.md](SECURITY.md) を参照してください。ドキュメントは
+日本語版が正本で、英語 README はそれへ追随させます。
+
 ## リポジトリ構成
 
 - `*.go`（ルート）: 字句解析・構文解析・インタプリタ・各ターゲット生成・
@@ -90,8 +115,13 @@ print(total(scores))
   単一パッケージ構成です
 - `examples/`: サンプルソース（`.uni`）と全変換例
 - `docs/design.md`: 設計書と段階計画（日本語が正本）
+- `docs/release-notes-v0.2.0-draft.md`: 次版リリースノート下書きと
+  リリース手順・承認待ち事項
 - `README.md`: 日本語README（正本）／ `README.en.md`: 英語README
-- `CHANGELOG.md`: 変更履歴（Keep a Changelog形式）
+- `CHANGELOG.md`: 変更履歴（日本語正本、Keep a Changelog形式）
+- `CONTRIBUTING.md`／`SECURITY.md`: 貢献方法と脆弱性報告（日本語正本）
+- `.github/workflows/`: CI（`ci.yml`）とタグ起点のリリース
+  （`release.yml`）。依存更新は `.github/dependabot.yml` で週次提案
 
 ## ライセンス
 
