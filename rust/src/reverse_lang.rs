@@ -290,7 +290,10 @@ fn rewrite_uni_add(s: &str, name: &str) -> String {
 fn rename_uni_calls(s: &str, pairs: &[(&str, &str)]) -> String {
     let mut s = s.to_string();
     for (from, to) in pairs {
-        let re = Regex::new(&format!(r"\b{}\(", from)).unwrap();
+        if !s.contains(from) {
+            continue;
+        }
+        let re = re_cached(&format!(r"\b{}\(", from));
         s = replace_outside_strings(&s, &re, &format!("{}(", to));
     }
     s
@@ -302,7 +305,8 @@ fn strip_python_uni_helpers(src: &str) -> String {
     if !src.contains("def uni_str(") {
         return src.to_string();
     }
-    let def_re = Regex::new(r"^def uni_(?:str|print|len|add)\(").unwrap();
+    static_re!(py_uni_def_re, r"^def uni_(?:str|print|len|add)\(");
+    let def_re = py_uni_def_re();
     let mut out: Vec<String> = Vec::new();
     let mut skipping = false;
     for line in src.split('\n') {
@@ -317,12 +321,16 @@ fn strip_python_uni_helpers(src: &str) -> String {
             }
             skipping = false;
         }
-        let line = rewrite_uni_add(line, "uni_add");
-        let line = rename_uni_calls(
-            &line,
-            &[("uni_print", "print"), ("uni_str", "str"), ("uni_len", "len")],
-        );
-        out.push(line);
+        if line.contains("uni_") {
+            let line = rewrite_uni_add(line, "uni_add");
+            let line = rename_uni_calls(
+                &line,
+                &[("uni_print", "print"), ("uni_str", "str"), ("uni_len", "len")],
+            );
+            out.push(line);
+        } else {
+            out.push(line.to_string());
+        }
     }
     out.join("\n")
 }
@@ -333,7 +341,8 @@ fn strip_js_uni_helpers(src: &str) -> String {
     if !src.contains("function uniStr(") {
         return src.to_string();
     }
-    let def_re = Regex::new(r"^function uni(?:Str|Print|Len|Add)\(").unwrap();
+    static_re!(js_uni_def_re, r"^function uni(?:Str|Print|Len|Add)\(");
+    let def_re = js_uni_def_re();
     let mut out: Vec<String> = Vec::new();
     let mut skip_depth: i64 = -1;
     for line in src.split('\n') {
@@ -352,12 +361,16 @@ fn strip_js_uni_helpers(src: &str) -> String {
             }
             continue;
         }
-        let line = rewrite_uni_add(line, "uniAdd");
-        let line = rename_uni_calls(
-            &line,
-            &[("uniPrint", "print"), ("uniStr", "str"), ("uniLen", "len")],
-        );
-        out.push(line);
+        if line.contains("uni") {
+            let line = rewrite_uni_add(line, "uniAdd");
+            let line = rename_uni_calls(
+                &line,
+                &[("uniPrint", "print"), ("uniStr", "str"), ("uniLen", "len")],
+            );
+            out.push(line);
+        } else {
+            out.push(line.to_string());
+        }
     }
     out.join("\n")
 }

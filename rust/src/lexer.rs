@@ -3,19 +3,52 @@
 // 💡 トークン（kind は num/str/ident/kw/sym/eof）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Token {
-    pub kind: String,
+    pub kind: &'static str,
     pub text: String,
     pub num: f64,
     pub line: usize,
 }
 
-// 💡 キーワード一覧
-const KEYWORDS: &[&str] = &[
-    "let", "if", "else", "while", "for", "in", "fn", "return", "break", "continue", "true",
-    "false", "null", "class", "this", "try", "catch", "throw", "async", "await", "extends",
-    "super", "static", "private", "public", "switch", "case", "default", "match", "when",
-    "finally", "lambda", "struct",
-];
+// 💡 キーワード判定（線形探索を避け match で高速に判定する）
+#[inline]
+fn is_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "let"
+            | "if"
+            | "else"
+            | "while"
+            | "for"
+            | "in"
+            | "fn"
+            | "return"
+            | "break"
+            | "continue"
+            | "true"
+            | "false"
+            | "null"
+            | "class"
+            | "this"
+            | "try"
+            | "catch"
+            | "throw"
+            | "async"
+            | "await"
+            | "extends"
+            | "super"
+            | "static"
+            | "private"
+            | "public"
+            | "switch"
+            | "case"
+            | "default"
+            | "match"
+            | "when"
+            | "finally"
+            | "lambda"
+            | "struct"
+    )
+}
 
 // 💡 Go の %q（rune 用）に合わせた引用形式にする
 fn quote_rune(c: char) -> String {
@@ -39,35 +72,139 @@ fn quote_rune(c: char) -> String {
     }
 }
 
+#[inline]
+fn next_char(src: &str, i: usize) -> (char, usize) {
+    let b = src.as_bytes()[i];
+    if b < 0x80 {
+        (b as char, 1)
+    } else {
+        let c = src[i..].chars().next().unwrap();
+        (c, c.len_utf8())
+    }
+}
+
 // 💡 ソースをトークン列へ変換する（末尾に eof を付ける）
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
-    let mut toks: Vec<Token> = Vec::new();
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut toks: Vec<Token> = Vec::with_capacity(len / 4 + 1);
     let mut line: usize = 1;
     let mut i: usize = 0;
-    let r: Vec<char> = src.chars().collect();
-    while i < r.len() {
-        let c = r[i];
-        if c == '\n' {
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
             line += 1;
             i += 1;
             continue;
         }
-        if c.is_whitespace() {
+        if b == b' ' || b == b'\t' || b == b'\r' {
             i += 1;
             continue;
         }
-        if c == '#' || (c == '/' && i + 1 < r.len() && r[i + 1] == '/') {
-            while i < r.len() && r[i] != '\n' {
+        if b >= 0x80 {
+            let (c, clen) = next_char(src, i);
+            if c.is_whitespace() {
+                i += clen;
+                continue;
+            }
+            if c.is_numeric() {
+                let start = i;
+                i += clen;
+                while i < len {
+                    let nb = bytes[i];
+                    if nb < 0x80 {
+                        if nb.is_ascii_digit() || nb == b'.' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let (nc, nlen) = next_char(src, i);
+                        if nc.is_numeric() {
+                            i += nlen;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let text = src[start..i].to_string();
+                let v: f64 = match text.parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err(format!("{}行目: 数値が不正です: {}", line, text));
+                    }
+                };
+                toks.push(Token {
+                    kind: "num",
+                    text,
+                    num: v,
+                    line,
+                });
+                continue;
+            }
+            if c.is_alphabetic() {
+                let start = i;
+                i += clen;
+                while i < len {
+                    let nb = bytes[i];
+                    if nb < 0x80 {
+                        if nb.is_ascii_alphanumeric() || nb == b'_' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let (nc, nlen) = next_char(src, i);
+                        if nc.is_alphabetic() || nc.is_numeric() {
+                            i += nlen;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let text = src[start..i].to_string();
+                let kind = if is_keyword(&text) { "kw" } else { "ident" };
+                toks.push(Token {
+                    kind,
+                    text,
+                    num: 0.0,
+                    line,
+                });
+                continue;
+            }
+            return Err(format!("{}行目: 不明な文字 {}", line, quote_rune(c)));
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' || (b == b'/' && i + 1 < len && bytes[i + 1] == b'/') {
+            while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if c.is_numeric() {
+        if b.is_ascii_digit() {
             let start = i;
-            while i < r.len() && (r[i].is_numeric() || r[i] == '.') {
-                i += 1;
+            i += 1;
+            while i < len {
+                let nb = bytes[i];
+                if nb < 0x80 {
+                    if nb.is_ascii_digit() || nb == b'.' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let (nc, nlen) = next_char(src, i);
+                    if nc.is_numeric() {
+                        i += nlen;
+                    } else {
+                        break;
+                    }
+                }
             }
-            let text: String = r[start..i].iter().collect();
+            let text = src[start..i].to_string();
             let v: f64 = match text.parse() {
                 Ok(v) => v,
                 Err(_) => {
@@ -75,92 +212,134 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 }
             };
             toks.push(Token {
-                kind: "num".to_string(),
+                kind: "num",
                 text,
                 num: v,
                 line,
             });
             continue;
         }
-        if c == '"' || c == '\'' {
-            let quote = c;
+        if b == b'"' || b == b'\'' {
+            let quote = b;
             i += 1;
             let mut sb = String::new();
-            while i < r.len() && r[i] != quote {
-                if r[i] == '\\' && i + 1 < r.len() {
+            let mut seg_start = i;
+            while i < len && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    sb.push_str(&src[seg_start..i]);
                     i += 1;
-                    match r[i] {
+                    let (esc, elen) = next_char(src, i);
+                    match esc {
                         'n' => sb.push('\n'),
                         't' => sb.push('\t'),
-                        _ => sb.push(r[i]),
+                        _ => sb.push(esc),
                     }
-                    i += 1;
+                    i += elen;
+                    seg_start = i;
                     continue;
                 }
-                sb.push(r[i]);
                 i += 1;
             }
-            if i >= r.len() {
+            if i >= len {
                 return Err(format!("{}行目: 文字列が閉じていません", line));
             }
+            sb.push_str(&src[seg_start..i]);
             i += 1;
             toks.push(Token {
-                kind: "str".to_string(),
+                kind: "str",
                 text: sb,
                 num: 0.0,
                 line,
             });
             continue;
         }
-        if c.is_alphabetic() || c == '_' {
+        if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
-            while i < r.len() && (r[i].is_alphabetic() || r[i].is_numeric() || r[i] == '_') {
-                i += 1;
+            i += 1;
+            while i < len {
+                let nb = bytes[i];
+                if nb < 0x80 {
+                    if nb.is_ascii_alphanumeric() || nb == b'_' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let (nc, nlen) = next_char(src, i);
+                    if nc.is_alphabetic() || nc.is_numeric() {
+                        i += nlen;
+                    } else {
+                        break;
+                    }
+                }
             }
-            let text: String = r[start..i].iter().collect();
-            let kind = if KEYWORDS.contains(&text.as_str()) {
-                "kw"
-            } else {
-                "ident"
+            let slice = &src[start..i];
+            let kind = if is_keyword(slice) { "kw" } else { "ident" };
+            toks.push(Token {
+                kind,
+                text: slice.to_string(),
+                num: 0.0,
+                line,
+            });
+            continue;
+        }
+        if i + 1 < len {
+            let two = &bytes[i..i + 2];
+            let sym2 = match two {
+                b"==" => Some("=="),
+                b"!=" => Some("!="),
+                b"<=" => Some("<="),
+                b">=" => Some(">="),
+                b"&&" => Some("&&"),
+                b"||" => Some("||"),
+                b"=>" => Some("=>"),
+                _ => None,
             };
-            toks.push(Token {
-                kind: kind.to_string(),
-                text,
-                num: 0.0,
-                line,
-            });
-            continue;
+            if let Some(s) = sym2 {
+                toks.push(Token {
+                    kind: "sym",
+                    text: s.to_string(),
+                    num: 0.0,
+                    line,
+                });
+                i += 2;
+                continue;
+            }
         }
-        let two: String = if i + 1 < r.len() {
-            r[i..i + 2].iter().collect()
-        } else {
-            String::new()
-        };
-        if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" || two == "=>"
-        {
+        if matches!(
+            b,
+            b'+' | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'<'
+                | b'>'
+                | b'='
+                | b'!'
+                | b'('
+                | b')'
+                | b'{'
+                | b'}'
+                | b'['
+                | b']'
+                | b','
+                | b':'
+                | b';'
+                | b'.'
+        ) {
             toks.push(Token {
-                kind: "sym".to_string(),
-                text: two,
-                num: 0.0,
-                line,
-            });
-            i += 2;
-            continue;
-        }
-        if "+-*/%<>=!(){}[],:;.".contains(c) {
-            toks.push(Token {
-                kind: "sym".to_string(),
-                text: c.to_string(),
+                kind: "sym",
+                text: src[i..i + 1].to_string(),
                 num: 0.0,
                 line,
             });
             i += 1;
             continue;
         }
-        return Err(format!("{}行目: 不明な文字 {}", line, quote_rune(c)));
+        return Err(format!("{}行目: 不明な文字 {}", line, quote_rune(b as char)));
     }
     toks.push(Token {
-        kind: "eof".to_string(),
+        kind: "eof",
         text: String::new(),
         num: 0.0,
         line,

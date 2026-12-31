@@ -33,30 +33,47 @@ func newEnv(out *strings.Builder) *Env {
 	return &Env{
 		vars: map[string]interface{}{}, fns: map[string]*Fn{},
 		classes: map[string]*Class{}, statics: map[string]*OrderedMap{}, out: out,
-		varTypes: map[string]string{}, knownTypes: map[string]string{},
-		typeBindings: map[string]string{},
 	}
 }
 
 // 💡 childEnv は関数・メソッド呼び出し用の子環境を作る（定義表と静的領域は共有）
 func (e *Env) childEnv() *Env {
-	child := newEnv(e.out)
-	child.parent = e
-	child.fns = e.fns
-	child.classes = e.classes
-	child.statics = e.statics
-	return child
+	return &Env{
+		vars:    map[string]interface{}{},
+		parent:  e,
+		fns:     e.fns,
+		classes: e.classes,
+		statics: e.statics,
+		out:     e.out,
+	}
+}
+
+func (e *Env) setVarType(name, t string) {
+	if e.varTypes == nil {
+		e.varTypes = map[string]string{}
+	}
+	e.varTypes[name] = t
+}
+
+func (e *Env) setKnownType(name, t string) {
+	if e.knownTypes == nil {
+		e.knownTypes = map[string]string{}
+	}
+	e.knownTypes[name] = t
 }
 
 // 💡 evalArgs は引数列を順に評価する
 func (e *Env) evalArgs(args []Node) ([]interface{}, error) {
-	out := []interface{}{}
-	for _, a := range args {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	out := make([]interface{}, len(args))
+	for i, a := range args {
 		v, err := e.eval(a)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, v)
+		out[i] = v
 	}
 	return out, nil
 }
@@ -77,14 +94,17 @@ func (e *Env) get(name string) (interface{}, bool) {
 	return nil, false
 }
 func (e *Env) assign(name string, v interface{}) bool {
-	if _, ok := e.vars[name]; ok {
-		e.vars[name] = v
-		return true
+	return e.assignEnv(name, v) != nil
+}
+
+func (e *Env) assignEnv(name string, v interface{}) *Env {
+	for env := e; env != nil; env = env.parent {
+		if _, ok := env.vars[name]; ok {
+			env.vars[name] = v
+			return env
+		}
 	}
-	if e.parent != nil {
-		return e.parent.assign(name, v)
-	}
-	return false
+	return nil
 }
 
 // 💡 lookupVarType は強制型・推定型を親環境まで探す
@@ -407,12 +427,12 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 			if err := e.checkResolved(v, want); err != nil {
 				return flowNormal, nil, err
 			}
-			e.varTypes[n.Name] = want
-			e.knownTypes[n.Name] = want
+			e.setVarType(n.Name, want)
+			e.setKnownType(n.Name, want)
 		} else {
 			delete(e.varTypes, n.Name)
 			if known := e.estimateKnownType(n.Val); known != "" {
-				e.knownTypes[n.Name] = known
+				e.setKnownType(n.Name, known)
 			} else {
 				delete(e.knownTypes, n.Name)
 			}
@@ -425,25 +445,23 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 		}
 		switch t := n.Target.(type) {
 		case *Ident:
-			if want, enforced := e.lookupVarType(t.Name); enforced {
+			want, enforced := e.lookupVarType(t.Name)
+			if enforced {
 				if err := e.checkResolved(v, want); err != nil {
 					return flowNormal, nil, err
 				}
 			}
-			if !e.assign(t.Name, v) {
+			owner := e.assignEnv(t.Name, v)
+			if owner == nil {
 				e.set(t.Name, v)
+				owner = e
 			}
 			// 💡 推定型は代入先の環境で更新する（強制型は維持）
-			if _, enforced := e.lookupVarType(t.Name); !enforced {
-				for env := e; env != nil; env = env.parent {
-					if _, ok := env.vars[t.Name]; ok {
-						if known := e.estimateKnownType(n.Val); known != "" {
-							env.knownTypes[t.Name] = known
-						} else {
-							delete(env.knownTypes, t.Name)
-						}
-						break
-					}
+			if !enforced {
+				if known := e.estimateKnownType(n.Val); known != "" {
+					owner.setKnownType(t.Name, known)
+				} else {
+					delete(owner.knownTypes, t.Name)
 				}
 			}
 		case *Index:
@@ -586,7 +604,7 @@ func (e *Env) execOne(s Node) (flow, interface{}, error) {
 				if err := e.checkResolved(item, elemType); err != nil {
 					return flowNormal, nil, err
 				}
-				e.knownTypes[n.Var] = elemType
+				e.setKnownType(n.Var, elemType)
 			}
 			e.set(n.Var, item)
 			f, v, err := e.exec(n.Body)
@@ -864,9 +882,9 @@ func (e *Env) binary(x *Binary) (interface{}, error) {
 	case "%":
 		return math.Mod(l.(float64), r.(float64)), nil
 	case "==":
-		return stringify(l) == stringify(r), nil
+		return valueEq(l, r), nil
 	case "!=":
-		return stringify(l) != stringify(r), nil
+		return !valueEq(l, r), nil
 	case "<":
 		return l.(float64) < r.(float64), nil
 	case "<=":
@@ -879,14 +897,33 @@ func (e *Env) binary(x *Binary) (interface{}, error) {
 	return nil, fmt.Errorf("不明な演算子: %s", x.Op)
 }
 
-func (e *Env) call(x *Call) (interface{}, error) {
-	args := []interface{}{}
-	for _, a := range x.Args {
-		v, err := e.eval(a)
-		if err != nil {
-			return nil, err
+// 💡 valueEq は stringify 比較と同等の等価判定を高速経路で行う
+func valueEq(l, r interface{}) bool {
+	switch a := l.(type) {
+	case nil:
+		return r == nil
+	case bool:
+		b, ok := r.(bool)
+		return ok && a == b
+	case float64:
+		if b, ok := r.(float64); ok {
+			if math.IsNaN(a) && math.IsNaN(b) {
+				return true
+			}
+			return a == b
 		}
-		args = append(args, v)
+	case string:
+		if b, ok := r.(string); ok {
+			return a == b
+		}
+	}
+	return stringify(l) == stringify(r)
+}
+
+func (e *Env) call(x *Call) (interface{}, error) {
+	args, err := e.evalArgs(x.Args)
+	if err != nil {
+		return nil, err
 	}
 	switch x.Name {
 	case "print":
@@ -1019,53 +1056,61 @@ func (e *Env) call(x *Call) (interface{}, error) {
 	if len(args) != len(fn.Params) {
 		return nil, fmt.Errorf("%s の引数が %d 件ですが、%d 件渡されています", fn.Name, len(fn.Params), len(args))
 	}
-	bindings, err := resolveBindings(fn.Name, fn.TypeParams, x.TypeArgs, fn.ParamTypes, args, e.typeBindings, e.classes)
-	if err != nil {
-		return nil, err
-	}
-	// 💡 引数検査は呼び出し時点（async でもタスク生成前）に行う
-	if err := checkCallValues(fn.TypeParams, x.TypeArgs, fn.ParamTypes, args, bindings, e.classes); err != nil {
-		return nil, err
-	}
-	run := func() (interface{}, error) {
-		child := e.childEnv()
-		if fn.DefiningClass != "" {
-			child.callerClass = e.classes[fn.DefiningClass]
-		}
-		child.typeBindings = bindings
-		if fn.ReturnType != "" {
-			child.returnType = substType(fn.ReturnType, bindings)
-		}
-		for i, p := range fn.Params {
-			child.set(p, args[i])
-			if i < len(fn.ParamTypes) && fn.ParamTypes[i] != "" {
-				want := substType(fn.ParamTypes[i], bindings)
-				child.varTypes[p] = want
-				child.knownTypes[p] = want
-			} else if !hasAnnot(fn.ParamTypes) && i < len(fn.TypeParams) {
-				if bound, ok := bindings[fn.TypeParams[i]]; ok && bound != "" {
-					child.knownTypes[p] = bound
-				}
-			}
-		}
-		f, v, err := child.exec(fn.Body)
+	var bindings map[string]string
+	hasPT := hasAnnot(fn.ParamTypes)
+	if len(fn.TypeParams) > 0 || len(x.TypeArgs) > 0 || hasPT {
+		var err error
+		bindings, err = resolveBindings(fn.Name, fn.TypeParams, x.TypeArgs, fn.ParamTypes, args, e.typeBindings, e.classes)
 		if err != nil {
 			return nil, err
 		}
-		if f == flowThrow {
-			return nil, &thrownError{v}
+		// 💡 引数検査は呼び出し時点（async でもタスク生成前）に行う
+		if err := checkCallValues(fn.TypeParams, x.TypeArgs, fn.ParamTypes, args, bindings, e.classes); err != nil {
+			return nil, err
 		}
-		if f != flowReturn && child.returnType != "" {
-			if err := child.checkResolved(v, child.returnType); err != nil {
-				return nil, err
-			}
-		}
-		return v, nil
 	}
 	if fn.Async {
-		return &Task{run: run}, nil
+		return &Task{run: func() (interface{}, error) {
+			return e.runFnBody(fn, args, bindings, hasPT)
+		}}, nil
 	}
-	return run()
+	return e.runFnBody(fn, args, bindings, hasPT)
+}
+
+func (e *Env) runFnBody(fn *Fn, args []interface{}, bindings map[string]string, hasPT bool) (interface{}, error) {
+	child := e.childEnv()
+	if fn.DefiningClass != "" {
+		child.callerClass = e.classes[fn.DefiningClass]
+	}
+	child.typeBindings = bindings
+	if fn.ReturnType != "" {
+		child.returnType = substType(fn.ReturnType, bindings)
+	}
+	for i, p := range fn.Params {
+		child.set(p, args[i])
+		if hasPT && i < len(fn.ParamTypes) && fn.ParamTypes[i] != "" {
+			want := substType(fn.ParamTypes[i], bindings)
+			child.setVarType(p, want)
+			child.setKnownType(p, want)
+		} else if !hasPT && i < len(fn.TypeParams) {
+			if bound, ok := bindings[fn.TypeParams[i]]; ok && bound != "" {
+				child.setKnownType(p, bound)
+			}
+		}
+	}
+	f, v, err := child.exec(fn.Body)
+	if err != nil {
+		return nil, err
+	}
+	if f == flowThrow {
+		return nil, &thrownError{v}
+	}
+	if f != flowReturn && child.returnType != "" {
+		if err := child.checkResolved(v, child.returnType); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
 }
 
 func hasAnnot(paramTypes []string) bool {
@@ -1367,18 +1412,18 @@ func (e *Env) runMethodBody(inst *Instance, defining *Class, m *Fn, args []inter
 		}
 		if inst != nil {
 			child.set("this", inst)
-			child.knownTypes["this"] = inferTypeFromValue(inst)
+			child.setKnownType("this", inferTypeFromValue(inst))
 		}
 		child.set("super", &SuperRef{Inst: inst, Class: defining})
 		for i, p := range m.Params {
 			child.set(p, args[i])
 			if i < len(m.ParamTypes) && m.ParamTypes[i] != "" {
 				want := substType(m.ParamTypes[i], bindings)
-				child.varTypes[p] = want
-				child.knownTypes[p] = want
+				child.setVarType(p, want)
+				child.setKnownType(p, want)
 			} else if !hasAnnot(m.ParamTypes) && i < len(m.TypeParams) {
 				if bound, ok := bindings[m.TypeParams[i]]; ok && bound != "" {
-					child.knownTypes[p] = bound
+					child.setKnownType(p, bound)
 				}
 			}
 		}

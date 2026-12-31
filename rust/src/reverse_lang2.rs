@@ -60,7 +60,7 @@ fn convert_pattern(pat: &str) -> String {
 }
 
 // 💡 コンパイル済み正規表現のキャッシュ
-fn re_compile(pat: &str) -> regex::Regex {
+fn with_re<R>(pat: &str, f: impl FnOnce(&regex::Regex) -> R) -> R {
     thread_local! {
         static CACHE: std::cell::RefCell<HashMap<String, regex::Regex>> =
             std::cell::RefCell::new(HashMap::new());
@@ -68,39 +68,43 @@ fn re_compile(pat: &str) -> regex::Regex {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(re) = cache.get(pat) {
-            return re.clone();
+            return f(re);
         }
         let re = regex::Regex::new(&convert_pattern(pat))
             .unwrap_or_else(|e| panic!("正規表現が不正です: {}: {}", pat, e));
-        cache.insert(pat.to_string(), re.clone());
-        re
+        let entry = cache.entry(pat.to_string()).or_insert(re);
+        f(entry)
     })
 }
 
 // 💡 Go の MatchString 相当
 fn re_match(pat: &str, s: &str) -> bool {
-    re_compile(pat).is_match(s)
+    with_re(pat, |re| re.is_match(s))
 }
 
 // 💡 Go の FindStringSubmatch 相当（不一致は空ベクタ、未参加グループは空文字列）
 fn re_captures(pat: &str, s: &str) -> Vec<String> {
-    match re_compile(pat).captures(s) {
-        Some(caps) => (0..caps.len())
-            .map(|i| {
-                caps.get(i)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default()
-            })
-            .collect(),
+    with_re(pat, |re| match re.captures(s) {
+        Some(caps) => {
+            let mut out = Vec::with_capacity(caps.len());
+            for i in 0..caps.len() {
+                out.push(
+                    caps.get(i)
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            out
+        }
         None => Vec::new(),
-    }
+    })
 }
 
 // 💡 Go の FindStringSubmatchIndex 相当
 fn re_captures_index(pat: &str, s: &str) -> Vec<i64> {
-    match re_compile(pat).captures(s) {
+    with_re(pat, |re| match re.captures(s) {
         Some(caps) => {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(caps.len() * 2);
             for i in 0..caps.len() {
                 match caps.get(i) {
                     Some(m) => {
@@ -116,18 +120,19 @@ fn re_captures_index(pat: &str, s: &str) -> Vec<i64> {
             out
         }
         None => Vec::new(),
-    }
+    })
 }
 
 // 💡 Go の ReplaceAllString 相当（$1 等の展開は regex クレートに委ねる）
 fn re_replace_all(pat: &str, s: &str, repl: &str) -> String {
-    re_compile(pat).replace_all(s, repl).into_owned()
+    with_re(pat, |re| re.replace_all(s, repl).into_owned())
 }
 
 // 💡 Go の ReplaceAllStringFunc 相当
 fn re_replace_all_func(pat: &str, s: &str, f: &impl Fn(&str) -> String) -> String {
-    re_compile(pat)
-        .replace_all(s, |caps: &regex::Captures<'_>| f(&caps[0]))
+    // 💡 コールバック内で別の re_* を呼ぶ再入に備え、borrow を外してから置換する
+    let re = with_re(pat, |re| re.clone());
+    re.replace_all(s, |caps: &regex::Captures<'_>| f(&caps[0]))
         .into_owned()
 }
 

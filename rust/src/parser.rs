@@ -54,24 +54,26 @@ pub fn parse(src: &str) -> Result<Program, String> {
 
 impl Parser {
     // 💡 現在のトークンを覗く（末尾を超えたら eof を返す）
-    fn peek(&self) -> Token {
+    #[inline]
+    fn peek(&self) -> &Token {
         if self.pos < self.toks.len() {
-            self.toks[self.pos].clone()
+            &self.toks[self.pos]
         } else {
-            self.toks[self.toks.len() - 1].clone()
+            &self.toks[self.toks.len() - 1]
         }
     }
 
     // 💡 現在のトークンを消費して返す（末尾を超えたら eof を返す）
     fn next(&mut self) -> Token {
-        let t = self.peek();
+        let t = self.peek().clone();
         self.pos += 1;
         t
     }
 
     // 💡 テキストが一致したら消費する（kind は見ない、eof は除く）
     fn accept(&mut self, s: &str) -> bool {
-        if self.peek().text == s && self.peek().kind != "eof" {
+        let t = self.peek();
+        if t.text == s && t.kind != "eof" {
             self.pos += 1;
             return true;
         }
@@ -111,9 +113,10 @@ impl Parser {
     // 💡 文を1つ読む
     fn stmt(&mut self) -> Result<Node, String> {
         let t = self.peek();
+        let t_line = t.line;
         // 💡 ラムダ式文（fn(x) => ... / async lambda(x) ...）は式文として読む
-        let tok_at = |i: usize| -> String {
-            self.toks.get(i).map(|x| x.text.clone()).unwrap_or_default()
+        let tok_at = |i: usize| -> &str {
+            self.toks.get(i).map(|x| x.text.as_str()).unwrap_or("")
         };
         if t.text == "lambda"
             || (t.text == "fn" && tok_at(self.pos + 1) == "(")
@@ -186,14 +189,14 @@ impl Parser {
                 if self.peek().text != "fn" {
                     return Err(format!(
                         "{}行目: async/static/private/public は fn の前にのみ書けます",
-                        t.line
+                        t_line
                     ));
                 }
                 // 💡 クラスメンバーは class_member 経由で読むため、ここでの static/private はクラス外
                 if mods.static_ || mods.visibility == "private" {
                     return Err(format!(
                         "{}行目: static/private はクラス内でのみ書けます",
-                        t.line
+                        t_line
                     ));
                 }
                 let f = self.fn_decl(mods)?;
@@ -274,7 +277,7 @@ impl Parser {
                 if !has_catch && !has_finally {
                     return Err(format!(
                         "{}行目: try には catch か finally が必要です",
-                        t.line
+                        t_line
                     ));
                 }
                 Ok(Node::Try {
@@ -311,7 +314,7 @@ impl Parser {
                             });
                         }
                         _ => {
-                            return Err(format!("{}行目: 代入先が不正です", t.line));
+                            return Err(format!("{}行目: 代入先が不正です", t_line));
                         }
                     }
                 }
@@ -463,7 +466,7 @@ impl Parser {
     // 💡 一次式（リテラル・識別子・括弧・リスト・辞書）
     fn primary(&mut self) -> Result<Node, String> {
         let t = self.next();
-        match t.kind.as_str() {
+        match t.kind {
             "num" => Ok(Node::Num(t.num)),
             "str" => Ok(Node::Str(t.text)),
             "kw" => match t.text.as_str() {
@@ -720,11 +723,11 @@ impl Parser {
 
     // 💡 class_member はクラス内のメンバー（fn / let）を1件読んで cls へ追加する
     fn class_member(&mut self, cls: &mut ClassDecl) -> Result<(), String> {
-        let t = self.peek();
+        let t_line = self.peek().line;
         let mods = self.modifiers()?;
         if self.peek().text == "let" {
             if mods.async_ {
-                return Err(format!("{}行目: フィールドに async は書けません", t.line));
+                return Err(format!("{}行目: フィールドに async は書けません", t_line));
             }
             self.next(); // 💡 let を消費する
             let name = self.next();
@@ -761,12 +764,12 @@ impl Parser {
         if self.peek().text != "fn" {
             return Err(format!(
                 "{}行目: クラス内には fn と let のみ書けます",
-                t.line
+                t_line
             ));
         }
         let f = self.fn_decl(mods)?;
         if f.static_ && f.name == "init" {
-            return Err(format!("{}行目: init は static にできません", t.line));
+            return Err(format!("{}行目: init は static にできません", t_line));
         }
         cls.methods.push(Rc::new(f));
         Ok(())
