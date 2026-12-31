@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  go:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -67,3 +67,13 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --release --locked
+
+  # 💡 ブランチ保護の必須チェック「check」は、マトリクスの各ジョブ名
+  # （check (1.26) 等）とは一致しないため、集約ジョブで名前を合わせる
+  check:
+    needs: [go, rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All checks passed
+        run: echo "Go（1.26／1.27）とRustの確認がすべて成功しました"
