@@ -168,3 +168,48 @@ fn class_features_all_targets() {
         assert!(!out.status.success(), "検査エラーになるはず: {}", bad);
     }
 }
+
+#[test]
+fn print_str_len_formatting() {
+    // 💡 print/str/len と文字列連結の整形はインタプリタの stringify に合わせる
+    let src = "print()\nprint(true, false, null, 1, 1.5, \"x\")\nprint([1, \"a\", true, null, [2], {\"k\": 3}])\nprint({\"b\": 2, \"a\": [3, true]})\nprint([])\nprint(str(true) + \"|\" + str(null) + \"|\" + str([1, \"a\"]) + \"|\" + str({\"a\": 1}))\nprint(len(\"a😀b\"), len([1, 2]), len({\"a\": 1, \"b\": 2}), len(\"\"))\nprint(\"v=\" + true + \",\" + null + \",\" + [1, \"a\"])\nprint(4 / 2, 5 / 2)\nclass Point { fn init(x, y) { this.x = x; this.y = y } }\nlet p = Point(3, true)\nprint(p)\nprint(str(p))\nprint(len(p))\n";
+    let want = "\ntrue false null 1 1.5 x\n[1, a, true, null, [2], {k: 3}]\n{b: 2, a: [3, true]}\n[]\ntrue|null|[1, a]|{a: 1}\n3 2 2 0\nv=true,null,[1, a]\n2 2.5\n{x: 3, y: true}\n{x: 3, y: true}\n2\n";
+    assert_eq!(stdout(&run_src(src)), want);
+    let mut f = tempfile_path();
+    f.write_all(src.as_bytes()).unwrap();
+    let path = f.path().to_string_lossy().to_string();
+    for target in ["python", "javascript", "typescript", "ruby", "php"] {
+        let out = run_cli(&["convert", "--to", target, &path]);
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            target,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let code = stdout(&out);
+        let markers: &[&str] = if target == "javascript" || target == "typescript" {
+            &["uniStr", "uniPrint", "uniLen", "uniAdd"]
+        } else {
+            &["uni_str", "uni_print", "uni_len", "uni_add"]
+        };
+        for marker in markers {
+            assert!(code.contains(marker), "{}生成に {} がありません", target, marker);
+        }
+        if target == "php" {
+            assert!(code.contains("[\"k\" => 3]"), "php辞書が連想配列でない: {}", code);
+            assert!(!code.contains("{\"k\" =>"), "php辞書が {{}} 形式: {}", code);
+        }
+        // 💡 生成コードを逆変換して実行し、出力が一致すること
+        let mut f2 = tempfile_path();
+        f2.write_all(code.as_bytes()).unwrap();
+        let path2 = f2.path().to_string_lossy().to_string();
+        let rev = run_cli(&["convert", "--from", target, &path2]);
+        assert!(
+            rev.status.success(),
+            "{}逆変換: {}",
+            target,
+            String::from_utf8_lossy(&rev.stderr)
+        );
+        assert_eq!(stdout(&run_src(&stdout(&rev))), want, "{}往復不一致", target);
+    }
+}

@@ -88,6 +88,227 @@ fn replace_outside_strings(s: &str, re: &Regex, repl: &str) -> String {
     out
 }
 
+// 💡 matching_close_bytes は s[open] の開き括弧に対応する閉じ括弧の位置を返す
+fn matching_close_bytes(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let close = match bytes[open] {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut depth = 0i64;
+    let mut i = open;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' || c == b'\'' || c == b'`' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != c {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if c == bytes[open] {
+            depth += 1;
+        }
+        if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+// 💡 split_top_bytes は括弧・文字列を考慮して区切り文字で分ける
+fn split_top_bytes(s: &str, sep: u8) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i64;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' || c == b'\'' || c == b'`' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != c {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {
+                if c == sep && depth == 0 {
+                    parts.push(s[start..i].trim().to_string());
+                    start = i + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    parts.push(s[start..].trim().to_string());
+    parts
+}
+
+// 💡 brace_delta_bytes は文字列外の { } の差を返す
+fn brace_delta_bytes(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    let mut d = 0i64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' || c == b'\'' || c == b'`' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != c {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'{' {
+            d += 1;
+        }
+        if c == b'}' {
+            d -= 1;
+        }
+        i += 1;
+    }
+    d
+}
+
+// 💡 rewrite_uni_add は生成ヘルパー uni_add(a, b) / uniAdd(a, b) を (a + b) へ戻す
+fn rewrite_uni_add(s: &str, name: &str) -> String {
+    let mut s = s.to_string();
+    loop {
+        let bytes = s.as_bytes().to_vec();
+        let needle = format!("{}(", name);
+        let mut idx: Option<usize> = None;
+        let mut i = 0usize;
+        while i + needle.len() <= bytes.len() {
+            let c = bytes[i];
+            if c == b'"' || c == b'\'' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != c {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if s[i..].starts_with(&needle)
+                && (i == 0 || !(bytes[i - 1] == b'_' || bytes[i - 1].is_ascii_alphanumeric()))
+            {
+                idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(idx) = idx else { return s };
+        let open = idx + name.len();
+        let Some(close) = matching_close_bytes(&s, open) else {
+            return s;
+        };
+        let args = split_top_bytes(&s[open + 1..close], b',');
+        if args.len() != 2 {
+            return s;
+        }
+        s = format!("{}({} + {}){}", &s[..idx], args[0], args[1], &s[close + 1..]);
+    }
+}
+
+// 💡 rename_uni_calls は生成ヘルパー呼び出し名を UniLang 組み込み名へ戻す
+fn rename_uni_calls(s: &str, pairs: &[(&str, &str)]) -> String {
+    let mut s = s.to_string();
+    for (from, to) in pairs {
+        let re = Regex::new(&format!(r"\b{}\(", from)).unwrap();
+        s = replace_outside_strings(&s, &re, &format!("{}(", to));
+    }
+    s
+}
+
+// 💡 strip_python_uni_helpers は生成 Python の uni_* ヘルパー定義を取り除き、
+// 💡 呼び出しを print/str/len/+ へ戻す（生成コード検出時のみ）
+fn strip_python_uni_helpers(src: &str) -> String {
+    if !src.contains("def uni_str(") {
+        return src.to_string();
+    }
+    let def_re = Regex::new(r"^def uni_(?:str|print|len|add)\(").unwrap();
+    let mut out: Vec<String> = Vec::new();
+    let mut skipping = false;
+    for line in src.split('\n') {
+        let trimmed = line.trim();
+        if def_re.is_match(trimmed) {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if trimmed.is_empty() || line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            skipping = false;
+        }
+        let line = rewrite_uni_add(line, "uni_add");
+        let line = rename_uni_calls(
+            &line,
+            &[("uni_print", "print"), ("uni_str", "str"), ("uni_len", "len")],
+        );
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+// 💡 strip_js_uni_helpers は生成 JavaScript の uni* ヘルパー定義を取り除き、
+// 💡 呼び出しを print/str/len/+ へ戻す（生成コード検出時のみ）
+fn strip_js_uni_helpers(src: &str) -> String {
+    if !src.contains("function uniStr(") {
+        return src.to_string();
+    }
+    let def_re = Regex::new(r"^function uni(?:Str|Print|Len|Add)\(").unwrap();
+    let mut out: Vec<String> = Vec::new();
+    let mut skip_depth: i64 = -1;
+    for line in src.split('\n') {
+        let trimmed = line.trim();
+        if skip_depth >= 0 {
+            skip_depth += brace_delta_bytes(line);
+            if skip_depth <= 0 {
+                skip_depth = -1;
+            }
+            continue;
+        }
+        if def_re.is_match(trimmed) {
+            skip_depth = brace_delta_bytes(line);
+            if skip_depth <= 0 {
+                skip_depth = -1;
+            }
+            continue;
+        }
+        let line = rewrite_uni_add(line, "uniAdd");
+        let line = rename_uni_calls(
+            &line,
+            &[("uniPrint", "print"), ("uniStr", "str"), ("uniLen", "len")],
+        );
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 // 📌 Python 部分集合
 static_re!(py_true_re, r"\bTrue\b");
 static_re!(py_false_re, r"\bFalse\b");
@@ -112,6 +333,8 @@ static_re!(
 static_re!(word_only_re, r"^\w+$");
 
 fn python_to_uni(src: &str) -> Result<String, String> {
+    let src_owned = strip_python_uni_helpers(src);
+    let src = src_owned.as_str();
     let unsupported = [
         "import ",
         "from ",
@@ -394,6 +617,8 @@ static_re!(js_field_re, r"^(?:static\s+)?(\w+);$");
 static_re!(js_case_re, r"^case\s+(.+):$");
 
 fn js_to_uni(src: &str) -> Result<String, String> {
+    let src_owned = strip_js_uni_helpers(src);
+    let src = src_owned.as_str();
     if src.contains('`') {
         return Err("javascript逆変換: テンプレートリテラルは未対応です".to_string());
     }

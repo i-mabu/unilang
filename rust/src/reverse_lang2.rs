@@ -650,7 +650,7 @@ fn helper_names(lang: &str, name: &str) -> bool {
                 | "SetIndex"
                 | "CallMethod"
         ),
-        "php" => matches!(name, "uni_str" | "uni_add"),
+        "php" | "python" | "ruby" => matches!(name, "uni_str" | "uni_add" | "uni_print" | "uni_len"),
         "kotlin" => matches!(
             name,
             "uniStr"
@@ -781,7 +781,13 @@ fn helper_names(lang: &str, name: &str) -> bool {
         ),
         "typescript" | "javascript" => matches!(
             name,
-            "uniTypeParts" | "uniTypeNameCompatible" | "uniCheckType"
+            "uniTypeParts"
+                | "uniTypeNameCompatible"
+                | "uniCheckType"
+                | "uniStr"
+                | "uniPrint"
+                | "uniLen"
+                | "uniAdd"
         ),
         "go" => matches!(
             name,
@@ -843,7 +849,13 @@ fn generated_markers(lang: &str) -> Vec<String> {
         ],
         "cpp" => vec!["static V uniPrint(".to_string(), "struct V {".to_string()],
         "php" => vec!["function uni_str(".to_string()],
-        "typescript" => vec!["function uniCheckType(".to_string()],
+        "typescript" => vec![
+            "function uniCheckType(".to_string(),
+            "function uniStr(".to_string(),
+        ],
+        "javascript" => vec!["function uniStr(".to_string()],
+        "python" => vec!["def uni_str(".to_string()],
+        "ruby" => vec!["def uni_str(".to_string()],
         "go" => vec![
             "func uniCheckType(".to_string(),
             "func uniPrint(".to_string(),
@@ -2929,13 +2941,17 @@ impl RevCtx {
                             ));
                         }
                     }
-                    "printv" | "uniPrint" | "Print" => {
+                    "printv" | "uniPrint" | "uni_print" | "Print" => {
                         // 💡 C 生成は uniPrint(個数, ...)、Rust は printv(vec![...])、
                         // C++ は uniPrint({ ... }) 形式
                         if ((self.lang.clone() == "c") && ((args.clone().len() as i64) >= 1)) {
                             args = args.clone()[1 as usize..].to_vec();
                         }
-                        if ((args.clone().len() as i64) == 1) {
+                        // 💡 リスト引数を包んだ形は Rust printv / C++ uniPrint({ ... }) のみ。
+                        // 💡 uni_print([1, 2]) のリストは値そのものなので展開しない
+                        if ((args.clone().len() as i64) == 1)
+                            && (name == "printv" || self.lang == "cpp")
+                        {
                             let mut a = trim_space(&(args.clone()[(0) as usize].clone()));
                             if ((&a.clone()).starts_with("[") && (&a.clone()).ends_with("]")) {
                                 let mut inner = trim_space(
@@ -2963,7 +2979,7 @@ impl RevCtx {
                         }
                         return Ok(((("print(".to_string() + &(args.join(", "))) + ")"), true));
                     }
-                    "lenv" | "Len" | "uniLen" => {
+                    "lenv" | "Len" | "uniLen" | "uni_len" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
                                 (("len(".to_string() + &(args.clone()[(0) as usize].clone()))
@@ -7371,12 +7387,34 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
     let mut c = new_rev_ctx("ruby", src);
     let mut lines = rev_lines(src.to_string(), true);
     let mut stack: Vec<String> = Vec::new();
+    // 💡 生成コードのヘルパー定義（uni_str 等・UniTask）を読み飛ばす深さ
+    let mut skip_ruby: i64 = 0;
     'lp149: for (i, raw) in lines.clone().into_iter().enumerate() {
         let i = i as i64;
         let mut raw = raw;
         c.line_no = (i + 1);
         let mut content = trim_space(&(strip_line_comment(&raw.clone(), vec!["#".to_string()])));
         if (content.clone() == "") {
+            continue 'lp149;
+        }
+        if skip_ruby > 0 {
+            if content == "end" {
+                skip_ruby -= 1;
+            } else if re_match(
+                r"^(?:def|class|module|if|unless|while|until|for|case|begin)\b",
+                &content,
+            ) || content.contains(" do |")
+                || content.ends_with(" do")
+            {
+                skip_ruby += 1;
+            }
+            continue 'lp149;
+        }
+        if c.generated
+            && (re_match(r"^def uni_(?:str|print|len|add|await)\b", &content)
+                || content == "class UniTask")
+        {
+            skip_ruby = 1;
             continue 'lp149;
         }
         'lp150: for (_, u) in vec![

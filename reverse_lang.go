@@ -88,8 +88,113 @@ func wordRe(word string) *regexp.Regexp {
 	return regexp.MustCompile(`\b` + regexp.QuoteMeta(word) + `\b`)
 }
 
+// 💡 rewriteUniAdd は生成ヘルパー uni_add(a, b) / uniAdd(a, b) を (a + b) へ戻す
+func rewriteUniAdd(s, name string) string {
+	for {
+		idx := -1
+		// 💡 文字列リテラル外の name( を探す
+		for i := 0; i+len(name) < len(s); i++ {
+			if s[i] == '"' || s[i] == '\'' {
+				q := s[i]
+				i++
+				for i < len(s) && s[i] != q {
+					if s[i] == '\\' {
+						i++
+					}
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(s[i:], name+"(") && (i == 0 || !(s[i-1] == '_' || s[i-1] >= 'a' && s[i-1] <= 'z' || s[i-1] >= 'A' && s[i-1] <= 'Z' || s[i-1] >= '0' && s[i-1] <= '9')) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return s
+		}
+		open := idx + len(name)
+		close := matchingClose(s, open)
+		if close < 0 {
+			return s
+		}
+		args := splitTop(s[open+1:close], ',')
+		if len(args) != 2 {
+			return s
+		}
+		s = s[:idx] + "(" + args[0] + " + " + args[1] + ")" + s[close+1:]
+	}
+}
+
+// 💡 renameUniCalls は生成ヘルパー呼び出し名を UniLang 組み込み名へ戻す
+func renameUniCalls(s string, pairs [][2]string) string {
+	for _, pair := range pairs {
+		s = replaceOutsideStrings(s, regexp.MustCompile(`\b`+pair[0]+`\(`), pair[1]+"(")
+	}
+	return s
+}
+
+// 💡 stripPythonUniHelpers は生成 Python の uni_* ヘルパー定義を取り除き、
+// 呼び出しを print/str/len/+ へ戻す（生成コード検出時のみ）
+func stripPythonUniHelpers(src string) string {
+	if !strings.Contains(src, "def uni_str(") {
+		return src
+	}
+	var out []string
+	skipping := false
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if regexp.MustCompile(`^def uni_(?:str|print|len|add)\(`).MatchString(trimmed) {
+			skipping = true
+			continue
+		}
+		if skipping {
+			if trimmed == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+				continue
+			}
+			skipping = false
+		}
+		line = rewriteUniAdd(line, "uni_add")
+		line = renameUniCalls(line, [][2]string{{"uni_print", "print"}, {"uni_str", "str"}, {"uni_len", "len"}})
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// 💡 stripJsUniHelpers は生成 JavaScript の uni* ヘルパー定義を取り除き、
+// 呼び出しを print/str/len/+ へ戻す（生成コード検出時のみ）
+func stripJsUniHelpers(src string) string {
+	if !strings.Contains(src, "function uniStr(") {
+		return src
+	}
+	var out []string
+	skipDepth := -1
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if skipDepth >= 0 {
+			skipDepth += braceDelta(line)
+			if skipDepth <= 0 {
+				skipDepth = -1
+			}
+			continue
+		}
+		if regexp.MustCompile(`^function uni(?:Str|Print|Len|Add)\(`).MatchString(trimmed) {
+			skipDepth = braceDelta(line)
+			if skipDepth <= 0 {
+				skipDepth = -1
+			}
+			continue
+		}
+		line = rewriteUniAdd(line, "uniAdd")
+		line = renameUniCalls(line, [][2]string{{"uniPrint", "print"}, {"uniStr", "str"}, {"uniLen", "len"}})
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
 // 📌 Python 部分集合
 func pythonToUni(src string) (string, error) {
+	src = stripPythonUniHelpers(src)
 	unsupported := []string{"import ", "from ", "yield", "with ", "global ", "nonlocal ", "assert ", "del ", "@"}
 	declared := map[string]bool{}
 	type frame struct{ indent, parent int }
@@ -296,6 +401,7 @@ func pythonLine(content string, declared map[string]bool, lineNo int) (string, b
 
 // 📌 JavaScript 部分集合
 func jsToUni(src string) (string, error) {
+	src = stripJsUniHelpers(src)
 	if strings.Contains(src, "`") {
 		return "", fmt.Errorf("javascript逆変換: テンプレートリテラルは未対応です")
 	}

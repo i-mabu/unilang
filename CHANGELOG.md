@@ -78,6 +78,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Python/JavaScript/TypeScript/Ruby/PHP generation: `print`/`str`/`len`
+  and string concatenation now format values like the interpreter
+  (`true`/`false`/`null`, `[1, a]`, `{k: 3}`, instance fields,
+  code-point `len`, argument-less `print`) via bundled `uni_str`-style
+  helpers in both the Go and Rust generators; PHP dictionaries now
+  emit associative arrays (`["k" => 3]`) instead of invalid `{...}`.
+  Reverse conversion strips the helpers and maps the calls back.
+  Note: an empty PHP dictionary and an empty list are both `[]`, so
+  `print({})` shows `[]` in PHP output.
 - Regenerated stale examples (`hello.go` missing `uniSetIndex`,
   `hello.cs` `ListOf`/`ListLit`, and other targets) with the current
   generators.

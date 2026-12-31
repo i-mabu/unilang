@@ -1464,13 +1464,15 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 			if len(args) == 1 {
 				return "(-" + args[0] + ")", true, nil
 			}
-		case "printv", "uniPrint", "Print":
+		case "printv", "uniPrint", "uni_print", "Print":
 			// 💡 C 生成は uniPrint(個数, ...)、Rust は printv(vec![...])、
 			// C++ は uniPrint({ ... }) 形式
 			if c.lang == "c" && len(args) >= 1 {
 				args = args[1:]
 			}
-			if len(args) == 1 {
+			if len(args) == 1 && (name == "printv" || c.lang == "cpp") {
+				// 💡 リスト引数を包んだ形は Rust printv / C++ uniPrint({ ... }) のみ。
+				// uni_print([1, 2]) のリストは値そのものなので展開しない
 				a := strings.TrimSpace(args[0])
 				if strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]") {
 					inner := strings.TrimSpace(a[1 : len(a)-1])
@@ -1484,7 +1486,7 @@ func (c *revCtx) callHandler(name string, args []string) (string, bool, error) {
 				}
 			}
 			return "print(" + join() + ")", true, nil
-		case "lenv", "Len", "uniLen":
+		case "lenv", "Len", "uniLen", "uni_len":
 			if len(args) == 1 {
 				return "len(" + args[0] + ")", true, nil
 			}
@@ -2035,8 +2037,8 @@ func (c *revCtx) trackVarClass(name, rhs string) {
 // 📌 生成コードの検出と前置部・ラッパーの読み飛ばし
 
 var helperNames = map[string]map[string]bool{
-	"typescript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true},
-	"javascript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true},
+	"typescript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true, "uniStr": true, "uniPrint": true, "uniLen": true, "uniAdd": true},
+	"javascript": {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true, "uniStr": true, "uniPrint": true, "uniLen": true, "uniAdd": true},
 	"go":         {"uniTypeParts": true, "uniTypeNameCompatible": true, "uniCheckType": true, "uniPrint": true, "uniStr": true, "uniNum": true, "uniTruthy": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniIndex": true, "uniSetIndex": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniDict": true, "uniCallMethod": true, "uniAwait": true},
 	"rust":       {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "index": true, "setindex": true, "strv": true, "intv": true, "pushv": true, "uni_call_method": true},
 	"java":       {"s": true, "num": true, "truthy": true, "printv": true, "add": true, "sub": true, "mul": true, "div": true, "modv": true, "neg": true, "eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true, "lenv": true, "rangev": true, "list": true, "listOf": true, "index": true, "strv": true, "intv": true, "pushv": true, "dictOf": true, "setindex": true, "callMethod": true},
@@ -2044,7 +2046,9 @@ var helperNames = map[string]map[string]bool{
 	"kotlin":     {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
 	"swift":      {"uniStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
 	"c":          {"vmake": true, "vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniJoin": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniListLen": true, "uniIndexNum": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniThrow": true, "uniCallMethod": true},
-	"php":        {"uni_str": true, "uni_add": true},
+	"php":        {"uni_str": true, "uni_add": true, "uni_print": true, "uni_len": true},
+	"python":     {"uni_str": true, "uni_add": true, "uni_print": true, "uni_len": true},
+	"ruby":       {"uni_str": true, "uni_add": true, "uni_print": true, "uni_len": true},
 	"cpp":        {"vnull": true, "vbool": true, "vnum": true, "vstr": true, "vlist": true, "vdict": true, "uniToStr": true, "uniNum": true, "uniTruthy": true, "uniPrint": true, "uniAdd": true, "uniSub": true, "uniMul": true, "uniDiv": true, "uniMod": true, "uniNeg": true, "uniEq": true, "uniNe": true, "uniLt": true, "uniLe": true, "uniGt": true, "uniGe": true, "uniLen": true, "uniRange": true, "uniList": true, "uniGet": true, "uniSet": true, "uniStrV": true, "uniInt": true, "uniPush": true, "uniCallMethod": true},
 }
 
@@ -2059,7 +2063,10 @@ func detectGenerated(lang, src string) bool {
 		"c":          {"static V uniPrint(", "typedef struct V"},
 		"cpp":        {"static V uniPrint(", "struct V {"},
 		"php":        {"function uni_str("},
-		"typescript": {"function uniCheckType("},
+		"typescript": {"function uniCheckType(", "function uniStr("},
+		"javascript": {"function uniStr("},
+		"python":     {"def uni_str("},
+		"ruby":       {"def uni_str("},
 		"go":         {"func uniCheckType(", "func uniPrint("},
 	}
 	for _, m := range markers[lang] {
@@ -4429,10 +4436,25 @@ func rubyToUni(src string) (string, error) {
 	lines := revLines(src, true)
 	type frame struct{ kind string }
 	var stack []frame
+	// 💡 生成コードのヘルパー定義（uni_str 等・UniTask）を読み飛ばす深さ
+	skipRuby := 0
+	rubyOpener := regexp.MustCompile(`^(?:def|class|module|if|unless|while|until|for|case|begin)\b`)
 	for i, raw := range lines {
 		c.lineNo = i + 1
 		content := strings.TrimSpace(stripLineComment(raw, "#"))
 		if content == "" {
+			continue
+		}
+		if skipRuby > 0 {
+			if content == "end" {
+				skipRuby--
+			} else if rubyOpener.MatchString(content) || strings.Contains(content, " do |") || strings.HasSuffix(content, " do") {
+				skipRuby++
+			}
+			continue
+		}
+		if c.generated && (regexp.MustCompile(`^def uni_(?:str|print|len|add|await)\b`).MatchString(content) || content == "class UniTask") {
+			skipRuby = 1
 			continue
 		}
 		for _, u := range []string{"require", "require_relative", "include ", "extend ", "module ", "lambda", "proc", "yield", "attr_reader", "attr_writer", "private", "protected", "public", "alias ", "undef ", "BEGIN", "END"} {
