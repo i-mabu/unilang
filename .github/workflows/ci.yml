@@ -1,4 +1,4 @@
-# 📌 CI（vet・テスト・クロスビルド確認）
+# 📌 CI（Go: vet・テスト・クロスビルド確認 / Rust: テスト）
 name: CI
 
 on:
@@ -31,3 +31,15 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -o dist/unilang-windows-amd64.exe .
           GOOS=darwin GOARCH=arm64 go build -o dist/unilang-darwin-arm64 .
           ls -l dist/
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Rust binary
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --release --locked

@@ -5,7 +5,7 @@ fun uniStr(v: Any?): String {
         is Double -> if (v == Math.floor(v)) v.toLong().toString() else v.toString()
         is String -> v
         is List<*> -> "[" + v.joinToString(", ") { uniStr(it) } + "]"
-        is Map<*, *> -> "{" + v.entries.joinToString(", ") { it.key.toString() + ": " + uniStr(it.value) } + "}"
+        is Map<*, *> -> if (v.containsKey("__uni_lambda") && v.containsKey("__uni_env")) "<lambda>" else "{" + v.entries.filter { !it.key.toString().startsWith("_uni_priv_") }.joinToString(", ") { it.key.toString() + ": " + uniStr(it.value) } + "}"
         else -> v.toString()
     }
 }
@@ -58,6 +58,103 @@ fun uniSet(a: Any?, idx: Any?, v: Any?) {
 fun uniStrV(a: Any?): Any? = uniStr(a)
 fun uniInt(a: Any?): Any? = Math.floor(uniNum(a))
 fun uniPush(a: Any?, b: Any?): Any? { val o = uniList(a).toMutableList(); o.add(b); return o }
+
+fun uniTypeParts(t: String): List<String> {
+    val i = t.indexOf('<')
+    if (i < 0 || !t.endsWith(">")) return listOf(t)
+    val inner = t.substring(i + 1, t.length - 1)
+    val args = mutableListOf<String>()
+    var depth = 0
+    var start = 0
+    for (j in inner.indices) {
+        when (inner[j]) {
+            '<' -> depth++
+            '>' -> depth--
+            ',' -> if (depth == 0) {
+                args.add(inner.substring(start, j).trim())
+                start = j + 1
+            }
+        }
+    }
+    args.add(inner.substring(start).trim())
+    return listOf(t.substring(0, i)) + args
+}
+fun uniActualType(v: Any?): String = when (v) {
+    null -> "null"
+    is Boolean -> "bool"
+    is Number -> if (uniNum(v) == Math.floor(uniNum(v))) "int" else "float"
+    is String -> "string"
+    is List<*> -> "list"
+    is Map<*, *> -> {
+        val cls = v["__class"] as? String
+        if (cls != null) {
+            val tags = v["__typeArgs"] as? List<*>
+            if (!tags.isNullOrEmpty()) cls + "<" + tags.joinToString(",") { uniStr(it) } + ">" else cls
+        } else "dict"
+    }
+    else -> v.javaClass.simpleName
+}
+fun uniTypeNameCompatible(want: String, got: String): Boolean {
+    if (want == got || want == "unknown" || got == "unknown" || want == "any" || got == "any") return true
+    if (want == "float" && got == "int") return true
+    val wp = uniTypeParts(want)
+    val gp = uniTypeParts(got)
+    if (wp[0] != gp[0] || wp.size != gp.size) return false
+    for (i in 1 until wp.size) {
+        if (!uniTypeNameCompatible(wp[i], gp[i])) return false
+    }
+    return true
+}
+fun uniCheckType(v: Any?, wantObj: Any?, allowedObj: Any?): Any? {
+    val want = uniStr(wantObj)
+    val allowed = uniStr(allowedObj)
+    val parts = uniTypeParts(want)
+    var ok = true
+    when (parts[0]) {
+        "any", "unknown" -> return v
+        "int" -> ok = v is Number && uniNum(v) == Math.floor(uniNum(v))
+        "float" -> ok = v is Number
+        "string" -> ok = v is String
+        "bool" -> ok = v is Boolean
+        "null", "void" -> ok = v == null
+        "list" -> {
+            ok = v is List<*>
+            if (ok && parts.size > 1) {
+                for (e in v as List<*>) uniCheckType(e, parts[1], "")
+            }
+        }
+        "dict" -> {
+            ok = v is Map<*, *>
+            if (ok && parts.size > 2) {
+                for ((k, e) in v as Map<*, *>) {
+                    if (k == "__class" || k == "__typeArgs") continue
+                    uniCheckType(e, parts[2], "")
+                }
+            }
+        }
+        else -> {
+            if (allowed.isEmpty()) return v
+            ok = v is MutableMap<*, *>
+            if (ok) {
+                @Suppress("UNCHECKED_CAST")
+                val m = v as MutableMap<String, Any?>
+                val cls = uniStr(m["__class"])
+                ok = allowed.split(",").contains(cls)
+                if (ok && parts.size > 1) {
+                    val tags = m["__typeArgs"] as? List<*>
+                    if (tags != null) {
+                        ok = tags.size == parts.size - 1 &&
+                            (1 until parts.size).all { uniTypeNameCompatible(parts[it], uniStr(tags[it - 1])) }
+                    } else {
+                        m["__typeArgs"] = parts.drop(1).toMutableList<Any?>()
+                    }
+                }
+            }
+        }
+    }
+    if (!ok) throw Exception("型検査エラー: 期待 " + want + "、実際 " + uniActualType(v))
+    return v
+}
 
 fun total(xs: Any?): Any? {
     var sum: Any? = 0.0

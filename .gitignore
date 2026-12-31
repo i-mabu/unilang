@@ -3,3 +3,7 @@
 /unilang.exe
 /dist/
 *.test
+
+# 📌 Rustビルド生成物
+/rust/target/
+*.rs.bk

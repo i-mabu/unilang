@@ -1,4 +1,4 @@
-# 📌 タグで単一バイナリをReleaseへ添付する
+# 📌 タグでGo/Rust単一バイナリをReleaseへ添付する
 name: Release
 
 on:
@@ -9,7 +9,57 @@ permissions:
   contents: write
 
 jobs:
+  # 💡 Rust版はクロスコンパイルせず、各OS/アーキテクチャのネイティブランナーでビルドする
+  build-rust:
+    name: Rust standalone (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: unilang-rust-linux-amd64
+            bin: unilang
+          - os: ubuntu-24.04-arm
+            asset: unilang-rust-linux-arm64
+            bin: unilang
+          - os: windows-latest
+            asset: unilang-rust-windows-amd64.exe
+            bin: unilang.exe
+          - os: macos-14
+            asset: unilang-rust-darwin-arm64
+            bin: unilang
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Rust binary
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --locked
+      - name: Smoke check and stage asset
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          actual="$("./rust/target/release/${{ matrix.bin }}" --version)"
+          echo "$actual"
+          if [ "$actual" != "unilang $version" ]; then
+            echo "Rust版バイナリの version がタグ $GITHUB_REF_NAME と一致しません"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "rust/target/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
   release:
+    needs: build-rust
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -24,10 +74,20 @@ jobs:
             echo "main.go の version がタグ $GITHUB_REF_NAME と一致しません"
             exit 1
           }
+          grep -q "^version = \"$version\"" rust/Cargo.toml || {
+            echo "rust/Cargo.toml の version がタグ $GITHUB_REF_NAME と一致しません"
+            exit 1
+          }
       - name: Test
         run: |
           go vet .
           go test .
+      - name: Download Rust assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: unilang-rust-*
+          path: dist
+          merge-multiple: true
       - name: Build binaries
         env:
           CGO_ENABLED: "0"
@@ -37,6 +97,16 @@ jobs:
           GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/unilang-linux-arm64 .
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/unilang-windows-amd64.exe .
           GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/unilang-darwin-arm64 .
+          for asset in \
+            unilang-rust-linux-amd64 \
+            unilang-rust-linux-arm64 \
+            unilang-rust-windows-amd64.exe \
+            unilang-rust-darwin-arm64; do
+            test -f "dist/$asset" || {
+              echo "Rust資産 dist/$asset がありません"
+              exit 1
+            }
+          done
           cd dist && sha256sum unilang-* > SHA256SUMS && cat SHA256SUMS
       - name: Create release notes
         run: |
@@ -55,9 +125,12 @@ jobs:
             cat /tmp/changelog-section.md
             echo ""
             echo "## 添付ファイル"
-            echo "- unilang-linux-amd64 / unilang-linux-arm64"
-            echo "- unilang-windows-amd64.exe"
-            echo "- unilang-darwin-arm64"
+            echo "- unilang-linux-amd64 / unilang-linux-arm64（Go版）"
+            echo "- unilang-windows-amd64.exe（Go版）"
+            echo "- unilang-darwin-arm64（Go版）"
+            echo "- unilang-rust-linux-amd64 / unilang-rust-linux-arm64（Rust版）"
+            echo "- unilang-rust-windows-amd64.exe（Rust版）"
+            echo "- unilang-rust-darwin-arm64（Rust版）"
             echo "- SHA256SUMS（照合用）"
           } > /tmp/release-notes.md
           cat /tmp/release-notes.md
@@ -72,4 +145,8 @@ jobs:
             dist/unilang-linux-arm64 \
             dist/unilang-windows-amd64.exe \
             dist/unilang-darwin-arm64 \
+            dist/unilang-rust-linux-amd64 \
+            dist/unilang-rust-linux-arm64 \
+            dist/unilang-rust-windows-amd64.exe \
+            dist/unilang-rust-darwin-arm64 \
             dist/SHA256SUMS
