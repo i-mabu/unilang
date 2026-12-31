@@ -1,5 +1,7 @@
 # 貢献ガイド
 
+![UniLang 説明画像：変換循環するファイル群と球体](assets/unilang-docs.jpg)
+
 UniLang への貢献ありがとうございます。本書は日本語版が正本です。
 英語 README（`README.en.md`）は日本語 README（`README.md`）へ追随させ、
 設計書・変更履歴・本書・[SECURITY.md](SECURITY.md) も日本語を正本とします。

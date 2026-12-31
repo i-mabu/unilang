@@ -8,6 +8,7 @@
 
 ## [Unreleased]
 
+- docs・CONTRIBUTING・SECURITY等へ説明画像と流れ図を追加しました。
 - READMEへ生成バナー画像を追加しました。
 
 次版は **v0.2.0** を提案します（未リリース。タグ付け・公開は承認待ち）。
