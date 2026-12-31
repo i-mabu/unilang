@@ -122,12 +122,8 @@ pub fn generate(prog: &Program, target: &str) -> Result<String, String> {
             }
             if crate::transform::program_has_call(prog, "uniCheckType") {
                 match target {
-                    "python" => {
-                        g.sb.push_str(crate::checkhelpers::PYTHON_CHECK_HELPER)
-                    }
-                    "javascript" => {
-                        g.sb.push_str(crate::checkhelpers::JS_CHECK_HELPER)
-                    }
+                    "python" => g.sb.push_str(crate::checkhelpers::PYTHON_CHECK_HELPER),
+                    "javascript" => g.sb.push_str(crate::checkhelpers::JS_CHECK_HELPER),
                     "ruby" => g.sb.push_str(crate::checkhelpers::RUBY_CHECK_HELPER),
                     "php" => g.sb.push_str(crate::checkhelpers::PHP_CHECK_HELPER),
                     _ => {}
@@ -492,9 +488,10 @@ fn go_dispatch(classes: &[Rc<ClassDecl>], info: Option<&TypedInfo>) -> String {
                 format!("[{}]", vec!["any"; sig.type_params.len()].join(", "))
             };
             sb.push_str(&format!(
-                "    case {}:\n        return {}{}({})\n",
+                "    case {}:\n        return {}_{}{}({})\n",
                 quote(&format!("{}.{}", c.name, m.name)),
-                format!("{}_{}", c.name, m.name),
+                c.name,
+                m.name,
                 instantiation,
                 call_args.join(", ")
             ));
@@ -619,7 +616,7 @@ pub(crate) fn format_float_g(v: f64) -> String {
     let digits = digits.trim_end_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     // 💡 最短精度では指数が -4 未満または 6 以上で指数表記になる
-    if exp < -4 || exp >= 6 {
+    if !(-4..6).contains(&exp) {
         let mut out = String::new();
         out.push_str(sign);
         out.push_str(&digits[..1]);
@@ -2882,16 +2879,12 @@ impl Gen {
         match name {
             "print" => match self.target.as_str() {
                 "python" | "ruby" | "php" => return Ok(format!("uni_print({})", joined)),
-                "javascript" | "typescript" | "go" => {
-                    return Ok(format!("uniPrint({})", joined))
-                }
+                "javascript" | "typescript" | "go" => return Ok(format!("uniPrint({})", joined)),
                 _ => {}
             },
             "len" => match self.target.as_str() {
                 "python" | "ruby" | "php" => return Ok(format!("uni_len({})", joined)),
-                "javascript" | "typescript" | "go" => {
-                    return Ok(format!("uniLen({})", joined))
-                }
+                "javascript" | "typescript" | "go" => return Ok(format!("uniLen({})", joined)),
                 _ => {}
             },
             "range" => match self.target.as_str() {
@@ -2906,9 +2899,7 @@ impl Gen {
             },
             "str" => match self.target.as_str() {
                 "python" | "ruby" | "php" => return Ok(format!("uni_str({})", joined)),
-                "javascript" | "typescript" | "go" => {
-                    return Ok(format!("uniStr({})", joined))
-                }
+                "javascript" | "typescript" | "go" => return Ok(format!("uniStr({})", joined)),
                 _ => {}
             },
             "int" => match self.target.as_str() {

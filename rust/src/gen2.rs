@@ -61,9 +61,10 @@ impl Gen2 {
                             call_args.push(format!("args[{}]", i));
                         }
                         self.line(&format!(
-                            "{} -> return {}({})",
+                            "{} -> return {}_{}({})",
                             quote_go(&format!("{}.{}", c.name, m.name)),
-                            format!("{}_{}", c.name, m.name),
+                            c.name,
+                            m.name,
                             call_args.join(", ")
                         ));
                     }
@@ -91,9 +92,10 @@ impl Gen2 {
                             call_args.push(format!("args[{}]", i));
                         }
                         self.line(&format!(
-                            "case {}: return try {}({})",
+                            "case {}: return try {}_{}({})",
                             quote_go(&format!("{}.{}", c.name, m.name)),
-                            format!("{}_{}", c.name, m.name),
+                            c.name,
+                            m.name,
                             call_args.join(", ")
                         ));
                     }
@@ -121,10 +123,11 @@ impl Gen2 {
                             call_args.push(format!("args[{}]", i));
                         }
                         self.line(&format!(
-                            "if (strcmp(cls, {}) == 0 && strcmp(name, {}) == 0) return {}({});",
+                            "if (strcmp(cls, {}) == 0 && strcmp(name, {}) == 0) return {}_{}({});",
                             quote_go(&c.name),
                             quote_go(&m.name),
-                            format!("{}_{}", c.name, m.name),
+                            c.name,
+                            m.name,
                             call_args.join(", ")
                         ));
                     }
@@ -153,9 +156,10 @@ impl Gen2 {
                             call_args.push(format!("args[{}]", i));
                         }
                         self.line(&format!(
-                            "if (key == {}) return {}({});",
+                            "if (key == {}) return {}_{}({});",
                             quote_go(&format!("{}.{}", c.name, m.name)),
-                            format!("{}_{}", c.name, m.name),
+                            c.name,
+                            m.name,
                             call_args.join(", ")
                         ));
                     }
@@ -474,7 +478,11 @@ impl Gen2 {
         finally: &[Node],
         has_catch_flag: bool,
     ) -> Result<(), String> {
-        let catch_var = if catch_var.is_empty() { "_e" } else { catch_var };
+        let catch_var = if catch_var.is_empty() {
+            "_e"
+        } else {
+            catch_var
+        };
         let has_catch = has_catch_flag || !catch.is_empty();
         let has_finally = !finally.is_empty();
         match self.target.as_str() {
@@ -1128,7 +1136,6 @@ fn is_print_go(c: char) -> bool {
             | '\u{e0100}'..='\u{e01ef}'
     )
 }
-
 
 // 📌 Kotlin/Swift/C/C++ 生成コード用タスク（遅延実行・結果キャッシュ・例外は await 時）
 // 💡 Kotlin 用非同期ランタイム（Go版そのまま）

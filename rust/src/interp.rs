@@ -48,7 +48,6 @@ impl OrderedMap {
         }
     }
 
-
     // 💡 取得値を所有権ごと取り出す補助
     pub fn get_cloned(&self, key: &str) -> Option<Value> {
         self.vals.get(key).cloned()
@@ -130,13 +129,15 @@ impl fmt::Display for EvalError {
 type EvalResult<T> = Result<T, EvalError>;
 
 // 📌 async関数の遅延実行タスク（awaitで初めて実行し結果をキャッシュする）
+// 💡 遅延実行タスクの本体クロージャ型
+type TaskFn = Box<dyn FnOnce() -> EvalResult<Value>>;
+
 pub struct Task {
-    run: RefCell<Option<Box<dyn FnOnce() -> EvalResult<Value>>>>,
+    run: RefCell<Option<TaskFn>>,
     cache: RefCell<Option<EvalResult<Value>>>,
 }
 
 impl Task {
-
     fn from_internal<F>(run: F) -> Self
     where
         F: FnOnce() -> EvalResult<Value> + 'static,
@@ -146,7 +147,6 @@ impl Task {
             cache: RefCell::new(None),
         }
     }
-
 
     // 💡 内部用awaitはthrowされた値を保持したまま返す（try/catch用）
     fn await_internal(&self) -> EvalResult<Value> {
@@ -227,7 +227,6 @@ impl Env {
         }
     }
 
-
     // 💡 get は親環境まで辿って変数を探す
     pub fn get(&self, name: &str) -> Option<Value> {
         if let Some(v) = self.vars.get(name) {
@@ -238,7 +237,6 @@ impl Env {
             None => None,
         }
     }
-
 
     // 💡 assign_in_place は代入しつつ、変数を所有する環境の known_types も更新する
     fn assign_and_update_known(
@@ -367,7 +365,7 @@ fn format_num(x: f64) -> String {
         return if x > 0.0 { "+Inf" } else { "-Inf" }.to_string();
     }
     if x.fract() == 0.0 {
-        if x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+        if (-9223372036854775808.0..9223372036854775808.0).contains(&x) {
             return format!("{}", x as i64);
         }
         return format!("{:.0}", x);
@@ -444,7 +442,6 @@ fn index_of(v: &Value) -> EvalResult<usize> {
     }
     Ok(n as usize)
 }
-
 
 // 💡 classes_map は現在のクラス表を複製して返す（実行時検査用）
 fn classes_map(env: &EnvRef) -> HashMap<String, Rc<ClassDecl>> {
@@ -526,7 +523,9 @@ fn all_type_param_set(env: &EnvRef) -> HashSet<String> {
 // 💡 estimate_known_type は式の推定型を返す（添字代入・push・別名の検査用）
 fn estimate_known_type(env: &EnvRef, n: &Node) -> String {
     use crate::runtimecheck::{enforced_field_types, infer_type_from_value, unify_type};
-    use crate::typecheck::{is_numeric, normalize_type, num_type, subst_type, type_base_args, unify_elem};
+    use crate::typecheck::{
+        is_numeric, normalize_type, num_type, subst_type, type_base_args, unify_elem,
+    };
     match n {
         Node::Num(v) => num_type(*v),
         Node::Str(_) => "string".to_string(),
@@ -597,15 +596,17 @@ fn estimate_known_type(env: &EnvRef, n: &Node) -> String {
             }
             String::new()
         }
-        Node::Call { name, args, type_args } => {
+        Node::Call {
+            name,
+            args,
+            type_args,
+        } => {
             match name.as_str() {
                 "len" | "int" => return "int".to_string(),
                 "str" => return "string".to_string(),
                 "range" => return "list<int>".to_string(),
-                "push" => {
-                    if !args.is_empty() {
-                        return estimate_known_type(env, &args[0]);
-                    }
+                "push" if !args.is_empty() => {
+                    return estimate_known_type(env, &args[0]);
                 }
                 _ => {}
             }
@@ -697,16 +698,15 @@ fn exec(env: &EnvRef, stmts: &[Node]) -> EvalResult<Flow> {
 fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
     match stmt {
         Node::Let {
-            name,
-            val,
-            type_,
-            ..
+            name, val, type_, ..
         } => {
             let v = eval(env, val)?;
             if !type_.is_empty() {
                 let want = resolve_type(env, type_);
                 check_resolved(env, &v, &want)?;
-                env.borrow_mut().var_types.insert(name.clone(), want.clone());
+                env.borrow_mut()
+                    .var_types
+                    .insert(name.clone(), want.clone());
                 env.borrow_mut().known_types.insert(name.clone(), want);
             } else {
                 env.borrow_mut().var_types.remove(name);
@@ -758,8 +758,7 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
                     {
                         let obj_type = estimate_known_type(env, &obj_node);
                         if !obj_type.is_empty() {
-                            let (base, targs) =
-                                crate::typecheck::type_base_args(&obj_type);
+                            let (base, targs) = crate::typecheck::type_base_args(&obj_type);
                             if base == "list" && !targs.is_empty() {
                                 check_resolved(env, &v, &targs[0])?;
                             }
@@ -812,8 +811,7 @@ fn exec_one(env: &EnvRef, stmt: &Node) -> EvalResult<Flow> {
                                             }
                                         }
                                     }
-                                    let want =
-                                        crate::typecheck::subst_type(&ft, &merged);
+                                    let want = crate::typecheck::subst_type(&ft, &merged);
                                     check_resolved(env, &v, &want)?;
                                 }
                             }
@@ -1327,34 +1325,31 @@ fn call(env: &EnvRef, name: &str, arg_nodes: &[Node], type_args: &[String]) -> E
             out.push(item);
             return Ok(Value::List(Rc::new(RefCell::new(out))));
         }
-        "uniCheckType" => {
-            if args.len() >= 2 {
-                let want = stringify(&args[1]);
-                let allowed = if args.len() >= 3 {
-                    stringify(&args[2])
-                } else {
-                    String::new()
-                };
-                let (base, _) = crate::typecheck::type_base_args(
-                    &crate::typecheck::normalize_type(&want),
-                );
-                match base.as_str() {
-                    "" | "unknown" | "any" | "int" | "float" | "string" | "bool" | "null"
-                    | "void" | "list" | "dict" => {}
-                    _ => {
-                        if allowed.is_empty() {
-                            return Ok(args[0].clone());
-                        }
+        "uniCheckType" if args.len() >= 2 => {
+            let want = stringify(&args[1]);
+            let allowed = if args.len() >= 3 {
+                stringify(&args[2])
+            } else {
+                String::new()
+            };
+            let (base, _) =
+                crate::typecheck::type_base_args(&crate::typecheck::normalize_type(&want));
+            match base.as_str() {
+                "" | "unknown" | "any" | "int" | "float" | "string" | "bool" | "null" | "void"
+                | "list" | "dict" => {}
+                _ => {
+                    if allowed.is_empty() {
+                        return Ok(args[0].clone());
                     }
                 }
-                crate::runtimecheck::check_value_type(
-                    &args[0],
-                    &want,
-                    &classes_map(env),
-                    &HashSet::new(),
-                )?;
-                return Ok(args[0].clone());
             }
+            crate::runtimecheck::check_value_type(
+                &args[0],
+                &want,
+                &classes_map(env),
+                &HashSet::new(),
+            )?;
+            return Ok(args[0].clone());
         }
         _ => {}
     }
@@ -1468,55 +1463,55 @@ fn run_fn_body(
     bindings: HashMap<String, String>,
     has_pt: bool,
 ) -> EvalResult<Value> {
-        let child = child_env(caller);
-        if !decl.defining_class.is_empty() {
-            let cls = caller
-                .borrow()
-                .classes
-                .borrow()
-                .get(&decl.defining_class)
-                .cloned();
-            child.borrow_mut().caller_class = cls;
+    let child = child_env(caller);
+    if !decl.defining_class.is_empty() {
+        let cls = caller
+            .borrow()
+            .classes
+            .borrow()
+            .get(&decl.defining_class)
+            .cloned();
+        child.borrow_mut().caller_class = cls;
+    }
+    {
+        let mut c = child.borrow_mut();
+        if !decl.return_type.is_empty() {
+            c.return_type = crate::typecheck::subst_type(&decl.return_type, &bindings);
         }
-        {
-            let mut c = child.borrow_mut();
-            if !decl.return_type.is_empty() {
-                c.return_type = crate::typecheck::subst_type(&decl.return_type, &bindings);
+        for (i, (param, arg)) in decl.params.iter().zip(args).enumerate() {
+            let owned = param.clone();
+            if !c.vars.contains_key(&owned) {
+                c.order.push(owned.clone());
             }
-            for (i, (param, arg)) in decl.params.iter().zip(args.into_iter()).enumerate() {
-                let owned = param.clone();
-                if !c.vars.contains_key(&owned) {
-                    c.order.push(owned.clone());
-                }
-                c.vars.insert(owned.clone(), arg);
-                if has_pt && i < decl.param_types.len() && !decl.param_types[i].is_empty() {
-                    let want = crate::typecheck::subst_type(&decl.param_types[i], &bindings);
-                    c.var_types.insert(owned.clone(), want.clone());
-                    c.known_types.insert(owned, want);
-                } else if !has_pt && i < decl.type_params.len() {
-                    if let Some(bound) = bindings.get(&decl.type_params[i]) {
-                        if !bound.is_empty() {
-                            c.known_types.insert(owned, bound.clone());
-                        }
+            c.vars.insert(owned.clone(), arg);
+            if has_pt && i < decl.param_types.len() && !decl.param_types[i].is_empty() {
+                let want = crate::typecheck::subst_type(&decl.param_types[i], &bindings);
+                c.var_types.insert(owned.clone(), want.clone());
+                c.known_types.insert(owned, want);
+            } else if !has_pt && i < decl.type_params.len() {
+                if let Some(bound) = bindings.get(&decl.type_params[i]) {
+                    if !bound.is_empty() {
+                        c.known_types.insert(owned, bound.clone());
                     }
                 }
             }
-            if !bindings.is_empty() {
-                c.type_bindings = bindings;
-            }
         }
-        match exec(&child, &decl.body)? {
-            Flow::Return(v) => Ok(v),
-            Flow::Throw(v) => Err(EvalError::Thrown(v)),
-            _ => {
-                let v = Value::Null;
-                let return_type = child.borrow().return_type.clone();
-                if !return_type.is_empty() {
-                    check_resolved(&child, &v, &return_type)?;
-                }
-                Ok(v)
-            }
+        if !bindings.is_empty() {
+            c.type_bindings = bindings;
         }
+    }
+    match exec(&child, &decl.body)? {
+        Flow::Return(v) => Ok(v),
+        Flow::Throw(v) => Err(EvalError::Thrown(v)),
+        _ => {
+            let v = Value::Null;
+            let return_type = child.borrow().return_type.clone();
+            if !return_type.is_empty() {
+                check_resolved(&child, &v, &return_type)?;
+            }
+            Ok(v)
+        }
+    }
 }
 
 // 💡 lookup_class は環境の連なりからクラス定義を探す
@@ -1531,9 +1526,9 @@ fn lookup_class(env: &EnvRef, name: &str) -> Option<Rc<ClassDecl>> {
         if found.is_some() {
             return found;
         }
-        match parent {
-            Some(parent) => cur = parent,
-            None => return None,
+        {
+            let parent = parent?;
+            cur = parent
         }
     }
 }
@@ -1550,9 +1545,9 @@ fn lookup_fn(env: &EnvRef, name: &str) -> Option<Rc<FnDecl>> {
         if found.is_some() {
             return found;
         }
-        match parent {
-            Some(parent) => cur = parent,
-            None => return None,
+        {
+            let parent = parent?;
+            cur = parent
         }
     }
 }
@@ -1953,7 +1948,10 @@ fn run_method_body(
             env_set(&child, param, args[i].clone());
             if i < method.param_types.len() && !method.param_types[i].is_empty() {
                 let want = crate::typecheck::subst_type(&method.param_types[i], &bindings);
-                child.borrow_mut().var_types.insert(param.clone(), want.clone());
+                child
+                    .borrow_mut()
+                    .var_types
+                    .insert(param.clone(), want.clone());
                 child.borrow_mut().known_types.insert(param.clone(), want);
             } else if !has_annot(&method.param_types) && i < method.type_params.len() {
                 if let Some(bound) = bindings.get(&method.type_params[i]) {
@@ -2130,9 +2128,7 @@ fn sanitize_env_value(v: &Value) -> Value {
                 privates: inst.privates.clone(),
                 type_args: RefCell::new(inst.type_args.borrow().clone()),
             });
-            if let Value::Map(fields) =
-                sanitize_env_value(&Value::Map(inst.fields.clone()))
-            {
+            if let Value::Map(fields) = sanitize_env_value(&Value::Map(inst.fields.clone())) {
                 *cp.fields.borrow_mut() = fields.borrow().clone();
             }
             Value::Instance(cp)

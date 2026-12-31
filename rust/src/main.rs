@@ -26,8 +26,19 @@ use std::process::ExitCode;
 const VERSION: &str = "0.2.0";
 
 const LANG_TARGETS: &[&str] = &[
-    "python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp",
-    "kotlin", "swift", "c", "cpp",
+    "python",
+    "javascript",
+    "typescript",
+    "go",
+    "ruby",
+    "php",
+    "rust",
+    "java",
+    "csharp",
+    "kotlin",
+    "swift",
+    "c",
+    "cpp",
 ];
 const FORMAT_TARGETS: &[&str] = &["json", "yaml", "toml", "xml", "csv", "markdown", "html"];
 

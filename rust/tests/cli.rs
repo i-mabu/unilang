@@ -228,7 +228,8 @@ fn class_features_all_targets() {
 fn lambda_general_switch_break_finally_crossing() {
     // 💡 一般式ラムダ・switch arm 内 break・finally 跨ぎを全13ターゲット往復で確認する
     let cases: [(&str, &str); 2] = [
-        (r#"fn apply(f, x) { return f(x) }
+        (
+            r#"fn apply(f, x) { return f(x) }
 print(apply(lambda(v) v * 2, 21))
 let c = 0
 let inc = lambda() { c = c + 1 return c }
@@ -305,7 +306,8 @@ fn finCatchReturn() {
   try { throw "x" } catch e { return 7 } finally { print("fin-catch") }
 }
 print(finCatchReturn())
-"#, r#"42
+"#,
+            r#"42
 1
 2
 11
@@ -338,8 +340,10 @@ fin-throw
 boom
 fin-catch
 7
-"#),
-        (r#"async fn fetch(x) { return x + 1 }
+"#,
+        ),
+        (
+            r#"async fn fetch(x) { return x + 1 }
 let af = async lambda(x) x + 2
 print(await af(40))
 print(await fetch(41))
@@ -379,7 +383,8 @@ print(j)
 print(lambda(x) x + 1)
 print([lambda(x) x])
 try { print(len(lambda(x) x)) } catch e { print(e) }
-"#, r#"42
+"#,
+            r#"42
 42
 42
 型検査エラー: 期待 int、実際 string
@@ -397,28 +402,59 @@ fin-break
 <lambda>
 [<lambda>]
 ラムダの長さは取得できません
-"#),
+"#,
+        ),
     ];
     for (src, want) in cases {
         let out = run_src(src);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(stdout(&out), want);
         let mut f = tempfile_path();
         f.write_all(src.as_bytes()).unwrap();
         let path = f.path().to_string_lossy().to_string();
         for target in [
-            "python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp",
-            "kotlin", "swift", "c", "cpp",
+            "python",
+            "javascript",
+            "typescript",
+            "go",
+            "ruby",
+            "php",
+            "rust",
+            "java",
+            "csharp",
+            "kotlin",
+            "swift",
+            "c",
+            "cpp",
         ] {
             let gen = run_cli(&["convert", "--to", target, &path]);
-            assert!(gen.status.success(), "{}生成: {}", target, String::from_utf8_lossy(&gen.stderr));
+            assert!(
+                gen.status.success(),
+                "{}生成: {}",
+                target,
+                String::from_utf8_lossy(&gen.stderr)
+            );
             let mut gf = tempfile_path();
             gf.write_all(&gen.stdout).unwrap();
             let gpath = gf.path().to_string_lossy().to_string();
             let rev = run_cli(&["convert", "--from", target, &gpath]);
-            assert!(rev.status.success(), "{}逆変換: {}", target, String::from_utf8_lossy(&rev.stderr));
+            assert!(
+                rev.status.success(),
+                "{}逆変換: {}",
+                target,
+                String::from_utf8_lossy(&rev.stderr)
+            );
             let rerun = run_src(&stdout(&rev));
-            assert!(rerun.status.success(), "{}往復実行: {}", target, String::from_utf8_lossy(&rerun.stderr));
+            assert!(
+                rerun.status.success(),
+                "{}往復実行: {}",
+                target,
+                String::from_utf8_lossy(&rerun.stderr)
+            );
             assert_eq!(stdout(&rerun), want, "{}往復不一致", target);
         }
     }
@@ -431,7 +467,11 @@ fin-break
         "class C { fn m() { let f = lambda() super.m() return f() } }\nprint(C().m())\n",
         "let f = print\n",
     ] {
-        assert!(!run_src(bad).status.success(), "検査エラーになるはず: {}", bad);
+        assert!(
+            !run_src(bad).status.success(),
+            "検査エラーになるはず: {}",
+            bad
+        );
     }
 }
 
@@ -556,17 +596,54 @@ fn reverse_round_trip_all_targets() {
         let mut f = tempfile_path();
         f.write_all(src.as_bytes()).unwrap();
         let path = f.path().to_string_lossy().to_string();
-        for target in ["python","javascript","typescript","go","ruby","php","rust","java","csharp","kotlin","swift","c","cpp"] {
-            let gen = run_cli(&["convert","--to",target,&path]);
-            assert!(gen.status.success(), "{}/{}生成: {}", name, target, String::from_utf8_lossy(&gen.stderr));
+        for target in [
+            "python",
+            "javascript",
+            "typescript",
+            "go",
+            "ruby",
+            "php",
+            "rust",
+            "java",
+            "csharp",
+            "kotlin",
+            "swift",
+            "c",
+            "cpp",
+        ] {
+            let gen = run_cli(&["convert", "--to", target, &path]);
+            assert!(
+                gen.status.success(),
+                "{}/{}生成: {}",
+                name,
+                target,
+                String::from_utf8_lossy(&gen.stderr)
+            );
             let mut gf = tempfile_path();
             gf.write_all(&gen.stdout).unwrap();
             let gpath = gf.path().to_string_lossy().to_string();
-            let rev = run_cli(&["convert","--from",target,&gpath]);
-            assert!(rev.status.success(), "{}/{}逆変換: {}", name, target, String::from_utf8_lossy(&rev.stderr));
-            assert!(!stdout(&rev).contains("uniTruthy"), "{}/{}: uniTruthy残留", name, target);
+            let rev = run_cli(&["convert", "--from", target, &gpath]);
+            assert!(
+                rev.status.success(),
+                "{}/{}逆変換: {}",
+                name,
+                target,
+                String::from_utf8_lossy(&rev.stderr)
+            );
+            assert!(
+                !stdout(&rev).contains("uniTruthy"),
+                "{}/{}: uniTruthy残留",
+                name,
+                target
+            );
             let rerun = run_src(&stdout(&rev));
-            assert!(rerun.status.success(), "{}/{}往復実行: {}", name, target, String::from_utf8_lossy(&rerun.stderr));
+            assert!(
+                rerun.status.success(),
+                "{}/{}往復実行: {}",
+                name,
+                target,
+                String::from_utf8_lossy(&rerun.stderr)
+            );
             assert_eq!(stdout(&rerun), want, "{}/{}往復不一致", name, target);
         }
     }
@@ -598,30 +675,55 @@ fn reverse_handwritten_expansion() {
         let mut f = tempfile_path();
         f.write_all(src.as_bytes()).unwrap();
         let path = f.path().to_string_lossy().to_string();
-        let rev = run_cli(&["convert","--from",lang,&path]);
-        assert!(rev.status.success(), "{}逆変換: {}", lang, String::from_utf8_lossy(&rev.stderr));
+        let rev = run_cli(&["convert", "--from", lang, &path]);
+        assert!(
+            rev.status.success(),
+            "{}逆変換: {}",
+            lang,
+            String::from_utf8_lossy(&rev.stderr)
+        );
         let rerun = run_src(&stdout(&rev));
-        assert!(rerun.status.success(), "{}往復実行: {}", lang, String::from_utf8_lossy(&rerun.stderr));
+        assert!(
+            rerun.status.success(),
+            "{}往復実行: {}",
+            lang,
+            String::from_utf8_lossy(&rerun.stderr)
+        );
         assert_eq!(stdout(&rerun), want, "{}出力不一致", lang);
     }
-    let bad: [(&str,&str); 11] = [
-        ("python","import math\nprint(math.sqrt(9))\n"),
-        ("python","from math import sqrt\nprint(sqrt(9))\n"),
-        ("javascript","import fs from 'fs';\nconsole.log(1);\n"),
-        ("javascript","const fs = require('fs');\nconsole.log(1);\n"),
-        ("typescript","import { x } from './m';\nconsole.log(x);\n"),
-        ("php","<?php\nuse Foo\\Bar;\necho 1;\n"),
-        ("rust","use std::collections::HashMap;\nfn main() { println!(\"{}\", 1); }\n"),
-        ("kotlin","import kotlin.math.sqrt\nfun main() { println(sqrt(9.0)) }\n"),
-        ("ruby","require 'json'\nputs 1\n"),
-        ("go","package main\nfunc f() {}\nfunc main() { go f() }\n"),
-        ("go","package main\nfunc main() { ch := make(chan int); println(ch) }\n"),
+    let bad: [(&str, &str); 11] = [
+        ("python", "import math\nprint(math.sqrt(9))\n"),
+        ("python", "from math import sqrt\nprint(sqrt(9))\n"),
+        ("javascript", "import fs from 'fs';\nconsole.log(1);\n"),
+        ("javascript", "const fs = require('fs');\nconsole.log(1);\n"),
+        ("typescript", "import { x } from './m';\nconsole.log(x);\n"),
+        ("php", "<?php\nuse Foo\\Bar;\necho 1;\n"),
+        (
+            "rust",
+            "use std::collections::HashMap;\nfn main() { println!(\"{}\", 1); }\n",
+        ),
+        (
+            "kotlin",
+            "import kotlin.math.sqrt\nfun main() { println(sqrt(9.0)) }\n",
+        ),
+        ("ruby", "require 'json'\nputs 1\n"),
+        ("go", "package main\nfunc f() {}\nfunc main() { go f() }\n"),
+        (
+            "go",
+            "package main\nfunc main() { ch := make(chan int); println(ch) }\n",
+        ),
     ];
     for (lang, src) in bad {
         let mut f = tempfile_path();
         f.write_all(src.as_bytes()).unwrap();
         let path = f.path().to_string_lossy().to_string();
-        assert!(!run_cli(&["convert","--from",lang,&path]).status.success(), "{}: 明示エラーになるはず", lang);
+        assert!(
+            !run_cli(&["convert", "--from", lang, &path])
+                .status
+                .success(),
+            "{}: 明示エラーになるはず",
+            lang
+        );
     }
 }
 
@@ -649,10 +751,19 @@ fn print_str_len_formatting() {
             &["uni_str", "uni_print", "uni_len", "uni_add"]
         };
         for marker in markers {
-            assert!(code.contains(marker), "{}生成に {} がありません", target, marker);
+            assert!(
+                code.contains(marker),
+                "{}生成に {} がありません",
+                target,
+                marker
+            );
         }
         if target == "php" {
-            assert!(code.contains("[\"k\" => 3]"), "php辞書が連想配列でない: {}", code);
+            assert!(
+                code.contains("[\"k\" => 3]"),
+                "php辞書が連想配列でない: {}",
+                code
+            );
             assert!(!code.contains("{\"k\" =>"), "php辞書が {{}} 形式: {}", code);
         }
         // 💡 生成コードを逆変換して実行し、出力が一致すること
@@ -666,6 +777,11 @@ fn print_str_len_formatting() {
             target,
             String::from_utf8_lossy(&rev.stderr)
         );
-        assert_eq!(stdout(&run_src(&stdout(&rev))), want, "{}往復不一致", target);
+        assert_eq!(
+            stdout(&run_src(&stdout(&rev))),
+            want,
+            "{}往復不一致",
+            target
+        );
     }
 }

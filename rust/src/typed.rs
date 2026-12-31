@@ -22,7 +22,6 @@ impl TypedGen {
         self.sb.push_str(s);
         self.sb.push('\n');
     }
-
 }
 
 // 💡 Go版 generateTyped に対応する入口
@@ -168,9 +167,10 @@ impl TypedGen {
                             call_args.push(format!("args[{}].clone()", i));
                         }
                         self.line(&format!(
-                            "{} => {}({}),",
+                            "{} => {}_{}({}),",
                             go_quote(&format!("{}.{}", c.name, m.name)),
-                            format!("{}_{}", c.name, m.name),
+                            c.name,
+                            m.name,
                             call_args.join(", ")
                         ));
                     }
@@ -194,9 +194,10 @@ impl TypedGen {
                             call_args.push(format!("args[{}]", i));
                         }
                         self.line(&format!(
-                            "case {}: return {}({});",
+                            "case {}: return {}_{}({});",
                             go_quote(&format!("{}.{}", c.name, m.name)),
-                            format!("{}_{}", c.name, m.name),
+                            c.name,
+                            m.name,
                             call_args.join(", ")
                         ));
                     }
@@ -222,9 +223,10 @@ impl TypedGen {
                             call_args.push(format!("args[{}]", i));
                         }
                         self.line(&format!(
-                            "case {}: return {}({});",
+                            "case {}: return {}_{}({});",
                             go_quote(&format!("{}.{}", c.name, m.name)),
-                            format!("{}_{}", c.name, m.name),
+                            c.name,
+                            m.name,
                             call_args.join(", ")
                         ));
                     }
@@ -297,7 +299,11 @@ impl TypedGen {
             }
         }
         match self.target.as_str() {
-            "rust" => format!("fn {}({}) -> V {{", self.ident_name(name), params.join(", ")),
+            "rust" => format!(
+                "fn {}({}) -> V {{",
+                self.ident_name(name),
+                params.join(", ")
+            ),
             "java" => format!(
                 "static Object {}({}) {{",
                 self.ident_name(name),
@@ -534,7 +540,10 @@ impl TypedGen {
                     }
                     "csharp" => {
                         let escaped = self.ident_name(var);
-                        self.line(&format!("foreach (object {} in ListOf({})) {{", escaped, iter))
+                        self.line(&format!(
+                            "foreach (object {} in ListOf({})) {{",
+                            escaped, iter
+                        ))
                     }
                     _ => {}
                 }
@@ -553,11 +562,7 @@ impl TypedGen {
                         }
                     }
                 };
-                if self.target == "rust" {
-                    self.line(&format!("return {};", v));
-                } else {
-                    self.line(&format!("return {};", v));
-                }
+                self.line(&format!("return {};", v));
             }
             Node::Break => {
                 self.line("break;");
@@ -946,7 +951,6 @@ fn go_type_name(n: &Node) -> &'static str {
         Node::CallExpr { .. } => "*main.CallExpr",
     }
 }
-
 
 // 💡 Go版 strconv.Quote / %q 相当の二重引用符文字列
 fn go_quote(s: &str) -> String {
