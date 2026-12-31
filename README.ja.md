@@ -3,7 +3,9 @@
 UniLang（Universal + Language）は、1つのソース（`.uni`）をそのまま実行でき、
 主要な開発言語とデータ形式へ変換できる統一言語です。Go標準ライブラリのみで
 作った静的リンクの単一バイナリで動き、UniLang自体の実行にPythonや
-Node.jsなどの実行系は要りません。
+Node.jsなどの実行系は要りません。同じ範囲をRust単体バイナリ（`rust/`）でも
+提供します（[導入](#導入)参照）。どちらも同じコマンドを受け付け、
+同じ出力を生成します。
 
 [English README](README.md)
 
@@ -21,8 +23,10 @@ Node.jsなどの実行系は要りません。
   例外（`try` / `catch` / `throw`）、
   ジェネリクス（静的型検査付き）、型注釈・型推論、
   非同期（`async fn` / `await`、決定的な逐次意味論、全13ターゲット）
-- **単一バイナリ**: 静的リンク・標準ライブラリのみ。
-  Linux / Windows / macOS向けにクロスビルド
+- **単一バイナリ**: Go版は静的リンク・標準ライブラリのみで、
+  Linux / Windows / macOS向けにクロスビルド。同じ範囲のRust単体
+  バイナリ（`rust/`）も提供し、依存は逆変換用の `regex` クレートのみで、
+  それ以外はRust標準ライブラリのみ
 
 ## 導入
 
@@ -30,11 +34,24 @@ Node.jsなどの実行系は要りません。
 プラットフォーム向けバイナリを入手し、`PATH`の通った場所へ置いてください。
 必要に応じて `SHA256SUMS` で照合できます。
 
-ソースからビルドする場合（Go 1.23以降）:
+Go版をソースからビルドする場合（Go 1.23以降）:
 
 ```sh
 CGO_ENABLED=0 go build -o unilang .
 ```
+
+Rust単体バイナリをソースからビルドする場合（stable版Rustツールチェーン）。
+依存は `regex` クレートのみで、それ以外はRust標準ライブラリのみです:
+
+```sh
+cd rust
+cargo build --release
+```
+
+生成物は `rust/target/release/unilang`（Windowsでは `unilang.exe`）です。
+Go版と同じ `run` / `convert` / `targets` / `--version` コマンド、
+言語生成13種・形式変換7種、全13言語からの逆変換に対応し、
+未対応範囲もGo版と同じです。
 
 ## 使い方
 

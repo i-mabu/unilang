@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rust standalone binary (`rust/`) covering the same scope as the
+  Go binary: run/convert/targets, 13 language targets, 7 formats,
+  and reverse conversion from all 13 languages. Its only dependency
+  is the `regex` crate; everything else is the Rust standard library.
+  Build it with `cargo build --release` inside `rust/`.
 - Reverse conversion from subsets of the remaining ten languages
   (TypeScript, Ruby, PHP, Rust, Java, C#, Kotlin, Swift, C, C++) to
   UniLang, including generated-code round-trips; unsupported constructs

@@ -4,7 +4,9 @@ UniLang (Universal + Language) is a unified language whose single source
 file (`.uni`) can be executed directly and converted to major programming
 languages and data formats. It ships as one static binary built with the Go
 standard library only — no Python, Node.js, or other runtime is required to
-run UniLang itself.
+run UniLang itself. The same scope is also available as a Rust standalone
+binary under `rust/` (see [Install](#install)); both binaries accept the
+same commands and produce the same output.
 
 [日本語 README](README.ja.md)
 
@@ -24,8 +26,11 @@ run UniLang itself.
   with static type checking (`fn f<T>(x: T): T`), type annotations and
   inference, and async (`async fn` / `await`, deterministic sequential
   semantics, all 13 targets)
-- **Single binary**: statically linked, standard library only,
-  cross-built for Linux / Windows / macOS
+- **Single binary**: the Go binary is statically linked, standard library
+  only, and cross-built for Linux / Windows / macOS. A Rust standalone
+  binary (`rust/`) covering the same scope is also provided; its only
+  dependency is the `regex` crate (used for reverse conversion), and
+  everything else is the Rust standard library
 
 ## Install
 
@@ -33,11 +38,26 @@ Download the binary for your platform from the
 [Releases](https://github.com/i-mabu/unilang/releases) page and place it on
 your `PATH`. Verify the download against `SHA256SUMS` if you like.
 
-Or build from source (Go 1.23+):
+Or build the Go binary from source (Go 1.23+):
 
 ```sh
 CGO_ENABLED=0 go build -o unilang .
 ```
+
+Or build the Rust standalone binary from source (stable Rust toolchain).
+Its only dependency is the `regex` crate; everything else is the Rust
+standard library:
+
+```sh
+cd rust
+cargo build --release
+```
+
+The resulting binary is `rust/target/release/unilang`
+(`unilang.exe` on Windows). It supports the same `run` / `convert` /
+`targets` / `--version` commands, the same 13 language targets and
+7 formats, and reverse conversion from all 13 languages, with the same
+limitations as the Go binary.
 
 ## Usage
 
