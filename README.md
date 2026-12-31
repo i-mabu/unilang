@@ -1,44 +1,42 @@
 # 🌐 UniLang
 
-UniLang (Universal + Language) is a unified language whose single source
-file (`.uni`) can be executed directly and converted to major programming
-languages and data formats. It ships as one static binary built with the Go
-standard library only — no Python, Node.js, or other runtime is required to
-run UniLang itself.
+UniLang（Universal + Language）は、1つのソース（`.uni`）をそのまま実行でき、
+主要な開発言語とデータ形式へ変換できる統一言語です。Go標準ライブラリのみで
+作った静的リンクの単一バイナリで動き、UniLang自体の実行にPythonや
+Node.jsなどの実行系は要りません。
 
-[日本語 README](README.ja.md)
+[English README](README.en.md)
 
-## Features
+## 機能
 
-- **Language generation (13)**: Python, JavaScript, TypeScript, Go, Ruby,
-  PHP, Rust, Java, C#, Kotlin, Swift, C, C++
-- **Format conversion (7)**: JSON, YAML, TOML, XML, CSV, Markdown, HTML
-- **Reverse conversion**: JSON → UniLang, CSV → UniLang, YAML → UniLang,
-  TOML → UniLang, and Python / JavaScript / Go subsets → UniLang
-- **Language core**: variables, arithmetic, string concatenation,
-  comparison and logic, `if`/`else`, `while`, `for-in`, functions
-  (recursion included), lists, dictionaries, and built-ins
-  (`print`, `len`, `range`, `str`, `int`, `push`), classes with single
-  inheritance (`class` / `extends` / `super`), exceptions
-  (`try` / `catch` / `throw`), generics syntax with runtime erasure
-  (`fn f<T>(...)`), and async (`async fn` / `await`, deterministic
-  sequential semantics)
-- **Single binary**: statically linked, standard library only,
-  cross-built for Linux / Windows / macOS
+- **言語生成（13種）**: Python、JavaScript、TypeScript、Go、Ruby、PHP、
+  Rust、Java、C#、Kotlin、Swift、C、C++
+- **形式変換（7種）**: JSON、YAML、TOML、XML、CSV、Markdown、HTML
+- **逆変換**: JSON→UniLang、CSV→UniLang、YAML→UniLang、TOML→UniLang、
+  Python / JavaScript / Goの部分集合→UniLang
+- **言語コア**: 変数、算術、文字列連結、比較・論理、`if`/`else`、
+  `while`、`for-in`、関数（再帰可）、リスト、辞書、
+  組み込み（`print`、`len`、`range`、`str`、`int`、`push`）、
+  クラスと単一継承（`class` / `extends` / `super`）、
+  例外（`try` / `catch` / `throw`）、
+  ジェネリクス構文（実行時消去）、非同期（`async fn` / `await`、
+  決定的な逐次意味論）
+- **単一バイナリ**: 静的リンク・標準ライブラリのみ。
+  Linux / Windows / macOS向けにクロスビルド
 
-## Install
+## 導入
 
-Download the binary for your platform from the
-[Releases](https://github.com/i-mabu/unilang/releases) page and place it on
-your `PATH`. Verify the download against `SHA256SUMS` if you like.
+[Releases](https://github.com/i-mabu/unilang/releases) からお使いの
+プラットフォーム向けバイナリを入手し、`PATH`の通った場所へ置いてください。
+必要に応じて `SHA256SUMS` で照合できます。
 
-Or build from source (Go 1.23+):
+ソースからビルドする場合（Go 1.23以降）:
 
 ```sh
 CGO_ENABLED=0 go build -o unilang .
 ```
 
-## Usage
+## 使い方
 
 ```sh
 unilang --version
@@ -50,10 +48,10 @@ unilang convert --from python examples/hello.py
 unilang targets
 ```
 
-Use `-o <file>` with `convert` to write the result to a file instead of
-standard output.
+`convert` に `-o <ファイル>` を付けると、標準出力ではなくファイルへ
+書き出します。
 
-## Example
+## サンプル
 
 ```uni
 let name = "UniLang"
@@ -69,24 +67,32 @@ print("Hello, " + name)
 print(total(scores))
 ```
 
-Running this file and running the generated Python, JavaScript, and Go
-versions all produce the same output. See `examples/` for the sample
-source and every conversion result.
+このファイルの実行結果と、生成したPython・JavaScript・Go版の実行結果は
+一致します。サンプルと全変換例は `examples/` にあります。
 
-## Limitations
+## 未対応範囲
 
-- Reverse conversion covers Python / JavaScript / Go subsets only;
-  unsupported constructs stop with an explicit error.
-- Async generation supports Python, JavaScript, TypeScript, and Go;
-  other targets stop with an explicit error. Generics are erased at
-  runtime (no type checking).
-- Rust, Java, C#, Kotlin, Swift, C, and C++ output includes a small
-  generic value runtime. All 13 language outputs are verified by
-  execution for the hello/class/inheritance samples (Kotlin, Swift,
-  Rust, and C# verified with official toolchains on 2026-12-31).
+- 逆変換はPython / JavaScript / Goの部分集合のみ対応で、
+  範囲外の構文は明示エラーで停止します。
+- 非同期生成はPython、JavaScript、TypeScript、Goのみ対応で、
+  その他は明示エラーです。ジェネリクスは実行時消去で型検査はしません。
+- Rust、Java、C#、Kotlin、Swift、C、C++の生成物には汎用値型
+  ランタイムを同梱します。全13言語の生成物はhello/class/継承
+  サンプルで実行一致を検証済みです（Kotlin、Swift、Rust、C#は
+  2026-12-31に公式ツールチェーンで検証）。
 
-See [design.md](design.md) for the design and the staged plan.
+設計と段階計画は [docs/design.md](docs/design.md) を参照してください。
 
-## License
+## リポジトリ構成
+
+- `*.go`（ルート）: 字句解析・構文解析・インタプリタ・各ターゲット生成・
+  逆変換・形式変換とテスト（`unilang_test.go`）。Goパッケージはルートの
+  単一パッケージ構成です
+- `examples/`: サンプルソース（`.uni`）と全変換例
+- `docs/design.md`: 設計書と段階計画（日本語が正本）
+- `README.md`: 日本語README（正本）／ `README.en.md`: 英語README
+- `CHANGELOG.md`: 変更履歴（Keep a Changelog形式）
+
+## ライセンス
 
 [MIT](LICENSE)
