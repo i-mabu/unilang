@@ -1,11 +1,15 @@
 // 📌 構文解析
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type parser struct {
 	toks []Token
 	pos  int
+	temp int
 }
 
 func parse(src string) (*Program, error) {
@@ -67,6 +71,16 @@ func (p *parser) block() ([]Node, error) {
 
 func (p *parser) stmt() (Node, error) {
 	t := p.peek()
+	// 💡 ラムダ式文（fn(x) => ... / async lambda(x) ...）は式文として読む
+	if t.Text == "lambda" || (t.Text == "fn" && p.pos+1 < len(p.toks) && p.toks[p.pos+1].Text == "(") ||
+		(t.Text == "async" && p.pos+1 < len(p.toks) && (p.toks[p.pos+1].Text == "lambda" ||
+			(p.toks[p.pos+1].Text == "fn" && p.pos+2 < len(p.toks) && p.toks[p.pos+2].Text == "("))) {
+		e, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		return &ExprStmt{e}, nil
+	}
 	switch {
 	case t.Text == "let":
 		p.next()
@@ -74,11 +88,15 @@ func (p *parser) stmt() (Node, error) {
 		if name.Kind != "ident" {
 			return nil, fmt.Errorf("%d行目: 変数名が必要です", name.Line)
 		}
+		typ, err := p.optTypeAnnot()
+		if err != nil {
+			return nil, err
+		}
 		if err := p.expect("="); err != nil {
 			return nil, err
 		}
 		v, err := p.expr()
-		return &Let{name.Text, v}, err
+		return &Let{Name: name.Text, Val: v, Type: typ}, err
 	case t.Text == "if":
 		p.next()
 		cond, err := p.expr()
@@ -125,38 +143,19 @@ func (p *parser) stmt() (Node, error) {
 		}
 		body, err := p.block()
 		return &For{name.Text, iter, body}, err
-	case t.Text == "fn" || (t.Text == "async" && p.toks[p.pos+1].Text == "fn"):
-		isAsync := false
-		if t.Text == "async" {
-			isAsync = true
-			p.next()
-		}
-		p.next() // fn
-		name := p.next()
-		if name.Kind != "ident" {
-			return nil, fmt.Errorf("%d行目: 関数名が必要です", name.Line)
-		}
-		typeParams, err := p.typeParams()
+	case t.Text == "fn" || t.Text == "async" || t.Text == "static" || t.Text == "private" || t.Text == "public":
+		mods, err := p.modifiers()
 		if err != nil {
 			return nil, err
 		}
-		if err := p.expect("("); err != nil {
-			return nil, err
+		if p.peek().Text != "fn" {
+			return nil, fmt.Errorf("%d行目: async/static/private/public は fn の前にのみ書けます", t.Line)
 		}
-		var params []string
-		if !p.accept(")") {
-			for {
-				params = append(params, p.next().Text)
-				if p.accept(")") {
-					break
-				}
-				if err := p.expect(","); err != nil {
-					return nil, err
-				}
-			}
+		// 💡 クラスメンバーは classMember 経由で読むため、ここでの static/private はクラス外
+		if mods.static || mods.visibility == "private" {
+			return nil, fmt.Errorf("%d行目: static/private はクラス内でのみ書けます", t.Line)
 		}
-		body, err := p.block()
-		return &Fn{Name: name.Text, Params: params, Body: body, Async: isAsync, TypeParams: typeParams}, err
+		return p.fnDecl(mods)
 	case t.Text == "return":
 		p.next()
 		if p.peek().Text == "}" || p.peek().Text == ";" {
@@ -164,7 +163,7 @@ func (p *parser) stmt() (Node, error) {
 		}
 		v, err := p.expr()
 		return &Return{v}, err
-	case t.Text == "class":
+	case t.Text == "class" || t.Text == "struct":
 		p.next()
 		name := p.next()
 		if name.Kind != "ident" {
@@ -176,15 +175,23 @@ func (p *parser) stmt() (Node, error) {
 		}
 		cls := &Class{Name: name.Text, TypeParams: typeParams}
 		if p.accept("extends") {
-			parent := p.next()
-			if parent.Kind != "ident" {
-				return nil, fmt.Errorf("%d行目: 親クラス名が必要です", parent.Line)
+			// 💡 多重継承: extends A, B<T> のようにカンマ区切りで複数書ける
+			for {
+				parent := p.next()
+				if parent.Kind != "ident" {
+					return nil, fmt.Errorf("%d行目: 親クラス名が必要です", parent.Line)
+				}
+				cls.Parents = append(cls.Parents, parent.Text)
+				args, err := p.typeArgs()
+				if err != nil {
+					return nil, err
+				}
+				cls.ParentTypeArgs = append(cls.ParentTypeArgs, args)
+				if !p.accept(",") {
+					break
+				}
 			}
-			cls.Parent = parent.Text
-			// 💡 親の型引数は実行時消去のため読み飛ばす
-			if _, err := p.typeArgs(); err != nil {
-				return nil, err
-			}
+			cls.Parent = cls.Parents[0]
 		}
 		if err := p.expect("{"); err != nil {
 			return nil, err
@@ -196,38 +203,44 @@ func (p *parser) stmt() (Node, error) {
 			if p.accept(";") {
 				continue
 			}
-			m, err := p.stmt()
-			if err != nil {
+			if err := p.classMember(cls); err != nil {
 				return nil, err
 			}
-			fn, ok := m.(*Fn)
-			if !ok {
-				return nil, fmt.Errorf("%d行目: クラス内には fn のみ書けます", t.Line)
-			}
-			cls.Methods = append(cls.Methods, fn)
 		}
 		return cls, nil
+	case t.Text == "switch" || t.Text == "match" || t.Text == "when":
+		return p.switchStmt()
 	case t.Text == "try":
 		p.next()
 		body, err := p.block()
 		if err != nil {
 			return nil, err
 		}
-		if err := p.expect("catch"); err != nil {
-			return nil, err
+		tr := &Try{Body: body}
+		if p.accept("catch") {
+			tr.HasCatch = true
+			if p.peek().Kind == "ident" {
+				tr.CatchVar = p.next().Text
+			}
+			tr.Catch, err = p.block()
+			if err != nil {
+				return nil, err
+			}
 		}
-		varName := ""
-		if p.peek().Kind == "ident" {
-			varName = p.next().Text
+		if p.accept("finally") {
+			tr.Finally, err = p.block()
+			if err != nil {
+				return nil, err
+			}
 		}
-		catchBody, err := p.block()
-		return &Try{body, varName, catchBody}, err
+		if !tr.HasCatch && tr.Finally == nil {
+			return nil, fmt.Errorf("%d行目: try には catch か finally が必要です", t.Line)
+		}
+		return tr, nil
 	case t.Text == "throw":
 		p.next()
 		v, err := p.expr()
 		return &Throw{v}, err
-	case t.Text == "async":
-		return nil, fmt.Errorf("%d行目: async は fn の前にのみ書けます", t.Line)
 	case t.Text == "break":
 		p.next()
 		return &Break{}, nil
@@ -311,6 +324,14 @@ func (p *parser) postfix() (Node, error) {
 		return nil, err
 	}
 	for {
+		if p.accept("(") {
+			args, err := p.callArgs()
+			if err != nil {
+				return nil, err
+			}
+			e = &CallExpr{Fn: e, Args: args}
+			continue
+		}
 		if p.accept("[") {
 			idx, err := p.expr()
 			if err != nil {
@@ -327,26 +348,23 @@ func (p *parser) postfix() (Node, error) {
 			if name.Kind != "ident" && name.Kind != "kw" {
 				return nil, fmt.Errorf("%d行目: メンバー名が必要です", name.Line)
 			}
-			if p.accept("(") {
-				var args []Node
-				if !p.accept(")") {
-					for {
-						a, err := p.expr()
-						if err != nil {
-							return nil, err
-						}
-						args = append(args, a)
-						if p.accept(")") {
-							break
-						}
-						if err := p.expect(","); err != nil {
-							return nil, err
-						}
-					}
+			var typeArgs []string
+			if p.peek().Text == "<" {
+				save := p.pos
+				if ta, err := p.typeArgs(); err == nil && p.peek().Text == "(" {
+					typeArgs = ta
+				} else {
+					p.pos = save
 				}
-				e = &MethodCall{e, name.Text, args}
+			}
+			if p.accept("(") {
+				args, err := p.callArgs()
+				if err != nil {
+					return nil, err
+				}
+				e = &MethodCall{Obj: e, Name: name.Text, Args: args, TypeArgs: typeArgs}
 			} else {
-				e = &Member{e, name.Text}
+				e = &Member{Obj: e, Name: name.Text}
 			}
 			continue
 		}
@@ -364,6 +382,14 @@ func (p *parser) primary() (Node, error) {
 		return &Str{t.Text}, nil
 	case "kw":
 		switch t.Text {
+		case "lambda", "fn":
+			p.pos--
+			return p.lambdaExpr(false)
+		case "async":
+			if p.peek().Text == "lambda" || p.peek().Text == "fn" {
+				return p.lambdaExpr(true)
+			}
+			return nil, fmt.Errorf("%d行目: async の後には lambda / fn が必要です", t.Line)
 		case "true":
 			return &Bool{true}, nil
 		case "false":
@@ -376,32 +402,22 @@ func (p *parser) primary() (Node, error) {
 			return &Ident{"super"}, nil
 		}
 	case "ident":
+		var typeArgs []string
 		if p.peek().Text == "<" {
 			save := p.pos
-			if _, err := p.typeArgs(); err == nil && p.peek().Text == "(" {
-				// 💡 型引数は実行時消去
+			if ta, err := p.typeArgs(); err == nil && p.peek().Text == "(" {
+				// 💡 型引数は実行時消去だが検査用に保持する
+				typeArgs = ta
 			} else {
 				p.pos = save
 			}
 		}
 		if p.accept("(") {
-			var args []Node
-			if !p.accept(")") {
-				for {
-					a, err := p.expr()
-					if err != nil {
-						return nil, err
-					}
-					args = append(args, a)
-					if p.accept(")") {
-						break
-					}
-					if err := p.expect(","); err != nil {
-						return nil, err
-					}
-				}
+			args, err := p.callArgs()
+			if err != nil {
+				return nil, err
 			}
-			return &Call{t.Text, args}, nil
+			return &Call{Name: t.Text, Args: args, TypeArgs: typeArgs}, nil
 		}
 		return &Ident{t.Text}, nil
 	case "sym":
@@ -482,24 +498,18 @@ func (p *parser) typeParams() ([]string, error) {
 	}
 }
 
-// 💡 typeArgs は <int, string> 形式の型引数を読む（実行時消去）
+// 💡 typeArgs は <int, list<string>> 形式の型引数を読む（実行時消去、検査用に保持）
 func (p *parser) typeArgs() ([]string, error) {
 	if !p.accept("<") {
 		return nil, nil
 	}
 	var out []string
 	for {
-		t := p.next()
-		if t.Kind != "ident" && t.Kind != "kw" {
-			return nil, fmt.Errorf("%d行目: 型名が必要です", t.Line)
+		tn, err := p.typeName()
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, t.Text)
-		// 💡 入れ子の型引数 List<int> 等は読み飛ばす
-		if p.peek().Text == "<" {
-			if _, err := p.typeArgs(); err != nil {
-				return nil, err
-			}
-		}
+		out = append(out, tn)
 		if p.accept(">") {
 			return out, nil
 		}
@@ -507,4 +517,379 @@ func (p *parser) typeArgs() ([]string, error) {
 			return nil, err
 		}
 	}
+}
+
+// 💡 typeName は int / string / list<int> / Box<string> 等の型名を1つ読む
+func (p *parser) typeName() (string, error) {
+	t := p.next()
+	if t.Kind != "ident" && t.Kind != "kw" {
+		return "", fmt.Errorf("%d行目: 型名が必要です", t.Line)
+	}
+	if p.peek().Text == "<" {
+		inner, err := p.typeArgs()
+		if err != nil {
+			return "", err
+		}
+		return t.Text + "<" + strings.Join(inner, ",") + ">", nil
+	}
+	return t.Text, nil
+}
+
+// 💡 optTypeAnnot は : 型名 形式の任意の型注釈を読む（無ければ ""）
+func (p *parser) optTypeAnnot() (string, error) {
+	if !p.accept(":") {
+		return "", nil
+	}
+	return p.typeName()
+}
+
+// 💡 callArgs は開き括弧の直後から閉じ括弧までの引数列を読む
+func (p *parser) callArgs() ([]Node, error) {
+	var args []Node
+	if p.accept(")") {
+		return args, nil
+	}
+	for {
+		a, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, a)
+		if p.accept(")") {
+			return args, nil
+		}
+		if err := p.expect(","); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// 💡 fnModifiers は fn / static let の前置修飾子
+type fnModifiers struct {
+	async      bool
+	static     bool
+	visibility string
+}
+
+// 💡 modifiers は async/static/private/public を順不同で読む
+func (p *parser) modifiers() (fnModifiers, error) {
+	var m fnModifiers
+	for {
+		t := p.peek()
+		switch t.Text {
+		case "async":
+			if m.async {
+				return m, fmt.Errorf("%d行目: async が重複しています", t.Line)
+			}
+			m.async = true
+		case "static":
+			if m.static {
+				return m, fmt.Errorf("%d行目: static が重複しています", t.Line)
+			}
+			m.static = true
+		case "private", "public":
+			if m.visibility != "" {
+				return m, fmt.Errorf("%d行目: private/public はどちらか一方のみ書けます", t.Line)
+			}
+			m.visibility = t.Text
+		default:
+			return m, nil
+		}
+		p.next()
+	}
+}
+
+// 💡 fnDecl は修飾子の直後（fn の位置）から関数宣言を読む
+func (p *parser) fnDecl(mods fnModifiers) (*Fn, error) {
+	if err := p.expect("fn"); err != nil {
+		return nil, err
+	}
+	name := p.next()
+	if name.Kind != "ident" {
+		return nil, fmt.Errorf("%d行目: 関数名が必要です", name.Line)
+	}
+	typeParams, err := p.typeParams()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect("("); err != nil {
+		return nil, err
+	}
+	var params, paramTypes []string
+	if !p.accept(")") {
+		for {
+			pt := p.next()
+			if pt.Kind != "ident" {
+				return nil, fmt.Errorf("%d行目: 引数名が必要です", pt.Line)
+			}
+			params = append(params, pt.Text)
+			typ, err := p.optTypeAnnot()
+			if err != nil {
+				return nil, err
+			}
+			paramTypes = append(paramTypes, typ)
+			if p.accept(")") {
+				break
+			}
+			if err := p.expect(","); err != nil {
+				return nil, err
+			}
+		}
+	}
+	retType, err := p.optTypeAnnot()
+	if err != nil {
+		return nil, err
+	}
+	body, err := p.block()
+	if err != nil {
+		return nil, err
+	}
+	return &Fn{
+		Name: name.Text, Params: params, Body: body, Async: mods.async,
+		TypeParams: typeParams, Static: mods.static, Visibility: mods.visibility,
+		ParamTypes: paramTypes, ReturnType: retType,
+	}, nil
+}
+
+// 💡 classMember はクラス内のメンバー（fn / let）を1件読んで cls へ追加する
+func (p *parser) classMember(cls *Class) error {
+	t := p.peek()
+	mods, err := p.modifiers()
+	if err != nil {
+		return err
+	}
+	if p.peek().Text == "let" {
+		if mods.async {
+			return fmt.Errorf("%d行目: フィールドに async は書けません", t.Line)
+		}
+		p.next() // let
+		name := p.next()
+		if name.Kind != "ident" {
+			return fmt.Errorf("%d行目: フィールド名が必要です", name.Line)
+		}
+		typ, err := p.optTypeAnnot()
+		if err != nil {
+			return err
+		}
+		if mods.static {
+			// 💡 静的フィールドは初期値必須（クラス定義時に評価する）
+			if err := p.expect("="); err != nil {
+				return err
+			}
+			v, err := p.expr()
+			if err != nil {
+				return err
+			}
+			cls.StaticFields = append(cls.StaticFields, &StaticField{
+				Name: name.Text, Val: v, Visibility: mods.visibility, Type: typ,
+			})
+			return nil
+		}
+		// 💡 インスタンスフィールドは初期値任意（無ければ null）。
+		// private let secret: int = 0 のように可視性・型注釈を書ける。
+		var v Node
+		if p.accept("=") {
+			v, err = p.expr()
+			if err != nil {
+				return err
+			}
+		}
+		cls.Fields = append(cls.Fields, &InstanceField{
+			Name: name.Text, Val: v, Visibility: mods.visibility, Type: typ,
+		})
+		return nil
+	}
+	if p.peek().Text != "fn" {
+		return fmt.Errorf("%d行目: クラス内には fn と let のみ書けます", t.Line)
+	}
+	fn, err := p.fnDecl(mods)
+	if err != nil {
+		return err
+	}
+	if fn.Static && fn.Name == "init" {
+		return fmt.Errorf("%d行目: init は static にできません", t.Line)
+	}
+	cls.Methods = append(cls.Methods, fn)
+	return nil
+}
+
+// 💡 switchStmt は switch/match/when を一時変数＋if 連鎖へ展開する。
+// 書式: switch 式 { case 値 { ... } case 値, 値 { ... } default { ... } }
+// match/when は case の代わりに 値 => { ... } / _ => { ... } も書ける。
+func (p *parser) switchStmt() (Node, error) {
+	p.next()
+	subject, err := p.expr()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect("{"); err != nil {
+		return nil, err
+	}
+	p.temp++
+	tmp := fmt.Sprintf("__switch%d", p.temp)
+	type arm struct {
+		vals []Node
+		body []Node
+		def  bool
+	}
+	var arms []arm
+	for !p.accept("}") {
+		if p.peek().Kind == "eof" {
+			return nil, fmt.Errorf("switch が閉じていません")
+		}
+		if p.accept(";") {
+			continue
+		}
+		var a arm
+		if p.accept("case") || p.accept("when") {
+			for {
+				v, err := p.expr()
+				if err != nil {
+					return nil, err
+				}
+				a.vals = append(a.vals, v)
+				if !p.accept(",") {
+					break
+				}
+			}
+		} else if p.accept("default") || p.accept("_") {
+			a.def = true
+		} else {
+			// 💡 match 形式: 値 => { ... }（カンマ区切り複数値も可）
+			for {
+				if p.accept("_") {
+					a.def = true
+					break
+				}
+				v, err := p.expr()
+				if err != nil {
+					return nil, err
+				}
+				a.vals = append(a.vals, v)
+				if p.peek().Text == "=>" {
+					break
+				}
+				if !p.accept(",") {
+					break
+				}
+			}
+		}
+		p.accept(":")
+		p.accept("=>")
+		if p.peek().Text == "{" {
+			a.body, err = p.block()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			// 💡 ブロックなしは次の case/default/} まで文を並べる
+			for p.peek().Text != "}" && p.peek().Text != "case" && p.peek().Text != "when" && p.peek().Text != "default" && p.peek().Kind != "eof" {
+				// 💡 match 形式の次 arm（値 => / _ =>）で止まる
+				if len(a.body) > 0 {
+					j := p.pos
+					for j < len(p.toks) && p.toks[j].Text != "=>" && p.toks[j].Text != "{" && p.toks[j].Text != "}" && p.toks[j].Kind != "eof" {
+						j++
+					}
+					if j < len(p.toks) && p.toks[j].Text == "=>" && j-p.pos <= 5 {
+						break
+					}
+				}
+				if p.accept(";") {
+					continue
+				}
+				s, err := p.stmt()
+				if err != nil {
+					return nil, err
+				}
+				a.body = append(a.body, s)
+			}
+		}
+		// 💡 arm 内の break は switch ではなく外側ループを抜ける
+		// （末尾 break も落とさない。ループ外の break は検査エラー）
+		arms = append(arms, a)
+	}
+	var chain []Node
+	seenDefault := false
+	for _, a := range arms {
+		if a.def {
+			if seenDefault {
+				return nil, fmt.Errorf("switch の default が重複しています")
+			}
+			seenDefault = true
+			chain = a.body
+		}
+	}
+	for i := len(arms) - 1; i >= 0; i-- {
+		a := arms[i]
+		if a.def {
+			continue
+		}
+		var cond Node
+		for _, v := range a.vals {
+			eq := &Binary{"==", &Ident{tmp}, v}
+			if cond == nil {
+				cond = eq
+			} else {
+				cond = &Binary{"||", cond, eq}
+			}
+		}
+		chain = []Node{&If{cond, a.body, chain}}
+	}
+	// 💡 一時変数への代入と if 連鎖を 1 文にまとめるため while で包まず
+	// ブロック相当として Try(finally なし) ではなく If(true) で包む
+	stmts := append([]Node{&Let{Name: tmp, Val: subject}}, chain...)
+	return &If{&Bool{true}, stmts, nil}, nil
+}
+
+// 💡 lambdaExpr は lambda(x) 式 / fn(x) => 式 / lambda(x) { ... } /
+// fn fact(n) { ... }（自己参照名付き）/ async lambda(x) 式 を読む。
+// let 束縛以外でも一般の式として使える。
+func (p *parser) lambdaExpr(async bool) (Node, error) {
+	kw := p.next() // lambda / fn
+	lam := &Lambda{Async: async}
+	if kw.Text == "fn" && p.peek().Kind == "ident" {
+		lam.Name = p.next().Text
+	}
+	if err := p.expect("("); err != nil {
+		return nil, err
+	}
+	if !p.accept(")") {
+		for {
+			pt := p.next()
+			if pt.Kind != "ident" {
+				return nil, fmt.Errorf("%d行目: 引数名が必要です", pt.Line)
+			}
+			lam.Params = append(lam.Params, pt.Text)
+			typ, err := p.optTypeAnnot()
+			if err != nil {
+				return nil, err
+			}
+			lam.ParamTypes = append(lam.ParamTypes, typ)
+			if p.accept(")") {
+				break
+			}
+			if err := p.expect(","); err != nil {
+				return nil, err
+			}
+		}
+	}
+	retType, err := p.optTypeAnnot()
+	if err != nil {
+		return nil, err
+	}
+	lam.ReturnType = retType
+	p.accept("=>")
+	if p.peek().Text == "{" {
+		lam.Body, err = p.block()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		v, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		lam.Body = []Node{&Return{v}}
+	}
+	return lam, nil
 }

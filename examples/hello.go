@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -32,7 +33,23 @@ func uniStr(v any) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case map[string]any:
-		return fmt.Sprintf("%v", x)
+		if _, isLambda := x["__uni_lambda"]; isLambda {
+			if _, hasEnv := x["__uni_env"]; hasEnv {
+				return "<lambda>"
+			}
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			if !strings.HasPrefix(k, "_uni_priv_") {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			parts[i] = k + ": " + uniStr(x[k])
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
 	}
 	return fmt.Sprintf("%v", v)
 }
@@ -60,6 +77,12 @@ func uniTruthy(v any) bool {
 		return x != ""
 	}
 	return true
+}
+func uniAwait(v any) any {
+	if ch, ok := v.(chan any); ok {
+		return <-ch
+	}
+	return v
 }
 func uniPrint(args ...any) {
 	parts := make([]string, len(args))
@@ -124,29 +147,200 @@ func uniIndex(a, idx any) any {
 	return nil
 }
 func uniInt(a any) any { return math.Trunc(uniNum(a)) }
+func uniSetIndex(a, idx, v any) {
+	switch x := a.(type) {
+	case []any:
+		x[int(uniNum(idx))] = v
+	case map[string]any:
+		x[uniStr(idx)] = v
+	}
+}
 
-func total(xs any) any {
-    var sum any = 0
-    for _, x := range uniList(xs) {
-        sum = uniAdd(sum, x)
+func uniTypeParts(t string) (string, []string) {
+	i := strings.Index(t, "<")
+	if i < 0 || !strings.HasSuffix(t, ">") {
+		return t, nil
+	}
+	inner := t[i+1 : len(t)-1]
+	var args []string
+	depth := 0
+	start := 0
+	for j, r := range inner {
+		switch r {
+		case '<':
+			depth++
+		case '>':
+			depth--
+		case ',':
+			if depth == 0 {
+				args = append(args, strings.TrimSpace(inner[start:j]))
+				start = j + 1
+			}
+		}
+	}
+	args = append(args, strings.TrimSpace(inner[start:]))
+	return t[:i], args
+}
+func uniActualType(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "bool"
+	case float64:
+		if x == math.Trunc(x) {
+			return "int"
+		}
+		return "float"
+	case int:
+		return "int"
+	case string:
+		return "string"
+	case []any:
+		return "list"
+	case map[string]any:
+		if cls, ok := x["__class"].(string); ok {
+			if tags, ok := x["__typeArgs"].([]any); ok && len(tags) > 0 {
+				parts := make([]string, len(tags))
+				for i, tag := range tags {
+					parts[i] = uniStr(tag)
+				}
+				return cls + "<" + strings.Join(parts, ",") + ">"
+			}
+			return cls
+		}
+		return "dict"
+	}
+	return fmt.Sprintf("%T", v)
+}
+func uniTypeNameCompatible(want, got string) bool {
+	if want == got || want == "unknown" || got == "unknown" || want == "any" || got == "any" {
+		return true
+	}
+	if want == "float" && got == "int" {
+		return true
+	}
+	wb, wa := uniTypeParts(want)
+	gb, ga := uniTypeParts(got)
+	if wb != gb || len(wa) != len(ga) {
+		return false
+	}
+	for i := range wa {
+		if !uniTypeNameCompatible(wa[i], ga[i]) {
+			return false
+		}
+	}
+	return true
+}
+func uniCheckType(v any, want string, allowed string) any {
+	base, args := uniTypeParts(want)
+	ok := true
+	switch base {
+	case "any", "unknown":
+		return v
+	case "int":
+		f, isNum := v.(float64)
+		if iv, isInt := v.(int); isInt {
+			f, isNum = float64(iv), true
+		}
+		ok = isNum && f == math.Trunc(f)
+	case "float":
+		_, ok = v.(float64)
+		if _, isInt := v.(int); isInt {
+			ok = true
+		}
+	case "string":
+		_, ok = v.(string)
+	case "bool":
+		_, ok = v.(bool)
+	case "null", "void":
+		ok = v == nil
+	case "list":
+		xs, isList := v.([]any)
+		ok = isList
+		if ok && len(args) > 0 {
+			for _, e := range xs {
+				uniCheckType(e, args[0], "")
+			}
+		}
+	case "dict":
+		m, isDict := v.(map[string]any)
+		ok = isDict
+		if ok && len(args) > 1 {
+			for k, e := range m {
+				if k == "__class" || k == "__typeArgs" {
+					continue
+				}
+				uniCheckType(e, args[1], "")
+			}
+		}
+	default:
+		if allowed == "" {
+			return v
+		}
+		m, isDict := v.(map[string]any)
+		ok = isDict
+		if ok {
+			cls, _ := m["__class"].(string)
+			ok = false
+			for _, name := range strings.Split(allowed, ",") {
+				if cls == name {
+					ok = true
+				}
+			}
+			if ok && len(args) > 0 {
+				if tags, has := m["__typeArgs"].([]any); has {
+					if len(tags) != len(args) {
+						ok = false
+					} else {
+						for i, tag := range tags {
+							if !uniTypeNameCompatible(args[i], uniStr(tag)) {
+								ok = false
+							}
+						}
+					}
+				} else {
+					tags := make([]any, len(args))
+					for i, a := range args {
+						tags[i] = a
+					}
+					m["__typeArgs"] = tags
+				}
+			}
+		}
+	}
+	if !ok {
+		panic("型検査エラー: 期待 " + want + "、実際 " + uniActualType(v))
+	}
+	return v
+}
+
+func total(xs []any) float64 {
+    var sum float64 = 0.0
+    _ = sum
+    for _, _item := range uniList(xs) {
+        var x float64 = _item.(float64)
+        sum = uniAdd(sum, x).(float64)
     }
     return sum
-    return nil
 }
 func main() {
-    var name any = "UniLang"
-    var scores any = []any{80, 90, 100}
+    var name string = "UniLang"
+    _ = name
+    var scores []any = []any{80.0, 90.0, 100.0}
+    _ = scores
     uniPrint(uniAdd("Hello, ", name))
     uniPrint(total(scores))
     uniPrint(uniLen(scores))
-    if (uniTruthy(uniGe(total(scores), 270))) {
+    if (uniTruthy(uniGe(total(scores), 270.0))) {
         uniPrint("excellent")
     } else {
         uniPrint("keep going")
     }
-    var i any = 0
-    for uniTruthy(uniLt(i, 3)) {
+    var i float64 = 0.0
+    _ = i
+    for uniTruthy(uniLt(i, 3.0)) {
         uniPrint(i)
-        i = uniAdd(i, 1)
+        i = uniAdd(i, 1.0).(float64)
     }
 }

@@ -6,6 +6,7 @@ const goPrelude = `package main
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -35,7 +36,23 @@ func uniStr(v any) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case map[string]any:
-		return fmt.Sprintf("%v", x)
+		if _, isLambda := x["__uni_lambda"]; isLambda {
+			if _, hasEnv := x["__uni_env"]; hasEnv {
+				return "<lambda>"
+			}
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			if !strings.HasPrefix(k, "_uni_priv_") {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			parts[i] = k + ": " + uniStr(x[k])
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
 	}
 	return fmt.Sprintf("%v", v)
 }
@@ -63,6 +80,12 @@ func uniTruthy(v any) bool {
 		return x != ""
 	}
 	return true
+}
+func uniAwait(v any) any {
+	if ch, ok := v.(chan any); ok {
+		return <-ch
+	}
+	return v
 }
 func uniPrint(args ...any) {
 	parts := make([]string, len(args))

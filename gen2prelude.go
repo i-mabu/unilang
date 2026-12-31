@@ -8,7 +8,7 @@ const kotlinPrelude = `fun uniStr(v: Any?): String {
         is Double -> if (v == Math.floor(v)) v.toLong().toString() else v.toString()
         is String -> v
         is List<*> -> "[" + v.joinToString(", ") { uniStr(it) } + "]"
-        is Map<*, *> -> "{" + v.entries.joinToString(", ") { it.key.toString() + ": " + uniStr(it.value) } + "}"
+        is Map<*, *> -> if (v.containsKey("__uni_lambda") && v.containsKey("__uni_env")) "<lambda>" else "{" + v.entries.filter { !it.key.toString().startsWith("_uni_priv_") }.joinToString(", ") { it.key.toString() + ": " + uniStr(it.value) } + "}"
         else -> v.toString()
     }
 }
@@ -75,7 +75,7 @@ func uniStr(_ v: V) -> String {
     if let d = v as? Double { return d == floor(d) ? String(Int64(d)) : String(d) }
     if let s = v as? String { return s }
     if let xs = v as? UniList { return "[" + xs.items.map { uniStr($0) }.joined(separator: ", ") + "]" }
-    if let m = v as? UniDict { return "{" + m.map.keys.sorted().map { $0 + ": " + uniStr(m.map[$0] ?? nil) }.joined(separator: ", ") + "}" }
+    if let m = v as? UniDict { if m.map["__uni_lambda"] != nil && m.map["__uni_env"] != nil { return "<lambda>" }; return "{" + m.map.keys.sorted().filter { !$0.hasPrefix("_uni_priv_") }.map { $0 + ": " + uniStr(m.map[$0] ?? nil) }.joined(separator: ", ") + "}" }
     return String(describing: v!)
 }
 func uniNum(_ v: V) -> Double {
@@ -161,8 +161,11 @@ static std::string uniToStr(const V& v) {
             return o + "]";
         }
         case 5: {
+            bool hasLambda = false, hasEnv = false;
+            for (auto& kv : *v.map) { if (kv.first == "__uni_lambda") hasLambda = true; if (kv.first == "__uni_env") hasEnv = true; }
+            if (hasLambda && hasEnv) return "<lambda>";
             std::string o = "{";
-            for (size_t i = 0; i < v.map->size(); i++) { if (i) o += ", "; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
+            bool first = true; for (size_t i = 0; i < v.map->size(); i++) { if ((*v.map)[i].first.rfind("_uni_priv_", 0) == 0) continue; if (!first) o += ", "; first = false; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
             return o + "}";
         }
     }
@@ -258,11 +261,14 @@ static V vdict(int n, ...) {
 static char* uniToStr(V v);
 static char* uniJoin(V* xs, int n, const char* sep, int dict, char** keys) {
     size_t cap = 64, len = 0; char* o = (char*)malloc(cap); o[0] = 0;
+    int emitted = 0;
     for (int i = 0; i < n; i++) {
+        if (dict && strncmp(keys[i], "_uni_priv_", 10) == 0) continue;
         char* part = uniToStr(xs[i]);
         size_t need = len + strlen(part) + strlen(sep) + (dict ? strlen(keys[i]) + 2 : 0) + 1;
         while (need > cap) { cap *= 2; o = (char*)realloc(o, cap); }
-        if (i) { strcat(o, sep); len += strlen(sep); }
+        if (emitted) { strcat(o, sep); len += strlen(sep); }
+        emitted++;
         if (dict) { strcat(o, keys[i]); strcat(o, ": "); len += strlen(keys[i]) + 2; }
         strcat(o, part); len += strlen(part); free(part);
     }
@@ -279,7 +285,12 @@ static char* uniToStr(V v) {
             return strdup(buf);
         case 3: return strdup(v.p->s);
         case 4: { char* j = uniJoin(v.p->items, v.p->len, ", ", 0, NULL); char* o = (char*)malloc(strlen(j) + 3); sprintf(o, "[%s]", j); free(j); return o; }
-        case 5: { char* j = uniJoin(v.p->vals, v.p->mlen, ", ", 1, v.p->keys); char* o = (char*)malloc(strlen(j) + 3); sprintf(o, "{%s}", j); free(j); return o; }
+        case 5: {
+            int hasLambda = 0, hasEnv = 0;
+            for (int i = 0; i < v.p->mlen; i++) { if (strcmp(v.p->keys[i], "__uni_lambda") == 0) hasLambda = 1; if (strcmp(v.p->keys[i], "__uni_env") == 0) hasEnv = 1; }
+            if (hasLambda && hasEnv) return strdup("<lambda>");
+            char* j = uniJoin(v.p->vals, v.p->mlen, ", ", 1, v.p->keys); char* o = (char*)malloc(strlen(j) + 3); sprintf(o, "{%s}", j); free(j); return o;
+        }
     }
     return strdup("");
 }

@@ -32,8 +32,11 @@ static std::string uniToStr(const V& v) {
             return o + "]";
         }
         case 5: {
+            bool hasLambda = false, hasEnv = false;
+            for (auto& kv : *v.map) { if (kv.first == "__uni_lambda") hasLambda = true; if (kv.first == "__uni_env") hasEnv = true; }
+            if (hasLambda && hasEnv) return "<lambda>";
             std::string o = "{";
-            for (size_t i = 0; i < v.map->size(); i++) { if (i) o += ", "; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
+            bool first = true; for (size_t i = 0; i < v.map->size(); i++) { if ((*v.map)[i].first.rfind("_uni_priv_", 0) == 0) continue; if (!first) o += ", "; first = false; o += (*v.map)[i].first + ": " + uniToStr((*v.map)[i].second); }
             return o + "}";
         }
     }
@@ -88,6 +91,145 @@ static void uniSet(const V& a, const V& idx, const V& v) {
 static V uniStrV(const V& a) { return vstr(uniToStr(a)); }
 static V uniInt(const V& a) { return vnum(std::floor(uniNum(a))); }
 static V uniPush(const V& a, const V& b) { V v; v.t = 4; v.items = std::make_shared<std::vector<V>>(uniList(a)); v.items->push_back(b); return v; }
+
+static std::vector<std::string> uniTypeParts(const std::string& t) {
+    size_t i = t.find('<');
+    if (i == std::string::npos || t.empty() || t.back() != '>') return {t};
+    std::string inner = t.substr(i + 1, t.size() - i - 2);
+    std::vector<std::string> args;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t j = 0; j < inner.size(); j++) {
+        char c = inner[j];
+        if (c == '<') depth++;
+        else if (c == '>') depth--;
+        else if (c == ',' && depth == 0) {
+            args.push_back(inner.substr(start, j - start));
+            start = j + 1;
+        }
+    }
+    args.push_back(inner.substr(start));
+    std::vector<std::string> out;
+    out.push_back(t.substr(0, i));
+    for (auto& a : args) out.push_back(a);
+    return out;
+}
+static std::string uniActualType(const V& v) {
+    switch (v.t) {
+        case 0: return "null";
+        case 1: return "bool";
+        case 2: return v.n == std::floor(v.n) ? "int" : "float";
+        case 3: return "string";
+        case 4: return "list";
+        case 5: {
+            V cls = uniGet(v, vstr("__class"));
+            if (cls.t == 3) {
+                V tags = uniGet(v, vstr("__typeArgs"));
+                if (tags.t == 4 && !tags.items->empty()) {
+                    std::string joined;
+                    for (size_t i = 0; i < tags.items->size(); i++) {
+                        if (i) joined += ",";
+                        joined += uniToStr((*tags.items)[i]);
+                    }
+                    return cls.s + "<" + joined + ">";
+                }
+                return cls.s;
+            }
+            return "dict";
+        }
+    }
+    return "unknown";
+}
+static bool uniTypeNameCompatible(const std::string& want, const std::string& got) {
+    if (want == got || want == "unknown" || got == "unknown" || want == "any" || got == "any") return true;
+    if (want == "float" && got == "int") return true;
+    auto wp = uniTypeParts(want);
+    auto gp = uniTypeParts(got);
+    if (wp[0] != gp[0] || wp.size() != gp.size()) return false;
+    for (size_t i = 1; i < wp.size(); i++) {
+        if (!uniTypeNameCompatible(wp[i], gp[i])) return false;
+    }
+    return true;
+}
+static V uniCheckType(const V& v, const V& wantObj, const V& allowedObj) {
+    std::string want = uniToStr(wantObj);
+    std::string allowed = uniToStr(allowedObj);
+    auto parts = uniTypeParts(want);
+    bool ok = true;
+    if (parts[0] == "any" || parts[0] == "unknown") {
+        return v;
+    } else if (parts[0] == "int") {
+        ok = v.t == 2 && v.n == std::floor(v.n);
+    } else if (parts[0] == "float") {
+        ok = v.t == 2;
+    } else if (parts[0] == "string") {
+        ok = v.t == 3;
+    } else if (parts[0] == "bool") {
+        ok = v.t == 1;
+    } else if (parts[0] == "null" || parts[0] == "void") {
+        ok = v.t == 0;
+    } else if (parts[0] == "list") {
+        ok = v.t == 4;
+        if (ok && parts.size() > 1) {
+            for (auto& e : *v.items) uniCheckType(e, vstr(parts[1]), vstr(""));
+        }
+    } else if (parts[0] == "dict") {
+        ok = v.t == 5;
+        if (ok && parts.size() > 2) {
+            for (auto& kv : *v.map) {
+                if (kv.first == "__class" || kv.first == "__typeArgs") continue;
+                uniCheckType(kv.second, vstr(parts[2]), vstr(""));
+            }
+        }
+    } else {
+        if (allowed.empty()) return v;
+        ok = v.t == 5;
+        if (ok) {
+            V cls = uniGet(v, vstr("__class"));
+            ok = false;
+            size_t start = 0;
+            while (start <= allowed.size()) {
+                size_t comma = allowed.find(',', start);
+                std::string name = allowed.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                if (cls.t == 3 && cls.s == name) ok = true;
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            if (ok && parts.size() > 1) {
+                V tags = uniGet(v, vstr("__typeArgs"));
+                if (tags.t == 4) {
+                    if (tags.items->size() != parts.size() - 1) {
+                        ok = false;
+                    } else {
+                        for (size_t i = 0; i < tags.items->size(); i++) {
+                            if (!uniTypeNameCompatible(parts[i + 1], uniToStr((*tags.items)[i]))) ok = false;
+                        }
+                    }
+                } else {
+                    V tagList;
+                    tagList.t = 4;
+                    tagList.items = std::make_shared<std::vector<V>>();
+                    for (size_t i = 1; i < parts.size(); i++) tagList.items->push_back(vstr(parts[i]));
+                    uniSet(v, vstr("__typeArgs"), tagList);
+                }
+            }
+        }
+    }
+    if (!ok) throw vstr("型検査エラー: 期待 " + want + "、実際 " + uniActualType(v));
+    return v;
+}
+static double uniAsDouble(const V& v) {
+    if (v.t == 2) return v.n;
+    throw vstr("型検査エラー: 期待 float、実際 " + uniActualType(v));
+}
+static std::string uniAsString(const V& v) {
+    if (v.t == 3) return v.s;
+    throw vstr("型検査エラー: 期待 string、実際 " + uniActualType(v));
+}
+static bool uniAsBool(const V& v) {
+    if (v.t == 1) return v.b;
+    throw vstr("型検査エラー: 期待 bool、実際 " + uniActualType(v));
+}
 
 V total(V xs);
 

@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 var langTargets = []string{"python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp", "kotlin", "swift", "c", "cpp"}
 var formatTargets = []string{"json", "yaml", "toml", "xml", "csv", "markdown", "html"}
@@ -40,7 +40,7 @@ func run(args []string) error {
 	case "targets":
 		fmt.Println("言語:", strings.Join(langTargets, ", "))
 		fmt.Println("形式:", strings.Join(formatTargets, ", "))
-		fmt.Println("逆変換: json, csv, yaml, toml, python, javascript, go（各言語は部分集合）")
+		fmt.Println("逆変換: json, csv, yaml, toml, 全13言語（各言語は部分集合）")
 		return nil
 	case "run":
 		if len(args) < 2 {
@@ -52,6 +52,9 @@ func run(args []string) error {
 		}
 		prog, err := parse(string(src))
 		if err != nil {
+			return err
+		}
+		if err := checkProgram(prog); err != nil {
 			return err
 		}
 		out, _, err := runProgram(prog)
@@ -94,6 +97,9 @@ func run(args []string) error {
 			}
 			prog, err := parse(string(src))
 			if err != nil {
+				return err
+			}
+			if err := checkProgram(prog); err != nil {
 				return err
 			}
 			if contains(langTargets, to) {
