@@ -691,11 +691,14 @@ fn helper_names(lang: &str, name: &str) -> bool {
             name,
             "uni_str"
                 | "uni_add"
+                | "uni_print"
+                | "uni_len"
                 | "uniCheckType"
                 | "uni_type_parts"
                 | "uni_actual_type"
                 | "uni_type_name_compatible"
         ),
+        "python" | "ruby" => matches!(name, "uni_str" | "uni_add" | "uni_print" | "uni_len"),
         "kotlin" => matches!(
             name,
             "uniStr"
@@ -835,7 +838,7 @@ fn helper_names(lang: &str, name: &str) -> bool {
         ),
         "typescript" | "javascript" => matches!(
             name,
-            "uniTypeParts" | "uniTypeNameCompatible" | "uniCheckType" | "uni_str" | "uniActualType"
+            "uniTypeParts" | "uniTypeNameCompatible" | "uniCheckType" | "uni_str" | "uniActualType" | "uniStr" | "uniPrint" | "uniLen" | "uniAdd"
         ),
         "go" => matches!(
             name,
@@ -902,8 +905,12 @@ fn generated_markers(lang: &str) -> Vec<String> {
         ],
         "typescript" => vec![
             "function uniCheckType(".to_string(),
+            "function uniStr(".to_string(),
             "function uni_str(".to_string(),
         ],
+        "javascript" => vec!["function uniStr(".to_string()],
+        "python" => vec!["def uni_str(".to_string()],
+        "ruby" => vec!["def uni_str(".to_string()],
         "go" => vec![
             "func uniCheckType(".to_string(),
             "func uniPrint(".to_string(),
@@ -3085,13 +3092,17 @@ impl RevCtx {
                             ));
                         }
                     }
-                    "printv" | "uniPrint" | "Print" => {
+                    "printv" | "uniPrint" | "uni_print" | "Print" => {
                         // 💡 C 生成は uniPrint(個数, ...)、Rust は printv(vec![...])、
                         // C++ は uniPrint({ ... }) 形式
                         if ((self.lang.clone() == "c") && ((args.clone().len() as i64) >= 1)) {
                             args = args.clone()[1 as usize..].to_vec();
                         }
-                        if ((args.clone().len() as i64) == 1) {
+                        // 💡 リスト引数を包んだ形は Rust printv / C++ uniPrint({ ... }) のみ。
+                        // 💡 uni_print([1, 2]) のリストは値そのものなので展開しない
+                        if ((args.clone().len() as i64) == 1)
+                            && (name == "printv" || self.lang == "cpp")
+                        {
                             let mut a = trim_space(&(args.clone()[(0) as usize].clone()));
                             if ((&a.clone()).starts_with("[") && (&a.clone()).ends_with("]")) {
                                 let mut inner = trim_space(
@@ -3119,7 +3130,7 @@ impl RevCtx {
                         }
                         return Ok(((("print(".to_string() + &(args.join(", "))) + ")"), true));
                     }
-                    "lenv" | "Len" | "uniLen" => {
+                    "lenv" | "Len" | "uniLen" | "uni_len" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
                                 (("len(".to_string() + &(args.clone()[(0) as usize].clone()))
@@ -7832,6 +7843,8 @@ fn split_shift(s: &str) -> Vec<String> {
     unused_assignments
 )]
 pub fn ruby_to_uni(src: &str) -> Result<String, String> {
+    // 💡 前処理でヘルパー定義を落とす前に生成コード検出を保持する
+    let was_generated = detect_generated("ruby", src);
     // 💡 生成ヘルパー定義を読み飛ばし、instance_variable 形式を戻す
     let src_owned: String = {
         let mut kept: Vec<String> = Vec::new();
@@ -7840,7 +7853,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
             let trimmed = line.trim();
             if skip_depth == 0
                 && (re_match(
-                    r"^def\s+(uni_str|uniCheckType|uni_type_parts|uni_actual_type|uni_type_name_compatible|uni_await)\b",
+                    r"^def\s+(uni_str|uni_print|uni_len|uni_add|uniCheckType|uni_type_parts|uni_actual_type|uni_type_name_compatible|uni_await)\b",
                     trimmed,
                 ) || trimmed.starts_with("class UniTask"))
             {
@@ -7914,18 +7927,41 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
     };
     let src = src_owned.as_str();
     let mut c = new_rev_ctx("ruby", src);
+    c.generated = c.generated || was_generated;
     for line in src.split('\n') {
         let m=re_captures(r"^([A-Z]\w*_\w+)\s*=",line.trim());
         if !m.is_empty() { c.static_vars.insert(m[1].clone(),true); }
     }
     let mut lines = rev_lines(src.to_string(), true);
     let mut stack: Vec<String> = Vec::new();
+    // 💡 生成コードのヘルパー定義（uni_str 等・UniTask）を読み飛ばす深さ
+    let mut skip_ruby: i64 = 0;
     'lp149: for (i, raw) in lines.clone().into_iter().enumerate() {
         let i = i as i64;
         let mut raw = raw;
         c.line_no = (i + 1);
         let mut content = trim_space(&(strip_line_comment(&raw.clone(), vec!["#".to_string()])));
         if (content.clone() == "") {
+            continue 'lp149;
+        }
+        if skip_ruby > 0 {
+            if content == "end" {
+                skip_ruby -= 1;
+            } else if re_match(
+                r"^(?:def|class|module|if|unless|while|until|for|case|begin)\b",
+                &content,
+            ) || content.contains(" do |")
+                || content.ends_with(" do")
+            {
+                skip_ruby += 1;
+            }
+            continue 'lp149;
+        }
+        if c.generated
+            && (re_match(r"^def uni_(?:str|print|len|add|await)\b", &content)
+                || content == "class UniTask")
+        {
+            skip_ruby = 1;
             continue 'lp149;
         }
         'lp150: for (_, u) in vec![

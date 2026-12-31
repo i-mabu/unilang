@@ -1000,3 +1000,63 @@ func TestReverseHandwrittenExpansion(t *testing.T) {
 		}
 	}
 }
+
+// 💡 print/str/len と文字列連結の整形はインタプリタの stringify に合わせる
+// （真偽値・null・リスト・辞書・インスタンス・絵文字の len・引数なし print）
+func TestPrintStrLenFormatting(t *testing.T) {
+	src := `
+print()
+print(true, false, null, 1, 1.5, "x")
+print([1, "a", true, null, [2], {"k": 3}])
+print({"b": 2, "a": [3, true]})
+print([])
+print(str(true) + "|" + str(null) + "|" + str([1, "a"]) + "|" + str({"a": 1}))
+print(len("a😀b"), len([1, 2]), len({"a": 1, "b": 2}), len(""))
+print("v=" + true + "," + null + "," + [1, "a"])
+print(4 / 2, 5 / 2)
+class Point { fn init(x, y) { this.x = x; this.y = y } }
+let p = Point(3, true)
+print(p)
+print(str(p))
+print(len(p))
+`
+	want := "\ntrue false null 1 1.5 x\n[1, a, true, null, [2], {k: 3}]\n{b: 2, a: [3, true]}\n[]\ntrue|null|[1, a]|{a: 1}\n3 2 2 0\nv=true,null,[1, a]\n2 2.5\n{x: 3, y: true}\n{x: 3, y: true}\n2\n"
+	prog, err := parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runProgram(prog)
+	if err != nil || out != want {
+		t.Fatalf("インタプリタ出力不一致: %q %v", out, err)
+	}
+	// 💡 生成コードは uni_str 系ヘルパー経由で整形し、逆変換で戻せること
+	for _, target := range []string{"python", "javascript", "typescript", "ruby", "php"} {
+		code, err := generate(prog, target)
+		if err != nil {
+			t.Fatalf("%s生成: %v", target, err)
+		}
+		for _, marker := range []string{"uni_str", "uni_print", "uni_len", "uni_add"} {
+			if target == "javascript" || target == "typescript" {
+				marker = "uni" + strings.ToUpper(marker[4:5]) + marker[5:]
+			}
+			if !strings.Contains(code, marker) {
+				t.Fatalf("%s生成に %s がありません:\n%s", target, marker, code)
+			}
+		}
+		if target == "php" && (!strings.Contains(code, `["k" => 3]`) || strings.Contains(code, `{"k" =>`)) {
+			t.Fatalf("php辞書リテラルが連想配列になっていません:\n%s", code)
+		}
+		uni, err := fromFormat(target, code)
+		if err != nil {
+			t.Fatalf("%s逆変換: %v", target, err)
+		}
+		p, err := parse(uni)
+		if err != nil {
+			t.Fatalf("%s再パース: %v (%s)", target, err, uni)
+		}
+		got, _, err := runProgram(p)
+		if err != nil || got != want {
+			t.Fatalf("%s往復不一致: %q %v (%s)", target, got, err, uni)
+		}
+	}
+}

@@ -1,3 +1,42 @@
+def uni_str(v):
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        if v != v:
+            return "NaN"
+        if v == float("inf"):
+            return "+Inf"
+        if v == float("-inf"):
+            return "-Inf"
+        return str(int(v)) if v.is_integer() else repr(v)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(uni_str(x) for x in v) + "]"
+    if isinstance(v, dict):
+        if "__uni_lambda" in v and "__uni_env" in v:
+            return "<lambda>"
+        return "{" + ", ".join(str(k) + ": " + uni_str(x) for k, x in v.items() if not str(k).startswith("_uni_priv_")) + "}"
+    if type(v).__name__ == "coroutine":
+        return "<task>"
+    if hasattr(v, "__dict__"):
+        return "{" + ", ".join(k + ": " + uni_str(x) for k, x in vars(v).items() if not k.startswith("_uni_priv_")) + "}"
+    return str(v)
+def uni_print(*args):
+    print(" ".join(uni_str(a) for a in args))
+def uni_len(v):
+    if isinstance(v, (str, list, tuple, dict)):
+        return len(v)
+    if hasattr(v, "__dict__") and type(v).__name__ != "coroutine":
+        return len([k for k in vars(v) if not k.startswith("_uni_priv_")])
+    raise TypeError("len: 対象外の型です")
+def uni_add(a, b):
+    if isinstance(a, str) or isinstance(b, str):
+        return uni_str(a) + uni_str(b)
+    return a + b
+
 def uni_type_parts(t):
     i = t.find("<")
     if i < 0 or not t.endswith(">"):
@@ -112,24 +151,24 @@ def uniCallValue(__uniF, __uniArgs):
         __uniCallErr = _ex.args[0] if _ex.args else str(_ex)
         __uniId = None
     if (__uniId == "Animal"):
-        if (len(__uniArgs) != 1):
-            raise Exception(("引数の数が一致しません: " + __uniId))
+        if (uni_len(__uniArgs) != 1):
+            raise Exception(uni_add("引数の数が一致しません: ", __uniId))
         __uniCallResult = Animal(__uniArgs[0])
         uniCheckType(__uniCallResult, "Animal", "Animal,Dog")
         return __uniCallResult
     if (__uniId == "Dog"):
-        if (len(__uniArgs) != 1):
-            raise Exception(("引数の数が一致しません: " + __uniId))
+        if (uni_len(__uniArgs) != 1):
+            raise Exception(uni_add("引数の数が一致しません: ", __uniId))
         __uniCallResult1 = Dog(__uniArgs[0])
         uniCheckType(__uniCallResult1, "Dog", "Dog")
         return __uniCallResult1
     if (__uniId == "identity"):
-        if (len(__uniArgs) != 1):
-            raise Exception(("引数の数が一致しません: " + __uniId))
+        if (uni_len(__uniArgs) != 1):
+            raise Exception(uni_add("引数の数が一致しません: ", __uniId))
         return identity(__uniArgs[0])
     if (__uniId == "Box"):
-        if (len(__uniArgs) != 1):
-            raise Exception(("引数の数が一致しません: " + __uniId))
+        if (uni_len(__uniArgs) != 1):
+            raise Exception(uni_add("引数の数が一致しません: ", __uniId))
         __uniCallResult2 = Box(__uniArgs[0])
         uniCheckType(__uniCallResult2, "Box<T>", "Box")
         return __uniCallResult2
@@ -150,21 +189,21 @@ def uniCallMember(__uniObj, __uniMemberName, __uniMemberArgs):
         __uniMemberId = None
     if ((((__uniMemberId == "Animal") or (__uniMemberId == "Dog")) or (__uniMemberId == "identity")) or (__uniMemberId == "Box")):
         return uniCallValue(__uniMemberV, __uniMemberArgs)
-    if ((__uniMemberName == "speak") and (len(__uniMemberArgs) == 0)):
+    if ((__uniMemberName == "speak") and (uni_len(__uniMemberArgs) == 0)):
         return __uniObj.speak()
-    if ((__uniMemberName == "get") and (len(__uniMemberArgs) == 0)):
+    if ((__uniMemberName == "get") and (uni_len(__uniMemberArgs) == 0)):
         return __uniObj.get()
-    raise Exception(("未定義のメソッド: " + __uniMemberName))
+    raise Exception(uni_add("未定義のメソッド: ", __uniMemberName))
 class Animal:
     def __init__(self, name):
         self.name = name
     def speak(self):
-        return (self.name + " speaks")
+        return uni_add(self.name, " speaks")
 class Dog(Animal):
     def __init__(self, name):
         super().__init__(name)
     def speak(self):
-        return (super().speak() + " (wan)")
+        return uni_add(super().speak(), " (wan)")
 def identity(x):
     return x
 class Box:
@@ -173,6 +212,6 @@ class Box:
     def get(self):
         return self.v
 d = Dog("Pochi")
-print(uniCallMember(d, "speak", []))
-print(identity(42))
-print(Box("hi").get())
+uni_print(uniCallMember(d, "speak", []))
+uni_print(identity(42))
+uni_print(Box("hi").get())

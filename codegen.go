@@ -29,8 +29,6 @@ type gen struct {
 	typeParams []string
 	// 💡 returnType は型付けする戻り値型
 	returnType string
-	// 💡 hasDisplay はラムダ表示ヘルパー使用時（表示統一用）
-	hasDisplay bool
 	// 💡 topVars は関数から参照されるトップレベル変数（PHP global 宣言用）
 	topVars []string
 }
@@ -78,19 +76,18 @@ func generate(prog *Program, target string) (string, error) {
 			g.line("<?php")
 			g.sb.WriteString(phpPrelude)
 		}
-		if target == "typescript" {
+		// 💡 print/str/len と文字列連結の整形はインタプリタの stringify に
+		// 合わせるため、各言語とも uni_str 系ヘルパーを同梱する
+		switch target {
+		case "python":
+			g.sb.WriteString(pythonPrelude)
+		case "javascript":
+			g.sb.WriteString(jsPrelude)
+		case "typescript":
+			g.sb.WriteString(tsPrelude)
 			g.sb.WriteString(tsCheckHelper)
-		}
-		g.hasDisplay = programHasCallPrefix(prog, "uniDisplayValue")
-		if g.hasDisplay {
-			switch target {
-			case "python":
-				g.sb.WriteString(pythonStrHelper)
-			case "javascript", "typescript":
-				g.sb.WriteString(jsStrHelper)
-			case "ruby":
-				g.sb.WriteString(rubyStrHelper)
-			}
+		case "ruby":
+			g.sb.WriteString(rubyPrelude)
 		}
 		if programHasCall(prog, "uniCheckType") {
 			switch target {
@@ -1013,66 +1010,196 @@ end
 
 `
 
-const pythonStrHelper = `def uni_str(v):
+// 📌 Python 生成コード用ヘルパー（print/str/len・文字列連結の整形統一）
+const pythonPrelude = `def uni_str(v):
     if v is None:
         return "null"
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, float) and v == int(v):
-        return str(int(v))
+    if isinstance(v, float):
+        if v != v:
+            return "NaN"
+        if v == float("inf"):
+            return "+Inf"
+        if v == float("-inf"):
+            return "-Inf"
+        return str(int(v)) if v.is_integer() else repr(v)
     if isinstance(v, str):
         return v
-    if isinstance(v, list):
-        return "[" + ", ".join(uni_str(e) for e in v) + "]"
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(uni_str(x) for x in v) + "]"
     if isinstance(v, dict):
         if "__uni_lambda" in v and "__uni_env" in v:
             return "<lambda>"
         return "{" + ", ".join(str(k) + ": " + uni_str(x) for k, x in v.items() if not str(k).startswith("_uni_priv_")) + "}"
+    if type(v).__name__ == "coroutine":
+        return "<task>"
     if hasattr(v, "__dict__"):
-        return "{" + ", ".join(str(k) + ": " + uni_str(x) for k, x in vars(v).items() if not str(k).startswith("_uni_priv_")) + "}"
+        return "{" + ", ".join(k + ": " + uni_str(x) for k, x in vars(v).items() if not k.startswith("_uni_priv_")) + "}"
     return str(v)
+def uni_print(*args):
+    print(" ".join(uni_str(a) for a in args))
+def uni_len(v):
+    if isinstance(v, (str, list, tuple, dict)):
+        return len(v)
+    if hasattr(v, "__dict__") and type(v).__name__ != "coroutine":
+        return len([k for k in vars(v) if not k.startswith("_uni_priv_")])
+    raise TypeError("len: 対象外の型です")
+def uni_add(a, b):
+    if isinstance(a, str) or isinstance(b, str):
+        return uni_str(a) + uni_str(b)
+    return a + b
+
 `
 
-const jsStrHelper = `function uni_str(v) {
-  if (v === null || v === undefined) return "null";
-  if (typeof v === "boolean") return v ? "true" : "false";
-  if (typeof v === "number" || typeof v === "string") return String(v);
-  if (Array.isArray(v)) return "[" + v.map(uni_str).join(", ") + "]";
-  if (typeof v === "object") {
-    if ("__uni_lambda" in v && "__uni_env" in v) return "<lambda>";
-    if (v instanceof Error) return v.message;
-    return "{" + Object.keys(v).filter(k => !k.startsWith("_uni_priv_")).map(k => k + ": " + uni_str(v[k])).join(", ") + "}";
-  }
-  return String(v);
+// 📌 JavaScript 生成コード用ヘルパー（print/str/len・文字列連結の整形統一）
+const jsPrelude = `function uniStr(v) {
+    if (v === null || v === undefined) return "null";
+    if (typeof v === "boolean") return v ? "true" : "false";
+    if (typeof v === "number") {
+        if (v === Infinity) return "+Inf";
+        if (v === -Infinity) return "-Inf";
+        return String(v);
+    }
+    if (typeof v === "string") return v;
+    if (Array.isArray(v)) return "[" + v.map(uniStr).join(", ") + "]";
+    if (typeof v === "object") {
+        if (typeof Promise !== "undefined" && v instanceof Promise) return "<task>";
+        if ("__uni_lambda" in v && "__uni_env" in v) return "<lambda>";
+        if (v instanceof Error) return v.message;
+        const parts = [];
+        for (const k of Object.keys(v)) {
+            if (k.startsWith("_uni_priv_") || k === "__class" || k === "__typeArgs") continue;
+            parts.push(k + ": " + uniStr(v[k]));
+        }
+        return "{" + parts.join(", ") + "}";
+    }
+    return String(v);
 }
+function uniPrint(...args) {
+    console.log(args.map(uniStr).join(" "));
+    return null;
+}
+function uniLen(v) {
+    if (typeof v === "string") return [...v].length;
+    if (Array.isArray(v)) return v.length;
+    if (typeof v === "object" && v !== null && !(typeof Promise !== "undefined" && v instanceof Promise)) {
+        return Object.keys(v).filter((k) => !k.startsWith("_uni_priv_") && k !== "__class" && k !== "__typeArgs").length;
+    }
+    throw new TypeError("len: 対象外の型です");
+}
+function uniAdd(a, b) {
+    if (typeof a === "string" || typeof b === "string") return uniStr(a) + uniStr(b);
+    return a + b;
+}
+
 `
 
-const rubyStrHelper = `def uni_str(v)
-  return "null" if v.nil?
-  return v ? "true" : "false" if v == true || v == false
-  return v.to_i.to_s if v.is_a?(Float) && v == v.to_i
-  return v if v.is_a?(String)
-  return "[" + v.map { |e| uni_str(e) }.join(", ") + "]" if v.is_a?(Array)
-  if v.is_a?(Hash)
-    return "<lambda>" if v.key?("__uni_lambda") && v.key?("__uni_env")
-    return "{" + v.reject { |k, _| k.to_s.start_with?("_uni_priv_") }.map { |k, x| k.to_s + ": " + uni_str(x) }.join(", ") + "}"
-  end
-  vars = v.instance_variables.reject { |k| k.to_s.start_with?("@_uni_priv_") }
-  return "{" + vars.map { |k| k.to_s[1..] + ": " + uni_str(v.instance_variable_get(k)) }.join(", ") + "}" unless vars.empty?
-  v.to_s
+// 📌 TypeScript 生成コード用ヘルパー（print/str/len・文字列連結の整形統一）
+const tsPrelude = `function uniStr(v: any): string {
+    if (v === null || v === undefined) return "null";
+    if (typeof v === "boolean") return v ? "true" : "false";
+    if (typeof v === "number") {
+        if (v === Infinity) return "+Inf";
+        if (v === -Infinity) return "-Inf";
+        return String(v);
+    }
+    if (typeof v === "string") return v;
+    if (Array.isArray(v)) return "[" + v.map(uniStr).join(", ") + "]";
+    if (typeof v === "object") {
+        if (typeof Promise !== "undefined" && v instanceof Promise) return "<task>";
+        if ("__uni_lambda" in v && "__uni_env" in v) return "<lambda>";
+        if (v instanceof Error) return v.message;
+        const parts: string[] = [];
+        for (const k of Object.keys(v)) {
+            if (k.startsWith("_uni_priv_") || k === "__class" || k === "__typeArgs") continue;
+            parts.push(k + ": " + uniStr(v[k]));
+        }
+        return "{" + parts.join(", ") + "}";
+    }
+    return String(v);
+}
+function uniPrint(...args: any[]): any {
+    console.log(args.map(uniStr).join(" "));
+    return null;
+}
+function uniLen(v: any): number {
+    if (typeof v === "string") return [...v].length;
+    if (Array.isArray(v)) return v.length;
+    if (typeof v === "object" && v !== null && !(typeof Promise !== "undefined" && v instanceof Promise)) {
+        return Object.keys(v).filter((k) => !k.startsWith("_uni_priv_") && k !== "__class" && k !== "__typeArgs").length;
+    }
+    throw new TypeError("len: 対象外の型です");
+}
+function uniAdd(a: any, b: any): any {
+    if (typeof a === "string" || typeof b === "string") return uniStr(a) + uniStr(b);
+    return a + b;
+}
+
+`
+
+// 📌 Ruby 生成コード用ヘルパー（print/str/len・文字列連結の整形統一）
+const rubyPrelude = `def uni_str(v)
+    return "null" if v.nil?
+    return v ? "true" : "false" if v.is_a?(TrueClass) || v.is_a?(FalseClass)
+    if v.is_a?(Float)
+        return "NaN" if v.nan?
+        return "+Inf" if v == Float::INFINITY
+        return "-Inf" if v == -Float::INFINITY
+        return v.to_i.to_s if v == v.truncate
+        return v.to_s
+    end
+    return v if v.is_a?(String)
+    return "[" + v.map { |x| uni_str(x) }.join(", ") + "]" if v.is_a?(Array)
+    if v.is_a?(Hash)
+        return "<lambda>" if v.key?("__uni_lambda") && v.key?("__uni_env")
+        parts = []
+        v.each { |k, x| parts << (k.to_s + ": " + uni_str(x)) unless k.to_s.start_with?("_uni_priv_") }
+        return "{" + parts.join(", ") + "}"
+    end
+    return "<task>" if defined?(UniTask) && v.is_a?(UniTask)
+    return v.to_s if v.is_a?(Numeric)
+    parts = []
+    v.instance_variables.each do |name|
+        key = name.to_s[1..-1]
+        parts << (key + ": " + uni_str(v.instance_variable_get(name))) unless key.start_with?("_uni_priv_")
+    end
+    "{" + parts.join(", ") + "}"
 end
+def uni_print(*args)
+    puts args.map { |a| uni_str(a) }.join(" ")
+    nil
+end
+def uni_len(v)
+    return v.length if v.is_a?(String) || v.is_a?(Array) || v.is_a?(Hash)
+    if !v.nil? && !v.is_a?(TrueClass) && !v.is_a?(FalseClass) && !v.is_a?(Numeric) && !(defined?(UniTask) && v.is_a?(UniTask))
+        return v.instance_variables.count { |name| !name.to_s[1..-1].start_with?("_uni_priv_") }
+    end
+    raise TypeError, "len: 対象外の型です"
+end
+def uni_add(a, b)
+    return uni_str(a) + uni_str(b) if a.is_a?(String) || b.is_a?(String)
+    a + b
+end
+
 `
 
-// 📌 PHP 生成コード用ヘルパー（文字列連結・表示変換）
+// 📌 PHP 生成コード用ヘルパー（print/str/len・文字列連結の整形統一）
 const phpPrelude = `function uni_str($v) {
     if ($v === null) { return "null"; }
     if (is_bool($v)) { return $v ? "true" : "false"; }
     if ($v instanceof ArrayObject) { $v = $v->getArrayCopy(); }
     if (is_array($v) && isset($v["__uni_lambda"]) && isset($v["__uni_env"])) { return "<lambda>"; }
+    if (is_float($v)) {
+        if (is_nan($v)) { return "NaN"; }
+        if (is_infinite($v)) { return $v > 0 ? "+Inf" : "-Inf"; }
+        if (floor($v) === $v && abs($v) < 1e15) { return (string)(int)$v; }
+        return (string)$v;
+    }
     if (is_array($v)) {
         $parts = [];
         foreach ($v as $k => $x) { $parts[] = is_int($k) ? uni_str($x) : $k . ": " . uni_str($x); }
-        $isList = array_keys($v) === range(0, count($v) - 1);
+        $isList = $v === [] || array_keys($v) === range(0, count($v) - 1);
         return $isList ? "[" . implode(", ", $parts) . "]" : "{" . implode(", ", $parts) . "}";
     }
     if (is_object($v)) {
@@ -1085,6 +1212,26 @@ const phpPrelude = `function uni_str($v) {
         return "{" . implode(", ", $parts) . "}";
     }
     return (string)$v;
+}
+function uni_print(...$args) {
+    echo implode(" ", array_map("uni_str", $args)) . "\n";
+    return null;
+}
+function uni_len($v) {
+    if ($v instanceof ArrayObject) { $v = $v->getArrayCopy(); }
+    if (is_string($v)) {
+        $n = preg_match_all("/./us", $v);
+        return $n === false ? strlen($v) : $n;
+    }
+    if (is_array($v)) { return count($v); }
+    if (is_object($v) && !($v instanceof UniTask)) {
+        $n = 0;
+        foreach (get_object_vars($v) as $k => $x) {
+            if (!str_starts_with($k, "_uni_priv_")) { $n++; }
+        }
+        return $n;
+    }
+    throw new TypeError("len: 対象外の型です");
 }
 function uni_add($a, $b) {
     if (is_string($a) || is_string($b)) { return uni_str($a) . uni_str($b); }
@@ -2005,6 +2152,7 @@ func (g *gen) expr(n Node) (string, error) {
 			return "map[string]any{" + strings.Join(parts, ", ") + "}", nil
 		}
 		if g.target == "php" {
+			// 💡 PHP の辞書は連想配列 ["k" => v]（{} は構文エラーになる）
 			// 💡 PHP の配列は値コピーのため、キャプチャ箱だけ参照共有オブジェクトにする
 			if len(x.Keys) == 1 && x.Keys[0] == boxKey {
 				return "new ArrayObject([" + strings.Join(parts, ", ") + "])", nil
@@ -2074,9 +2222,15 @@ func (g *gen) expr(n Node) (string, error) {
 				op = "or"
 			}
 		}
-		if g.target == "php" && op == "+" {
-			// 💡 PHP の + は文字列連結にならないためヘルパーで統一する
-			return "uni_add(" + l + ", " + r + ")", nil
+		if op == "+" {
+			// 💡 文字列連結の整形をインタプリタへ合わせる（PHP の + は
+			// 連結にならず、他言語も真偽値・リスト等の表示が異なる）
+			switch g.target {
+			case "python", "ruby", "php":
+				return "uni_add(" + l + ", " + r + ")", nil
+			case "javascript", "typescript":
+				return "uniAdd(" + l + ", " + r + ")", nil
+			}
 		}
 		return "(" + l + " " + op + " " + r + ")", nil
 	case *Member:
@@ -2234,49 +2388,17 @@ func (g *gen) expr(n Node) (string, error) {
 		}
 		switch x.Name {
 		case "print":
-			if g.hasDisplay && (g.target == "python" || g.target == "javascript" || g.target == "typescript" || g.target == "ruby") {
-				parts := make([]string, len(args))
-				for i, a := range args {
-					parts[i] = "uni_str(" + a + ")"
-				}
-				switch g.target {
-				case "python":
-					return "print(" + strings.Join(parts, ", ") + ")", nil
-				case "javascript", "typescript":
-					return "console.log(" + strings.Join(parts, ", ") + ")", nil
-				case "ruby":
-					return "puts " + strings.Join(parts, ", "), nil
-				}
-			}
 			switch g.target {
-			case "python":
-				return "print(" + joined + ")", nil
-			case "javascript", "typescript":
-				return "console.log(" + joined + ")", nil
-			case "ruby":
-				return "puts " + joined, nil
-			case "php":
-				parts := make([]string, len(args))
-				for i, a := range args {
-					parts[i] = "uni_str(" + a + ")"
-				}
-				return "echo " + strings.Join(parts, " . \" \" . ") + " . \"\\n\"", nil
-			case "go":
+			case "python", "ruby", "php":
+				return "uni_print(" + joined + ")", nil
+			case "javascript", "typescript", "go":
 				return "uniPrint(" + joined + ")", nil
 			}
 		case "len":
 			switch g.target {
-			case "python", "php":
-				fn := "len"
-				if g.target == "php" {
-					fn = "count"
-				}
-				return fn + "(" + joined + ")", nil
-			case "javascript", "typescript":
-				return "(" + args[0] + ").length", nil
-			case "ruby":
-				return "(" + args[0] + ").length", nil
-			case "go":
+			case "python", "ruby", "php":
+				return "uni_len(" + joined + ")", nil
+			case "javascript", "typescript", "go":
 				return "uniLen(" + joined + ")", nil
 			}
 		case "range":
@@ -2293,19 +2415,10 @@ func (g *gen) expr(n Node) (string, error) {
 				return "uniRange(" + joined + ")", nil
 			}
 		case "str":
-			if g.hasDisplay && (g.target == "python" || g.target == "javascript" || g.target == "typescript" || g.target == "ruby") {
-				return "uni_str(" + joined + ")", nil
-			}
 			switch g.target {
-			case "python":
-				return "str(" + joined + ")", nil
-			case "javascript", "typescript":
-				return "String(" + joined + ")", nil
-			case "ruby":
-				return "(" + args[0] + ").to_s", nil
-			case "php":
-				return "(string)(" + joined + ")", nil
-			case "go":
+			case "python", "ruby", "php":
+				return "uni_str(" + joined + ")", nil
+			case "javascript", "typescript", "go":
 				return "uniStr(" + joined + ")", nil
 			}
 		case "int":
