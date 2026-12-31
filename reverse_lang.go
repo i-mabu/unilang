@@ -1567,16 +1567,14 @@ func goToUni(src string) (string, error) {
 
 // 💡 goPrescanGenerated は生成Goコードのヘルパー除去と try 形への並べ替えを行う
 
-// 💡 rewriteGoHelperCalls は生成Goヘルパー呼び出しを UniLang 式へ戻す
+// 💡 goRevCtx は生成Goコードの逆変換中に保持する文脈
 type goRevCtx struct {
 	dispatch map[string]string
 	varClass map[string]string
 	curClass string
 }
 
-func rewriteGoHelperCalls(s string) string {
-	return rewriteGoHelperCallsCtx(s, &goRevCtx{dispatch: map[string]string{}, varClass: map[string]string{}})
-}
+// 💡 rewriteGoHelperCallsCtx は生成Goヘルパー呼び出しを UniLang 式へ戻す
 
 func rewriteGoHelperCallsCtx(s string, ctx *goRevCtx) string {
 	ops := map[string]string{

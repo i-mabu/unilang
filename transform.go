@@ -35,7 +35,7 @@ type lambdaEntry struct {
 	id         string
 	fnName     string
 	params     []string
-	kind       string // lambda / fn / class
+	kind       string // 💡 lambda / fn / class
 	async      bool
 	typeParams []string
 	paramTypes []string
@@ -60,7 +60,7 @@ type lambdaInfo struct {
 // 💡 tBinding は変換時の変数束縛
 type tBinding struct {
 	name      string
-	kind      string // let / param / for / catch / nestedfn / fn / class / self
+	kind      string // 💡 let / param / for / catch / nestedfn / fn / class / self
 	boxed     bool
 	global    bool
 	top       bool
@@ -101,9 +101,9 @@ func (s *tScope) isDescendantOf(anc *tScope) bool {
 }
 
 type lambdaFrame struct {
-	node           Node // *Lambda か *Fn（入れ子関数）
+	node           Node // 💡 *Lambda か *Fn（入れ子関数）
 	scope          *tScope
-	creationKind   string // top / fn / lambda
+	creationKind   string // 💡 top / fn / lambda
 	creationStatic bool
 }
 
@@ -138,8 +138,7 @@ type analyzer struct {
 
 type actx struct {
 	scope    *tScope
-	kind     string // top / fn / lambda
-	class    *Class
+	kind     string // 💡 top / fn / lambda
 	inStatic bool
 	path     string
 }
@@ -205,7 +204,7 @@ func transformProgram(prog *Program) (*Program, *lambdaInfo, error) {
 	r.info.typedName = r.freshName("uniCallValueTyped")
 	r.info.substName = r.freshName("uniSubstType")
 	r.hasLambda = programHasLambda(prog)
-	top := &rScope{analysis: a.topScope, vars: map[string]*tBinding{}}
+	top := &rScope{vars: map[string]*tBinding{}}
 	for name, b := range a.topScope.vars {
 		top.vars[name] = b
 	}
@@ -690,15 +689,15 @@ func (a *analyzer) walkStmt(s Node, ctx actx) {
 			return
 		}
 		for _, f := range n.StaticFields {
-			a.walkExpr(f.Val, actx{scope: a.topScope, kind: "top", class: n, inStatic: true})
+			a.walkExpr(f.Val, actx{scope: a.topScope, kind: "top", inStatic: true})
 		}
 		for _, f := range n.Fields {
 			if f.Val != nil {
-				a.walkExpr(f.Val, actx{scope: a.fnTopScope, kind: "fn", class: n})
+				a.walkExpr(f.Val, actx{scope: a.fnTopScope, kind: "fn"})
 			}
 		}
 		for _, m := range n.Methods {
-			a.walkFnBody(m, actx{scope: a.fnTopScope, kind: "fn", class: n, inStatic: m.Static})
+			a.walkFnBody(m, actx{scope: a.fnTopScope, kind: "fn", inStatic: m.Static})
 		}
 	case *Return:
 		a.walkExpr(n.Val, ctx)
@@ -816,9 +815,8 @@ func (a *analyzer) walkExpr(n Node, ctx actx) {
 // 📌 書き換え
 
 type rScope struct {
-	analysis *tScope
-	parent   *rScope
-	vars     map[string]*tBinding
+	parent *rScope
+	vars   map[string]*tBinding
 }
 
 func (s *rScope) lookup(name string) *tBinding {
@@ -830,13 +828,13 @@ func (s *rScope) lookup(name string) *tBinding {
 	return nil
 }
 
-func (s *rScope) child(analysis *tScope) *rScope {
-	return &rScope{analysis: analysis, parent: s, vars: map[string]*tBinding{}}
+func (s *rScope) child() *rScope {
+	return &rScope{parent: s, vars: map[string]*tBinding{}}
 }
 
 type rctx struct {
 	scope    *rScope
-	kind     string // top / fn / lambda
+	kind     string // 💡 top / fn / lambda
 	class    *Class
 	inStatic bool
 	// 💡 lambda は書き換え中の最内ラムダ（本体の中だけ非 nil）
@@ -978,11 +976,11 @@ func (r *rewriter) paramPrologue(node Node, params []string) ([]string, []Node) 
 
 // 💡 fnBodyScope は関数・メソッド本体の書き換えスコープを作る
 func (r *rewriter) fnBodyScope(node Node, params []string) *rScope {
-	top := &rScope{analysis: r.a.fnTopScope, vars: map[string]*tBinding{}}
+	top := &rScope{vars: map[string]*tBinding{}}
 	for name, b := range r.a.fnTopScope.vars {
 		top.vars[name] = b
 	}
-	body := top.child(r.a.bodyScope[node])
+	body := top.child()
 	bindings := r.a.paramBindings[node]
 	for i, p := range params {
 		if i < len(bindings) {
@@ -1183,7 +1181,7 @@ func (r *rewriter) stmt(s Node, ctx rctx) []Node {
 		for _, f := range n.Fields {
 			nf := &InstanceField{Name: f.Name, Visibility: f.Visibility, Type: f.Type}
 			if f.Val != nil {
-				top := &rScope{analysis: r.a.fnTopScope, vars: map[string]*tBinding{}}
+				top := &rScope{vars: map[string]*tBinding{}}
 				for name, b := range r.a.fnTopScope.vars {
 					top.vars[name] = b
 				}
@@ -1459,7 +1457,7 @@ func (r *rewriter) lambdaExpr(lam *Lambda, ctx rctx) Node {
 	id := r.freshTemp("__uniLambda")
 	envName := r.freshName("__uniEnv")
 	names, prologue := r.paramPrologue(lam, lam.Params)
-	bodyScope := ctx.scope.child(r.a.bodyScope[lam])
+	bodyScope := ctx.scope.child()
 	if lam.Name != "" {
 		if b := r.a.bodyScope[lam].vars[lam.Name]; b != nil {
 			bodyScope.vars[lam.Name] = b
@@ -2274,15 +2272,4 @@ func programHasCall(prog *Program, name string) bool {
 	}
 	walkStmts(prog.Stmts)
 	return found
-}
-
-// 💡 programHasCallPrefix は指定接頭辞の呼び出しがあるか返す
-func programHasCallPrefix(prog *Program, prefix string) bool {
-	// 💡 衝突回避で連番が付いたヘルパー名も検出する
-	for _, name := range []string{prefix, prefix + "1", prefix + "2", prefix + "3"} {
-		if programHasCall(prog, name) {
-			return true
-		}
-	}
-	return false
 }

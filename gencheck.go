@@ -547,7 +547,7 @@ func (t *checkTransform) wrap(expr Node, want string, estimate string) Node {
 				if _, isClass := t.info.classes[base]; isClass {
 					_, estArgs := typeBaseArgs(estimate)
 					if len(estArgs) == 0 {
-						// 包む
+						// 💡 型引数が無い場合は実行時検査で包む
 					} else {
 						return expr
 					}

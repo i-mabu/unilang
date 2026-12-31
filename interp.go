@@ -93,9 +93,6 @@ func (e *Env) get(name string) (interface{}, bool) {
 	}
 	return nil, false
 }
-func (e *Env) assign(name string, v interface{}) bool {
-	return e.assignEnv(name, v) != nil
-}
 
 func (e *Env) assignEnv(name string, v interface{}) *Env {
 	for env := e; env != nil; env = env.parent {
@@ -339,7 +336,7 @@ func (t *Task) await() (interface{}, error) {
 // 💡 SuperRef は super 参照（親クラスのメソッド解決起点）
 type SuperRef struct {
 	Inst  *Instance
-	Class *Class // このクラスの親から解決する
+	Class *Class // 💡 このクラスの親から解決する
 }
 
 func truthy(v interface{}) bool {

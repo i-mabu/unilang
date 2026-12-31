@@ -10,12 +10,7 @@ import (
 // ジェネリクスの型引数と実引数の一致、型パラメータ束縛の整合、
 // private/static のアクセス規則、多重継承の親解決、型注釈との一致を検査する。
 // 型が推定できない箇所（unknown）は通す緩い検査で、動的な書き方を壊さない。
-//
-// 呼び出し形（main.go 側の想定）:
-//
-//	prog, err := parse(src)
-//	if err != nil { return err }
-//	if err := checkProgram(prog); err != nil { return err }
+// 💡 呼び出し側（main.go）は parse(src) の結果へ checkProgram(prog) を適用する。
 func checkProgram(prog *Program) error {
 	c := newChecker(prog)
 	return c.check()

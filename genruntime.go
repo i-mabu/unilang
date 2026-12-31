@@ -132,8 +132,6 @@ type fnSig struct {
 	paramTypes []string // 💡 型付けする引数の UniLang 型（しない引数は ""）
 	returnType string   // 💡 型付けする戻り値型（しない場合は ""）
 	typeParams []string // 💡 シグネチャへ出す型パラメータ（使用分のみ）
-	rawParams  []string // 💡 注釈・推定を含む全引数型（検査・推定用）
-	rawReturn  string
 }
 
 // 💡 rawSignature は注釈・推定による引数・戻り値型を返す（lowering 済み関数用）
@@ -261,7 +259,7 @@ func (info *typedInfo) signatureForQual(f *Fn, qual string, target string) fnSig
 			}
 		}
 	}
-	sig := fnSig{qual: qual, rawParams: rawParams, rawReturn: rawReturn}
+	sig := fnSig{qual: qual}
 	sig.paramTypes = make([]string, len(rawParams))
 	src, _ := info.sourceFn(qual)
 	offset := 0
@@ -487,7 +485,7 @@ func (info *typedInfo) genericEligible(f *Fn, qual, target string, typeParams []
 					walkExpr(call, false)
 					// 💡 戻り値が同じ型パラメータの呼び出しは許可する
 					if callee := info.fns[call.Name]; callee != nil && tpSetContains(typeParams, normalizeType(callee.ReturnType)) {
-						// 許可
+						// 💡 戻り値が同じ型パラメータなら許可する
 					} else if src.ReturnType != "" && tpSetContains(typeParams, normalizeType(src.ReturnType)) {
 						ok = false
 					}
@@ -576,11 +574,8 @@ func (info *typedInfo) globalTypeFor(name, target string) string {
 	return ""
 }
 
-// 💡 callParamTypes は呼び出し先の型付け引数型を返す（通常関数・コンストラクタ・静的メソッド）。
+// 💡 callParamTypesForCall は呼び出し先の型付け引数型を返す（通常関数・コンストラクタ・静的メソッド）。
 // 型パラメータは呼び出し側の型引数・推定で置換し、解決できない分は変換しない。
-func (info *typedInfo) callParamTypes(name string, target string) []string {
-	return info.callParamTypesForCall(&Call{Name: name}, nil, target)
-}
 
 func (info *typedInfo) callParamTypesForCall(x *Call, vars map[string]string, target string) []string {
 	name := x.Name

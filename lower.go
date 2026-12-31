@@ -409,8 +409,6 @@ func lowerStmtsCtx(stmts []Node, ctx lowerCtx) []Node {
 	return out
 }
 
-func lowerStmt(s Node) Node { return lowerStmtCtx(s, lowerCtx{}) }
-
 func lowerStmtCtx(s Node, ctx lowerCtx) Node {
 	switch n := s.(type) {
 	case *Let:
@@ -464,8 +462,6 @@ func ctxClassRef(n Node, ctx lowerCtx) *Class {
 	}
 	return ctx.classes[id.Name]
 }
-
-func lowerExpr(n Node) Node { return lowerExprCtx(n, lowerCtx{}) }
 
 func lowerExprCtx(n Node, ctx lowerCtx) Node {
 	switch x := n.(type) {
@@ -540,66 +536,6 @@ func lowerExprCtx(n Node, ctx lowerCtx) Node {
 		return &Await{lowerExprCtx(x.Val, ctx)}
 	}
 	return n
-}
-
-// 💡 checkTryBody は try 本体内の return/break/continue を検出する。
-// Go/Rust/C 生成では意味が変わるため明示エラーにする。
-func checkTryBody(prog *Program, target string) error {
-	var walkStmts func(stmts []Node, inTry bool) error
-	walkStmts = func(stmts []Node, inTry bool) error {
-		for _, s := range stmts {
-			switch n := s.(type) {
-			case *Try:
-				if err := walkStmts(n.Body, true); err != nil {
-					return err
-				}
-				if err := walkStmts(n.Catch, inTry); err != nil {
-					return err
-				}
-				if err := walkStmts(n.Finally, inTry); err != nil {
-					return err
-				}
-			case *If:
-				if err := walkStmts(n.Then, inTry); err != nil {
-					return err
-				}
-				if err := walkStmts(n.Else, inTry); err != nil {
-					return err
-				}
-			case *While:
-				if err := walkStmts(n.Body, inTry); err != nil {
-					return err
-				}
-			case *For:
-				if err := walkStmts(n.Body, inTry); err != nil {
-					return err
-				}
-			case *Fn:
-				if err := walkStmts(n.Body, false); err != nil {
-					return err
-				}
-			case *Class:
-				for _, m := range n.Methods {
-					if err := walkStmts(m.Body, false); err != nil {
-						return err
-					}
-				}
-				for _, f := range n.Fields {
-					if f.Val != nil {
-						if err := walkStmts([]Node{&ExprStmt{f.Val}}, false); err != nil {
-							return err
-						}
-					}
-				}
-			case *Return, *Break, *Continue:
-				if inTry {
-					return fmt.Errorf("%s変換では try 本体内の return/break/continue は未対応です", target)
-				}
-			}
-		}
-		return nil
-	}
-	return walkStmts(prog.Stmts, false)
 }
 
 // 💡 classFields は init 内の this.x 代入からフィールド名を集める

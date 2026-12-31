@@ -662,7 +662,7 @@ func (p *parser) classMember(cls *Class) error {
 		if mods.async {
 			return fmt.Errorf("%d行目: フィールドに async は書けません", t.Line)
 		}
-		p.next() // let
+		p.next() // 💡 let を消費する
 		name := p.next()
 		if name.Kind != "ident" {
 			return fmt.Errorf("%d行目: フィールド名が必要です", name.Line)
@@ -845,7 +845,7 @@ func (p *parser) switchStmt() (Node, error) {
 // fn fact(n) { ... }（自己参照名付き）/ async lambda(x) 式 を読む。
 // let 束縛以外でも一般の式として使える。
 func (p *parser) lambdaExpr(async bool) (Node, error) {
-	kw := p.next() // lambda / fn
+	kw := p.next() // 💡 lambda または fn
 	lam := &Lambda{Async: async}
 	if kw.Text == "fn" && p.peek().Kind == "ident" {
 		lam.Name = p.next().Text
