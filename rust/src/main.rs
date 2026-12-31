@@ -25,7 +25,7 @@ mod typed;
 
 use std::process::ExitCode;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 
 const LANG_TARGETS: &[&str] = &[
     "python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp",

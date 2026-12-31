@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 var langTargets = []string{"python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp", "kotlin", "swift", "c", "cpp"}
 var formatTargets = []string{"json", "yaml", "toml", "xml", "csv", "markdown", "html"}

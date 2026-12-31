@@ -1,67 +1,73 @@
+![UniLang バナー：変換先ファイルが周回する光る球体](assets/unilang-banner.jpg)
+
 # 🌐 UniLang
 
-UniLang (Universal + Language) is a unified language whose single source
-file (`.uni`) can be executed directly and converted to major programming
-languages and data formats. It ships as one static binary built with the Go
-standard library only — no Python, Node.js, or other runtime is required to
-run UniLang itself. The same scope is also available as a Rust standalone
-binary under `rust/` (see [Install](#install)); both binaries accept the
-same commands and produce the same output.
+UniLang（Universal + Language）は、1つのソース（`.uni`）をそのまま実行でき、
+主要な開発言語とデータ形式へ変換できる統一言語です。Go標準ライブラリのみで
+作った静的リンクの単一バイナリで動き、UniLang自体の実行にPythonや
+Node.jsなどの実行系は要りません。同じ範囲をRust単体バイナリ（`rust/`）でも
+提供します（[導入](#導入)参照）。どちらも同じコマンドを受け付け、
+同じ出力を生成します。
 
-[日本語 README](README.ja.md)
+[English README](README.en.md)（日本語版が正本です）
 
-## Features
+[![CI](https://github.com/i-mabu/unilang/actions/workflows/ci.yml/badge.svg)](https://github.com/i-mabu/unilang/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/i-mabu/unilang)](https://github.com/i-mabu/unilang/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-- **Language generation (13)**: Python, JavaScript, TypeScript, Go, Ruby,
-  PHP, Rust, Java, C#, Kotlin, Swift, C, C++
-- **Format conversion (7)**: JSON, YAML, TOML, XML, CSV, Markdown, HTML
-- **Reverse conversion**: JSON / CSV / YAML / TOML → UniLang, and subsets
-  of all 13 languages → UniLang (including generated code round-trips)
-- **Language core**: variables, arithmetic, string concatenation,
-  comparison and logic, `if`/`else`, `while`, `for-in`, functions
-  (recursion included), lists, dictionaries, and built-ins
-  (`print`, `len`, `range`, `str`, `int`, `push`), classes with
-  inheritance including multiple inheritance, static members,
-  `private` methods and fields (`private let x: int = 0`), exceptions (`try` / `catch` / `finally` / `throw`), `switch` / `match` /
-  `when`, let-bound lambdas (`let f = lambda(x) x + 1`), `struct` as a
-  class alias, generics with static type checking and runtime checks
-  (`fn f<T>(x: T): T`), type annotations and
-  inference, and async (`async fn` / `await`, deterministic sequential
-  semantics, all 13 targets)
-- **Single binary**: the Go binary is statically linked, standard library
-  only, and cross-built for Linux / Windows / macOS. A Rust standalone
-  binary (`rust/`) covering the same scope is also provided; its only
-  dependency is the `regex` crate (used for reverse conversion), and
-  everything else is the Rust standard library
+現行の公開版は **v0.2.0** です。変更内容は
+[CHANGELOG.md](CHANGELOG.md) を参照してください。
 
-## Install
+## 機能
 
-Download the binary for your platform from the
-[Releases](https://github.com/i-mabu/unilang/releases) page and place it on
-your `PATH`. Verify the download against `SHA256SUMS` if you like.
+- **言語生成（13種）**: Python、JavaScript、TypeScript、Go、Ruby、PHP、
+  Rust、Java、C#、Kotlin、Swift、C、C++
+- **形式変換（7種）**: JSON、YAML、TOML、XML、CSV、Markdown、HTML
+- **逆変換**: JSON / CSV / YAML / TOML→UniLang、全13言語の部分集合→UniLang
+  （生成コードの往復含む）
+- **言語コア**: 変数、算術、文字列連結、比較・論理、`if`/`else`、
+  `while`、`for-in`、関数（再帰可）、リスト、辞書、
+  組み込み（`print`、`len`、`range`、`str`、`int`、`push`）、
+  クラスと継承（多重継承・静的メンバー・`private`メソッド/フィールド含む）、
+  例外（`try` / `catch` / `finally` / `throw`）、
+  `switch` / `match` / `when`、let束縛ラムダ
+  （`let f = lambda(x) x + 1`）、`struct`（classの別名）、
+  ジェネリクス（静的型検査＋実行時検査付き）、型注釈・型推論、
+  非同期（`async fn` / `await`、決定的な逐次意味論、全13ターゲット）
+- **単一バイナリ**: Go版は静的リンク・標準ライブラリのみで、
+  Linux / Windows / macOS向けにクロスビルド。同じ範囲のRust単体
+  バイナリ（`rust/`）も提供し、依存は逆変換用の `regex` クレートのみで、
+  それ以外はRust標準ライブラリのみ
 
-Or build the Go binary from source (Go 1.23+):
+## 導入
+
+[Releases](https://github.com/i-mabu/unilang/releases) からお使いの
+プラットフォーム向けバイナリを入手し、`PATH`の通った場所へ置いてください。
+Go版は `unilang-<OS>-<アーキテクチャ>`、Rust版は
+`unilang-rust-<OS>-<アーキテクチャ>` です。必要に応じて
+`SHA256SUMS` で照合できます。
+
+Go版をソースからビルドする場合（Go 1.26以降、推奨は最新安定版の
+1.27系。外部依存はありません）:
 
 ```sh
 CGO_ENABLED=0 go build -o unilang .
 ```
 
-Or build the Rust standalone binary from source (stable Rust toolchain).
-Its only dependency is the `regex` crate; everything else is the Rust
-standard library:
+Rust単体バイナリをソースからビルドする場合（stable版Rustツールチェーン）。
+依存は `regex` クレートのみで、それ以外はRust標準ライブラリのみです:
 
 ```sh
 cd rust
 cargo build --release
 ```
 
-The resulting binary is `rust/target/release/unilang`
-(`unilang.exe` on Windows). It supports the same `run` / `convert` /
-`targets` / `--version` commands, the same 13 language targets and
-7 formats, and reverse conversion from all 13 languages, with the same
-limitations as the Go binary.
+生成物は `rust/target/release/unilang`（Windowsでは `unilang.exe`）です。
+Go版と同じ `run` / `convert` / `targets` / `--version` コマンド、
+言語生成13種・形式変換7種、全13言語からの逆変換に対応し、
+未対応範囲もGo版と同じです。
 
-## Usage
+## 使い方
 
 ```sh
 unilang --version
@@ -73,10 +79,10 @@ unilang convert --from python examples/hello.py
 unilang targets
 ```
 
-Use `-o <file>` with `convert` to write the result to a file instead of
-standard output.
+`convert` に `-o <ファイル>` を付けると、標準出力ではなくファイルへ
+書き出します。
 
-## Example
+## サンプル
 
 ```uni
 let name = "UniLang"
@@ -92,45 +98,73 @@ print("Hello, " + name)
 print(total(scores))
 ```
 
-Running this file and running the generated Python, JavaScript, and Go
-versions all produce the same output. See `examples/` for the sample
-source and every conversion result.
+このファイルの実行結果と、生成したPython・JavaScript・Go版の実行結果は
+一致します。サンプルと全変換例は `examples/` にあります。
 
-## Limitations
+## 未対応範囲
 
-- Reverse conversion covers subsets of all 13 languages; unsupported
-  constructs stop with an explicit error. Imports/`require`,
-  goroutine/channel, and thread spawning are explicit errors because
-  UniLang has no module or goroutine/channel mechanism. Python
-  comprehensions, JavaScript template literals and `map`/`filter`
-  assignment forms, and similar handwritten constructs are expanded
-  to loops/concatenation where the meaning is preserved.
-- Async generation supports all 13 targets (`async fn init` is an
-  explicit error on the nine lowering targets). Generics are checked
-  statically and also at runtime against the supplied type arguments;
-  statically typed targets emit natural typed code with runtime checks.
-  Inline lambdas are general values with closure semantics on all
-  13 targets; `break` inside a switch arm exits an enclosing loop,
-  and `finally` runs across `return` / `break` / `continue` / throw.
-- Static/private/multiple-inheritance classes and declared instance
-  fields (`let` / `private let` in a class body) generate for all 13
-  targets. Native-class targets (Python/JavaScript/TypeScript/Ruby/PHP)
-  flatten inheritance to preserve linearization, static sharing, and
-  private visibility; Rust static fields use `thread_local!` and Swift
-  static fields use global variables. `async fn init` in such classes
-  is an explicit error.
-- Rust, Java, C#, Kotlin, Swift, C, and C++ output includes a small
-  generic value runtime. All 13 language outputs are verified by
-  execution for the hello/class/inheritance samples (Kotlin, Swift,
-  Rust, and C# verified with official toolchains on 2026-12-31,
-  including static/private/multiple-inheritance/declared-field
-  classes for Kotlin, Swift, and C#).
-- Identifiers that collide with a target language's reserved words
-  (for example `base` in C# or `object` in Kotlin) are renamed with a
-  `_uni` suffix in that target's output only.
+- 逆変換は全13言語の部分集合に対応し、範囲外の構文は明示エラーで
+  停止します。import/require、goroutine/channel、スレッド生成は、
+  UniLangにモジュール機構やgoroutine/channel相当の並行実行機構が
+  ないため明示エラーです。Python内包表記、JavaScriptテンプレート
+  リテラルやmap/filter代入形など、意味を保てる手書き構文は
+  ループ・連結式へ展開します。
+- 非同期生成は全13ターゲット対応です（`async fn init` はlowering系
+  9ターゲットで明示エラー）。ジェネリクスは静的型検査に加え、
+  型引数に対する実行時検査も行います。静的型付けターゲットでは
+  自然な型付け生成に実行時検査を組み込みます。インラインラムダは
+  全13ターゲットでクロージャ意味論を持つ一般の式値として使えます。
+  switch arm内の `break` は外側ループを抜け、`finally` は
+  `return` / `break` / `continue` / 例外を跨いでも実行されます。
+- 静的/private/多重継承クラスと宣言インスタンスフィールド
+  （クラス内 `let` / `private let`）は全13ターゲットで生成します。
+  ネイティブクラス系（Python/JavaScript/TypeScript/Ruby/PHP）は
+  線形化・静的共有・private可視性を保つため継承を平坦化し、
+  Rustの静的フィールドは `thread_local!`、Swiftはグローバル変数を
+  使います。こうしたクラスの `async fn init` は明示エラーです。
+- Rust、Java、C#、Kotlin、Swift、C、C++の生成物には汎用値型
+  ランタイムを同梱します。全13言語の生成物はhello/class/継承
+  サンプルで実行一致を検証済みです（Kotlin、Swift、Rust、C#は
+  2026-12-31に公式ツールチェーンで検証。Kotlin/Swift/C#は
+  静的/private/多重継承/宣言フィールドのクラスでも実行一致を確認）。
+- 生成先言語の予約語と衝突する識別子（C#の `base`、Kotlinの
+  `object` 等）は、そのターゲットの生成物でのみ `_uni` を付けて
+  改名します。
 
-See [design.md](design.md) for the design and the staged plan.
+設計と段階計画は [docs/design.md](docs/design.md) を参照してください。
 
-## License
+## 開発
+
+```sh
+gofmt -l *.go
+go vet .
+go test . -count=1
+CGO_ENABLED=0 go build -o unilang .
+cd rust && cargo test --release --locked
+```
+
+CI では Go 1.26／1.27 の両方で上記確認と、Linux（amd64／arm64）・
+Windows（amd64）・macOS（arm64）向けクロスビルドを行い、Rust版は
+`cargo test --release --locked`（警告をエラー扱い）で確認します。
+貢献方法は [CONTRIBUTING.md](CONTRIBUTING.md)、脆弱性の報告は
+[SECURITY.md](SECURITY.md) を参照してください。ドキュメントは
+日本語版が正本で、英語 README はそれへ追随させます。
+
+## リポジトリ構成
+
+- `*.go`（ルート）: 字句解析・構文解析・インタプリタ・各ターゲット生成・
+  逆変換・形式変換とテスト（`unilang_test.go`）。Goパッケージはルートの
+  単一パッケージ構成です
+- `rust/`: 同じ範囲のRust単体バイナリ（依存は `regex` クレートのみ）
+- `examples/`: サンプルソース（`.uni`）と全変換例
+- `docs/design.md`: 設計書と段階計画（日本語が正本）
+- `README.md`: 日本語README（正本）／ `README.en.md`: 英語README
+- `CHANGELOG.md`: 変更履歴（日本語正本、Keep a Changelog形式）
+- `CONTRIBUTING.md`／`SECURITY.md`: 貢献方法と脆弱性報告（日本語正本）
+- `.github/workflows/`: CI（`ci.yml`）とタグ起点のリリース
+  （`release.yml`、Go版・Rust版各4資産と `SHA256SUMS`）。
+  依存更新は `.github/dependabot.yml` で週次提案
+
+## ライセンス
 
 [MIT](LICENSE)
