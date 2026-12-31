@@ -1,7 +1,9 @@
 // 📌 ジェネリクス実行時検査と生成用型情報
 use crate::ast::{ClassDecl, Node, Program};
 use crate::interp::{EvalError, Instance, Value};
-use crate::typecheck::{is_numeric, normalize_type, num_type, subst_type, type_base_args, type_param_set, unify_elem};
+use crate::typecheck::{
+    is_numeric, normalize_type, num_type, subst_type, type_base_args, type_param_set, unify_elem,
+};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -409,8 +411,7 @@ pub fn bind_from_value(
                                                         ));
                                                     }
                                                 } else {
-                                                    bindings
-                                                        .insert(args[i].clone(), bound.clone());
+                                                    bindings.insert(args[i].clone(), bound.clone());
                                                 }
                                             }
                                         }
@@ -601,10 +602,8 @@ pub fn annotated_expr_type(n: &Node, vars: &HashMap<String, String>) -> String {
                         return rt;
                     }
                 }
-                "/" => {
-                    if is_numeric(&lt) || is_numeric(&rt) {
-                        return "float".to_string();
-                    }
+                "/" if (is_numeric(&lt) || is_numeric(&rt)) => {
+                    return "float".to_string();
                 }
                 _ => {}
             }

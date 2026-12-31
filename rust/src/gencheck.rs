@@ -11,6 +11,14 @@ use crate::typecheck::{
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+// 💡 メソッド解決結果（レシーバクラス、レシーバ型名、定義クラス、メソッド本体）
+type ResolvedMethod = (
+    Option<Rc<ClassDecl>>,
+    String,
+    Option<Rc<ClassDecl>>,
+    Option<Rc<FnDecl>>,
+);
+
 impl TypedInfo {
     // 💡 estimate_expr_type は生成時解析用の推定型を返す（不明は "unknown"）
     pub fn estimate_expr_type(
@@ -282,12 +290,7 @@ impl TypedInfo {
         x: &Node,
         vars: &HashMap<String, String>,
         type_params: &HashSet<String>,
-    ) -> (
-        Option<Rc<ClassDecl>>,
-        String,
-        Option<Rc<ClassDecl>>,
-        Option<Rc<FnDecl>>,
-    ) {
+    ) -> ResolvedMethod {
         let (obj, name) = match x {
             Node::MethodCall { obj, name, .. } => (obj, name),
             _ => return (None, "unknown".to_string(), None, None),
@@ -329,6 +332,7 @@ impl TypedInfo {
     }
 
     // 💡 method_static_bindings はレシーバ束縛とメソッド束縛を合わせる
+    #[allow(clippy::too_many_arguments)]
     pub fn method_static_bindings(
         &self,
         cls: Option<&Rc<ClassDecl>>,
@@ -525,14 +529,12 @@ impl TypedInfo {
                             }
                         }
                     }
-                    "uniCheckType" => {
-                        if args.len() >= 2 {
-                            if let Node::Str(lit) = &args[1] {
-                                return Some(GuaranteedType {
-                                    typ: normalize_type(lit),
-                                    deps: HashSet::new(),
-                                });
-                            }
+                    "uniCheckType" if args.len() >= 2 => {
+                        if let Node::Str(lit) = &args[1] {
+                            return Some(GuaranteedType {
+                                typ: normalize_type(lit),
+                                deps: HashSet::new(),
+                            });
                         }
                     }
                     _ => {}
@@ -703,24 +705,26 @@ impl CheckTransform {
         if type_contains_param(&want, &self.type_params) {
             return expr;
         }
-        if !estimate.is_empty() && estimate != "unknown" && estimate != "any" {
-            if info.checker.compatible(&want, estimate, &self.type_params) {
-                // 💡 型引数付きクラスはタグ付けのため、推定に型引数が無い場合だけ包む
-                let (base, args) = type_base_args(&want);
-                if !args.is_empty() {
-                    if info.classes.contains_key(&base) {
-                        let (_, est_args) = type_base_args(estimate);
-                        if est_args.is_empty() {
-                            // 包む
-                        } else {
-                            return expr;
-                        }
+        if !estimate.is_empty()
+            && estimate != "unknown"
+            && estimate != "any"
+            && info.checker.compatible(&want, estimate, &self.type_params)
+        {
+            // 💡 型引数付きクラスはタグ付けのため、推定に型引数が無い場合だけ包む
+            let (base, args) = type_base_args(&want);
+            if !args.is_empty() {
+                if info.classes.contains_key(&base) {
+                    let (_, est_args) = type_base_args(estimate);
+                    if est_args.is_empty() {
+                        // 💡 型引数が無い場合は実行時検査で包む
                     } else {
                         return expr;
                     }
                 } else {
                     return expr;
                 }
+            } else {
+                return expr;
             }
         }
         if let Node::Call { name, args, .. } = &expr {
@@ -1326,6 +1330,7 @@ impl CheckTransform {
     }
 
     // 💡 wrap_call_args は引数列へ注釈・型引数に基づく検査を挿入する
+    #[allow(clippy::too_many_arguments)]
     fn wrap_call_args(
         &mut self,
         info: &TypedInfo,

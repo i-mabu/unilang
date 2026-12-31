@@ -175,14 +175,3 @@ pub enum Node {
         args: Vec<Node>,
     },
 }
-
-// 💡 逆変換などで使う簡易コンストラクタ
-pub fn ident(name: &str) -> Node {
-    Node::Ident(name.to_string())
-}
-pub fn str_node(s: &str) -> Node {
-    Node::Str(s.to_string())
-}
-pub fn num_node(v: f64) -> Node {
-    Node::Num(v)
-}

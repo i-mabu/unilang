@@ -15,7 +15,7 @@ type Let struct {
 	Global bool
 }
 type Assign struct {
-	Target Node // Ident or Index
+	Target Node // 💡 Ident または Index
 	Val    Node
 }
 type ExprStmt struct{ Val Node }

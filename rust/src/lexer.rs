@@ -336,7 +336,11 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             i += 1;
             continue;
         }
-        return Err(format!("{}行目: 不明な文字 {}", line, quote_rune(b as char)));
+        return Err(format!(
+            "{}行目: 不明な文字 {}",
+            line,
+            quote_rune(b as char)
+        ));
     }
     toks.push(Token {
         kind: "eof",

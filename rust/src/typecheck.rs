@@ -101,10 +101,12 @@ pub fn infer_field_types(prog: &Program) -> HashMap<String, String> {
                                 if let Node::Ident(id) = obj.as_ref() {
                                     if id == "this" {
                                         let key = format!("{}.{}", cls.name, name);
-                                        if !out.contains_key(&key) {
+                                        if let std::collections::hash_map::Entry::Vacant(e) =
+                                            out.entry(key)
+                                        {
                                             let t = c.simple_type_inferred(val, cls, m);
                                             if !t.is_empty() && t != "unknown" {
-                                                out.insert(key, t);
+                                                e.insert(t);
                                             }
                                         }
                                     }
@@ -143,11 +145,6 @@ fn is_builtin_type(t: &str) -> bool {
         t,
         "int" | "float" | "string" | "bool" | "null" | "list" | "dict" | "any" | "unknown" | "void"
     )
-}
-
-// 💡 builtin_types は組み込み型名（正規化後）かどうかを返す
-pub(crate) fn builtin_types(t: &str) -> bool {
-    is_builtin_type(t)
 }
 
 // 💡 normalize_type は型名の表記ゆれ（str/List/number 等）を正規化する
@@ -191,11 +188,9 @@ fn split_type_args(s: &str) -> Vec<String> {
         match r {
             '<' => depth += 1,
             '>' => depth -= 1,
-            ',' => {
-                if depth == 0 {
-                    out.push(s[start..i].trim().to_string());
-                    start = i + 1;
-                }
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim().to_string());
+                start = i + 1;
             }
             _ => {}
         }
@@ -539,10 +534,11 @@ impl Checker {
         if base.is_empty() {
             return Ok(());
         }
-        if !is_builtin_type(&base) && !type_params.contains(&base) {
-            if !self.classes.contains_key(&base) {
-                return Err(format!("未定義の型です: {}", t));
-            }
+        if !is_builtin_type(&base)
+            && !type_params.contains(&base)
+            && !self.classes.contains_key(&base)
+        {
+            return Err(format!("未定義の型です: {}", t));
         }
         for a in &args {
             self.check_type_name(a, type_params)?;
@@ -577,7 +573,11 @@ impl Checker {
     }
 
     // 💡 find_method は継承チェーン上でメソッドを探し、定義クラスも返す
-    pub(crate) fn find_method(&self, cls: &Rc<ClassDecl>, name: &str) -> Option<(Rc<FnDecl>, Rc<ClassDecl>)> {
+    pub(crate) fn find_method(
+        &self,
+        cls: &Rc<ClassDecl>,
+        name: &str,
+    ) -> Option<(Rc<FnDecl>, Rc<ClassDecl>)> {
         for x in self.chain(cls) {
             for m in &x.methods {
                 if m.name == name {
@@ -759,16 +759,18 @@ impl Checker {
                 }
                 continue;
             }
-            if !has_annot && !type_args.is_empty() && i < type_args.len() {
-                if !self.compatible(&type_args[i], arg_type, &ctx.type_params) {
-                    return Err(format!(
-                        "{} の第{}引数の型が型引数と一致しません: 期待 {}、実際 {}",
-                        what,
-                        i + 1,
-                        normalize_type(&type_args[i]),
-                        arg_type
-                    ));
-                }
+            if !has_annot
+                && !type_args.is_empty()
+                && i < type_args.len()
+                && !self.compatible(&type_args[i], arg_type, &ctx.type_params)
+            {
+                return Err(format!(
+                    "{} の第{}引数の型が型引数と一致しません: 期待 {}、実際 {}",
+                    what,
+                    i + 1,
+                    normalize_type(&type_args[i]),
+                    arg_type
+                ));
             }
         }
         Ok(bindings)
@@ -879,9 +881,7 @@ impl Checker {
             Node::Class(cls) => self.check_class(cls, sc),
             Node::Return { val } => {
                 if !ctx.can_return {
-                    return Err(
-                        "return は関数・メソッド・ラムダ内でのみ使えます".to_string()
-                    );
+                    return Err("return は関数・メソッド・ラムダ内でのみ使えます".to_string());
                 }
                 let got = match val {
                     Some(v) => self.expr_type(v, sc, ctx)?,
@@ -953,7 +953,11 @@ impl Checker {
     // 複数呼び出しで衝突したら推定を取り消す（汎用値型へ戻す）。
     fn record_param_inferred(&mut self, key: &str, typ: &str) {
         let typ = normalize_type(typ);
-        if typ.is_empty() || typ == "unknown" || typ == "any" || self.inferred_conflict.contains(key) {
+        if typ.is_empty()
+            || typ == "unknown"
+            || typ == "any"
+            || self.inferred_conflict.contains(key)
+        {
             return;
         }
         if let Some(existing) = self.inferred.get(key).cloned() {
@@ -975,10 +979,7 @@ impl Checker {
         for (i, p) in m.params.iter().enumerate() {
             if i < m.param_types.len() && !m.param_types[i].is_empty() {
                 vars.insert(p.clone(), normalize_type(&m.param_types[i]));
-            } else if let Some(t) = self
-                .inferred
-                .get(&format!("{}.{}.{}", cls.name, m.name, p))
-            {
+            } else if let Some(t) = self.inferred.get(&format!("{}.{}.{}", cls.name, m.name, p)) {
                 vars.insert(p.clone(), t.clone());
             }
         }
@@ -1239,7 +1240,9 @@ impl Checker {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| "unknown".to_string()),
-            Node::Call { name, type_args, .. } => {
+            Node::Call {
+                name, type_args, ..
+            } => {
                 if self.classes.contains_key(name) {
                     if !type_args.is_empty() {
                         format!("{}<{}>", name, type_args.join(","))
@@ -1559,10 +1562,8 @@ impl Checker {
                         }
                     }
                     "string" => return Ok("string".to_string()),
-                    "dict" => {
-                        if args.len() > 1 {
-                            return Ok(args[1].clone());
-                        }
+                    "dict" if args.len() > 1 => {
+                        return Ok(args[1].clone());
                     }
                     _ => {}
                 }
@@ -1733,8 +1734,7 @@ impl Checker {
             }
             if let Some((init, defining)) = &init_found {
                 for (i, param) in init.params.iter().enumerate() {
-                    if (i >= param_types.len() || param_types[i].is_empty())
-                        && i < arg_types.len()
+                    if (i >= param_types.len() || param_types[i].is_empty()) && i < arg_types.len()
                     {
                         self.record_param_inferred(
                             &format!("{}.init.{}", defining.name, param),
@@ -1774,8 +1774,7 @@ impl Checker {
                 ctx,
             )?;
             for (i, param) in f.params.iter().enumerate() {
-                if (i >= f.param_types.len() || f.param_types[i].is_empty())
-                    && i < arg_types.len()
+                if (i >= f.param_types.len() || f.param_types[i].is_empty()) && i < arg_types.len()
                 {
                     self.record_param_inferred(
                         &format!("{}.{}", f.name, param),
@@ -2189,6 +2188,7 @@ impl Checker {
     }
 
     // 💡 check_method_args_bound はメソッド引数の検査と戻り値型の推定（レシーバ束縛付き）
+    #[allow(clippy::too_many_arguments)]
     fn check_method_args_bound(
         &mut self,
         _cls: &Rc<ClassDecl>,
@@ -2218,13 +2218,8 @@ impl Checker {
             ctx,
         )?;
         for (i, param) in m.params.iter().enumerate() {
-            if (i >= m.param_types.len() || m.param_types[i].is_empty())
-                && i < arg_types.len()
-            {
-                self.record_param_inferred(
-                    &format!("{}.{}", what, param),
-                    &arg_types[i].clone(),
-                );
+            if (i >= m.param_types.len() || m.param_types[i].is_empty()) && i < arg_types.len() {
+                self.record_param_inferred(&format!("{}.{}", what, param), &arg_types[i].clone());
             }
         }
         for (k, v) in recv_bindings {

@@ -2553,12 +2553,11 @@ func (c *revCtx) prescanGeneratedTry(lines []string, rewrite map[int]string) {
 			}
 			for j := i + 1; j <= end && j < len(lines); j++ {
 				if depthBefore[j] == 1 && strings.HasPrefix(trimmed[j], "Err(_ex) =>") {
-					for k := j + 1; k <= end && k < len(lines); k++ {
+					if k := j + 1; k <= end && k < len(lines) {
 						if m := cachedRegexp(`let\s+mut\s+(\w+)\s*:`).FindStringSubmatch(trimmed[k]); m != nil && strings.Contains(trimmed[k], "_ex") {
 							catchVar = m[1]
 							c.skipLines[k] = true
 						}
-						break
 					}
 					break
 				}
@@ -3310,13 +3309,13 @@ func (c *revCtx) processLine(content string) error {
 		if len(c.switches) > 0 {
 			sw := c.switches[len(c.switches)-1]
 			if sw.started && c.depth == sw.depthBefore+2 {
-				c.closeBlock() // arm
+				c.closeBlock() // 💡 case アームを閉じる
 				c.switches[len(c.switches)-1].started = false
 				return nil
 			}
 			if c.depth == sw.depthBefore+1 {
 				c.switches = c.switches[:len(c.switches)-1]
-				c.closeBlock() // switch
+				c.closeBlock() // 💡 switch 本体を閉じる
 				return nil
 			}
 		}
@@ -4497,27 +4496,6 @@ func (c *revCtx) processField(content string) (bool, error) {
 	}
 	c.emit(prefix + fname + " = " + v)
 	return true, nil
-}
-
-// 💡 extractFieldName はフィールド宣言から名前を取り出す
-func extractFieldName(s string) string {
-	if m := cachedRegexp(`\$(\w+)$`).FindStringSubmatch(s); m != nil {
-		return m[1]
-	}
-	if m := cachedRegexp(`\b(?:var|let|val)\s+(\w+)`).FindStringSubmatch(s); m != nil {
-		return m[1]
-	}
-	if idx := strings.Index(s, ":"); idx >= 0 {
-		fields := strings.Fields(s[:idx])
-		if len(fields) > 0 {
-			return strings.TrimRight(fields[len(fields)-1], "!?")
-		}
-	}
-	fields := strings.Fields(s)
-	if len(fields) > 0 {
-		return fields[len(fields)-1]
-	}
-	return ""
 }
 
 var typeDeclRe = regexp.MustCompile(`^(?:final\s+|const\s+|static\s+|unsigned\s+|signed\s+|long\s+|short\s+)*(int|long|double|float|boolean|bool|char|byte|short|String|string|object|Object|var|auto|dynamic|size_t|void|std::string|std::vector<[^>]*>|std::map<[^>]*>|std::unordered_map<[^>]*>|List<[^>]*>|Map<[^>]*>|Dictionary<[^>]*>|HashMap<[^>]*>|ArrayList<[^>]*>|vector<[^>]*>|map<[^>]*>|[A-Z]\w*(?:<[^>]*>)?)(?:\[\])?\s+(\w+)(\[\d*\])?\s*(?:=\s*(.+))?$`)

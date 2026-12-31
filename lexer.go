@@ -9,7 +9,7 @@ import (
 )
 
 type Token struct {
-	Kind string // num,str,ident,kw,sym,eof
+	Kind string // 💡 num / str / ident / kw / sym / eof
 	Text string
 	Num  float64
 	Line int

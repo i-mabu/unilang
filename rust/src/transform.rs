@@ -108,7 +108,6 @@ struct InitFrame {
 struct Actx {
     scope_id: usize,
     kind: String,
-    class: Option<Rc<ClassDecl>>,
     in_static: bool,
     path: String,
 }
@@ -210,7 +209,10 @@ impl Analyzer {
                 caps.push(b.clone());
             }
             let mut bb = b.borrow_mut();
-            if matches!(bb.kind.as_str(), "let" | "param" | "for" | "catch" | "nestedfn") {
+            if matches!(
+                bb.kind.as_str(),
+                "let" | "param" | "for" | "catch" | "nestedfn"
+            ) {
                 bb.boxed = true;
             }
             if bb.top && bb.kind == "let" && (creation_kind == "fn" || creation_static) {
@@ -314,7 +316,6 @@ pub fn transform_program(prog: &Program) -> Result<(Program, LambdaInfo), String
         &Actx {
             scope_id: top_scope_id,
             kind: "top".to_string(),
-            class: None,
             in_static: false,
             path: String::new(),
         },
@@ -342,7 +343,6 @@ pub fn transform_program(prog: &Program) -> Result<(Program, LambdaInfo), String
     r.info.typed_name = r.fresh_name("uniCallValueTyped");
     r.info.subst_name = r.fresh_name("uniSubstType");
     let top = Rc::new(RScope {
-        analysis: top_scope_id,
         parent: None,
         vars: RefCell::new(
             r.a.scopes[top_scope_id]
@@ -559,11 +559,10 @@ fn program_has_lambda(prog: &Program) -> bool {
                         }
                     }
                 }
-                Node::Return { val } => {
-                    if let Some(v) = val {
-                        walk_expr(v, found);
-                    }
+                Node::Return { val: Some(v) } => {
+                    walk_expr(v, found);
                 }
+                Node::Return { val: None } => {}
                 Node::Throw(v) => walk_expr(v, found),
                 Node::Try {
                     body,
@@ -627,7 +626,9 @@ fn collect_names(prog: &Program) -> HashSet<String> {
                 walk_expr(obj, names);
                 names.insert(name.clone());
             }
-            Node::MethodCall { obj, name, args, .. } => {
+            Node::MethodCall {
+                obj, name, args, ..
+            } => {
                 walk_expr(obj, names);
                 names.insert(name.clone());
                 for a in args {
@@ -701,11 +702,10 @@ fn collect_names(prog: &Program) -> HashSet<String> {
                         }
                     }
                 }
-                Node::Return { val } => {
-                    if let Some(v) = val {
-                        walk_expr(v, names);
-                    }
+                Node::Return { val: Some(v) } => {
+                    walk_expr(v, names);
                 }
+                Node::Return { val: None } => {}
                 Node::Throw(v) => walk_expr(v, names),
                 Node::Try {
                     body,
@@ -750,7 +750,10 @@ impl Analyzer {
                         b
                     }
                 };
-                if let Node::Call { name: call_name, .. } = &**val {
+                if let Node::Call {
+                    name: call_name, ..
+                } = &**val
+                {
                     if self.top_classes.contains_key(call_name)
                         && self.lookup(ctx.scope_id, call_name).is_none()
                     {
@@ -807,7 +810,10 @@ impl Analyzer {
                                 b
                             }
                         };
-                        if let Node::Call { name: call_name, .. } = &**val {
+                        if let Node::Call {
+                            name: call_name, ..
+                        } = &**val
+                        {
                             if self.top_classes.contains_key(call_name) {
                                 b.borrow_mut().decl_class = call_name.clone();
                             }
@@ -857,7 +863,6 @@ impl Analyzer {
                     let fn_ctx = Actx {
                         scope_id: self.fn_top_scope_id,
                         kind: "fn".to_string(),
-                        class: None,
                         in_static: false,
                         path: String::new(),
                     };
@@ -896,7 +901,10 @@ impl Analyzer {
             Node::Class(c) => {
                 if ctx.kind != "top" || ctx.scope_id != self.top_scope_id {
                     if self.err.is_none() {
-                        self.err = Some(format!("class はトップレベルでのみ宣言できます: {}", c.name));
+                        self.err = Some(format!(
+                            "class はトップレベルでのみ宣言できます: {}",
+                            c.name
+                        ));
                     }
                     return;
                 }
@@ -905,7 +913,6 @@ impl Analyzer {
                         let sctx = Actx {
                             scope_id: self.top_scope_id,
                             kind: "top".to_string(),
-                            class: Some(c.clone()),
                             in_static: true,
                             path: String::new(),
                         };
@@ -917,7 +924,6 @@ impl Analyzer {
                         let fctx = Actx {
                             scope_id: self.fn_top_scope_id,
                             kind: "fn".to_string(),
-                            class: Some(c.clone()),
                             in_static: false,
                             path: String::new(),
                         };
@@ -928,18 +934,16 @@ impl Analyzer {
                     let mctx = Actx {
                         scope_id: self.fn_top_scope_id,
                         kind: "fn".to_string(),
-                        class: Some(c.clone()),
                         in_static: m.static_,
                         path: String::new(),
                     };
                     self.walk_fn_body(m, &format!("{}/method{}", key, i), &mctx);
                 }
             }
-            Node::Return { val } => {
-                if let Some(v) = val {
-                    self.walk_expr(v, &format!("{}/val", key), ctx);
-                }
+            Node::Return { val: Some(v) } => {
+                self.walk_expr(v, &format!("{}/val", key), ctx);
             }
+            Node::Return { val: None } => {}
             Node::Throw(v) => self.walk_expr(v, &format!("{}/val", key), ctx),
             Node::Try {
                 body,
@@ -1083,7 +1087,6 @@ impl Analyzer {
 // 📌 書き換え
 
 struct RScope {
-    analysis: usize,
     parent: Option<Rc<RScope>>,
     vars: RefCell<HashMap<String, BindingRef>>,
 }
@@ -1361,7 +1364,6 @@ impl Rewriter {
     fn fn_body_scope(&self, key: &str, params: &[String]) -> Rc<RScope> {
         let fn_top = self.a.fn_top_scope_id;
         let top = Rc::new(RScope {
-            analysis: fn_top,
             parent: None,
             vars: RefCell::new(
                 self.a.scopes[fn_top]
@@ -1373,14 +1375,15 @@ impl Rewriter {
             ),
         });
         let body = Rc::new(RScope {
-            analysis: self.a.body_scope.get(key).copied().unwrap_or(fn_top),
             parent: Some(top),
             vars: RefCell::new(HashMap::new()),
         });
         let bindings = self.a.param_bindings.get(key).cloned().unwrap_or_default();
         for (i, p) in params.iter().enumerate() {
             if i < bindings.len() {
-                body.vars.borrow_mut().insert(p.clone(), bindings[i].clone());
+                body.vars
+                    .borrow_mut()
+                    .insert(p.clone(), bindings[i].clone());
             }
         }
         body
@@ -1406,10 +1409,7 @@ impl Rewriter {
                 }
                 init_ctx.init_lambda = ctx.lambda_key.clone();
                 let val = self.expr(val, &format!("{}/val", key), &init_ctx);
-                ctx.scope
-                    .vars
-                    .borrow_mut()
-                    .insert(name.clone(), b.clone());
+                ctx.scope.vars.borrow_mut().insert(name.clone(), b.clone());
                 let (top, boxed, redecl, global) = {
                     let bb = b.borrow();
                     (bb.top, bb.boxed, bb.redecl, bb.global)
@@ -1564,8 +1564,7 @@ impl Rewriter {
                         vec![assign(index(obj, idx), val)]
                     }
                     Node::Member { obj, name } => {
-                        let mut obj_node =
-                            self.expr(obj, &format!("{}/target/obj", key), ctx);
+                        let mut obj_node = self.expr(obj, &format!("{}/target/obj", key), ctx);
                         if let Node::Ident(id) = &**obj {
                             if let Some(b) = self.resolve(ctx, id) {
                                 let kind = b.borrow().kind.clone();
@@ -1732,7 +1731,6 @@ impl Rewriter {
                     let val = if let Some(v) = &f.val {
                         let fn_top = self.a.fn_top_scope_id;
                         let top = Rc::new(RScope {
-                            analysis: fn_top,
                             parent: None,
                             vars: RefCell::new(
                                 self.a.scopes[fn_top]
@@ -1756,9 +1754,11 @@ impl Rewriter {
                             init_prev: None,
                             init_lambda: None,
                         };
-                        Some(Box::new(
-                            self.expr(v, &format!("{}/field{}/val", key, i), &fctx),
-                        ))
+                        Some(Box::new(self.expr(
+                            v,
+                            &format!("{}/field{}/val", key, i),
+                            &fctx,
+                        )))
                     } else {
                         None
                     };
@@ -1803,9 +1803,11 @@ impl Rewriter {
                 vec![returnn(v)]
             }
             Node::Throw(v) => {
-                vec![Node::Throw(Box::new(
-                    self.expr(v, &format!("{}/val", key), ctx),
-                ))]
+                vec![Node::Throw(Box::new(self.expr(
+                    v,
+                    &format!("{}/val", key),
+                    ctx,
+                )))]
             }
             Node::Try {
                 body,
@@ -1817,10 +1819,7 @@ impl Rewriter {
                 let body = self.stmts(body, &format!("{}/body", key), ctx);
                 let mut catch_var_out = catch_var.clone();
                 if let Some(b) = self.a.decl_binding.get(key).cloned() {
-                    ctx.scope
-                        .vars
-                        .borrow_mut()
-                        .insert(catch_var.clone(), b);
+                    ctx.scope.vars.borrow_mut().insert(catch_var.clone(), b);
                 }
                 let mut catch_body = self.stmts(catch, &format!("{}/catch", key), ctx);
                 if let Some(b) = self.a.decl_binding.get(key).cloned() {
@@ -1848,7 +1847,6 @@ impl Rewriter {
         }
     }
 }
-
 
 impl Rewriter {
     // 💡 式を書き換える
@@ -1954,13 +1952,11 @@ impl Rewriter {
                                 new_args = vec![call(&display_name, vec![a])];
                             }
                         }
-                        "len" => {
-                            if new_args.len() == 1 {
-                                self.info.needed = true;
-                                self.len_needed = true;
-                                let len_name = self.info.len_name.clone();
-                                return call(&len_name, new_args);
-                            }
+                        "len" if new_args.len() == 1 => {
+                            self.info.needed = true;
+                            self.len_needed = true;
+                            let len_name = self.info.len_name.clone();
+                            return call(&len_name, new_args);
                         }
                         _ => {}
                     }
@@ -2043,8 +2039,7 @@ impl Rewriter {
                             for f in &c.fields {
                                 if &f.name == name && f.is_private() {
                                     self.info.needed = true;
-                                    let obj_node =
-                                        self.expr(obj, &format!("{}/obj", key), ctx);
+                                    let obj_node = self.expr(obj, &format!("{}/obj", key), ctx);
                                     let call_name = self.info.call_name.clone();
                                     return call(
                                         &call_name,
@@ -2205,7 +2200,6 @@ impl Rewriter {
         let (names, prologue) = self.param_prologue(key, params);
         let body_scope_id = self.a.body_scope.get(key).copied().unwrap_or(0);
         let body_scope = Rc::new(RScope {
-            analysis: body_scope_id,
             parent: Some(ctx.scope.clone()),
             vars: RefCell::new(HashMap::new()),
         });
@@ -2338,9 +2332,7 @@ fn flow_kinds(stmts: &[Node], loop_depth: usize, out: &mut HashSet<String>) {
 
 // 💡 rewrite_flow は跨ぐ return/break/continue を状態記録＋番兵 throw へ置換する
 fn rewrite_flow(stmts: &[Node], state: &str, loop_depth: usize) -> Vec<Node> {
-    let set_flow = |code: f64| -> Node {
-        assign(index(ident(state), strn(FLOW_KEY)), num(code))
-    };
+    let set_flow = |code: f64| -> Node { assign(index(ident(state), strn(FLOW_KEY)), num(code)) };
     let mut out: Vec<Node> = Vec::new();
     for s in stmts {
         match s {
@@ -2431,9 +2423,8 @@ impl Rewriter {
         }
         let state = self.fresh_temp("__uniSt");
         let catch_name = self.fresh_temp("__uniE");
-        let flow_is = |code: f64| -> Node {
-            binary("==", index(ident(&state), strn(FLOW_KEY)), num(code))
-        };
+        let flow_is =
+            |code: f64| -> Node { binary("==", index(ident(&state), strn(FLOW_KEY)), num(code)) };
         let sentinel_cond = |name: &str| -> Node {
             binary(
                 "&&",
@@ -2627,11 +2618,7 @@ impl Rewriter {
                 inner.push(Node::ExprStmt {
                     val: Box::new(call(
                         "uniCheckType",
-                        vec![
-                            ident(&result_name),
-                            strn(&e.return_type),
-                            strn(&allowed),
-                        ],
+                        vec![ident(&result_name), strn(&e.return_type), strn(&allowed)],
                     )),
                 });
                 inner.push(returnn(ident(&result_name)));
@@ -2681,9 +2668,7 @@ impl Rewriter {
         let mut body = probe_lambda_id(&v_name, &id_name, &err_name);
         body.push(ifn(
             self.known_lambda_cond(&id_name),
-            vec![Node::Throw(Box::new(strn(
-                "ラムダの長さは取得できません",
-            )))],
+            vec![Node::Throw(Box::new(strn("ラムダの長さは取得できません")))],
             Vec::new(),
         ));
         body.push(returnn(call("len", vec![ident(&v_name)])));
@@ -2895,8 +2880,7 @@ impl Rewriter {
             return String::new();
         }
         let mut names = vec![base.clone()];
-        let mut ordered: Vec<Rc<ClassDecl>> =
-            self.a.top_classes.values().cloned().collect();
+        let mut ordered: Vec<Rc<ClassDecl>> = self.a.top_classes.values().cloned().collect();
         ordered.sort_by(|x, y| x.name.cmp(&y.name));
         for c in &ordered {
             if c.name == base {
@@ -2957,15 +2941,8 @@ impl Rewriter {
                             Node::While {
                                 cond: Box::new(binary(
                                     "&&",
-                                    binary(
-                                        "<",
-                                        ident(&j_name),
-                                        call("len", vec![ident(&t_name)]),
-                                    ),
-                                    contains(
-                                        &alnum,
-                                        index(ident(&t_name), ident(&j_name)),
-                                    ),
+                                    binary("<", ident(&j_name), call("len", vec![ident(&t_name)])),
+                                    contains(&alnum, index(ident(&t_name), ident(&j_name))),
                                 )),
                                 body: vec![assign(
                                     ident(&j_name),
@@ -2975,11 +2952,7 @@ impl Rewriter {
                             letn(&word_name, strn("")),
                             letn(&k_name, ident(&i_name)),
                             Node::While {
-                                cond: Box::new(binary(
-                                    "<",
-                                    ident(&k_name),
-                                    ident(&j_name),
-                                )),
+                                cond: Box::new(binary("<", ident(&k_name), ident(&j_name))),
                                 body: vec![
                                     assign(
                                         ident(&word_name),
@@ -2989,10 +2962,7 @@ impl Rewriter {
                                             index(ident(&t_name), ident(&k_name)),
                                         ),
                                     ),
-                                    assign(
-                                        ident(&k_name),
-                                        binary("+", ident(&k_name), num(1.0)),
-                                    ),
+                                    assign(ident(&k_name), binary("+", ident(&k_name), num(1.0))),
                                 ],
                             },
                             letn(&repl_name, ident(&word_name)),
@@ -3016,10 +2986,7 @@ impl Rewriter {
                                         )],
                                         Vec::new(),
                                     ),
-                                    assign(
-                                        ident(&m_name),
-                                        binary("+", ident(&m_name), num(1.0)),
-                                    ),
+                                    assign(ident(&m_name), binary("+", ident(&m_name), num(1.0))),
                                 ],
                             },
                             assign(
@@ -3033,10 +3000,7 @@ impl Rewriter {
                                 ident(&out_name),
                                 binary("+", ident(&out_name), ident(&c_name)),
                             ),
-                            assign(
-                                ident(&i_name),
-                                binary("+", ident(&i_name), num(1.0)),
-                            ),
+                            assign(ident(&i_name), binary("+", ident(&i_name), num(1.0))),
                         ],
                     ),
                 ],
@@ -3100,8 +3064,7 @@ impl Rewriter {
                 ),
             ];
             let has_annot = e.param_types.iter().any(|pt| !pt.is_empty());
-            let type_param_list =
-                Node::List(e.type_params.iter().map(|tp| strn(tp)).collect());
+            let type_param_list = Node::List(e.type_params.iter().map(|tp| strn(tp)).collect());
             for i in 0..e.params.len() {
                 let mut want: Option<Node> = None;
                 let mut allowed = String::new();
@@ -3284,11 +3247,10 @@ pub fn program_has_call(prog: &Program, name: &str) -> bool {
                         walk_stmts(&m.body, name, found);
                     }
                 }
-                Node::Return { val } => {
-                    if let Some(v) = val {
-                        walk_expr(v, name, found);
-                    }
+                Node::Return { val: Some(v) } => {
+                    walk_expr(v, name, found);
                 }
+                Node::Return { val: None } => {}
                 Node::Throw(v) => walk_expr(v, name, found),
                 Node::Try {
                     body,
@@ -3307,14 +3269,4 @@ pub fn program_has_call(prog: &Program, name: &str) -> bool {
     let mut found = false;
     walk_stmts(&prog.stmts, name, &mut found);
     found
-}
-
-// 💡 program_has_call_prefix は指定接頭辞の呼び出しがあるか返す
-pub fn program_has_call_prefix(prog: &Program, prefix: &str) -> bool {
-    for suffix in ["", "1", "2", "3"] {
-        if program_has_call(prog, &format!("{}{}", prefix, suffix)) {
-            return true;
-        }
-    }
-    false
 }

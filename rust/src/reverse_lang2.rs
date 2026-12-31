@@ -1,15 +1,6 @@
 // 📌 各言語→UniLang 逆変換（第四段階: TypeScript/Ruby/PHP/Rust/Java/C#/Kotlin/Swift/C/C++）
-//
-// 💡 対応範囲は UniLang コア（変数・制御・関数・クラス・例外・print相当・
-// 💡 真偽/null・複合代入）に収まる部分集合のみ。範囲外の構文は明示エラーで
-// 💡 停止し、黙って意味を変えない。
-//
-// 💡 生成コード（generate 出力）の逆変換も対象にする。TypeScript/Ruby/PHP
-// 💡 生成物は通常の部分集合として読める。Rust/Java/C#/Kotlin/Swift/C/C++
-// 💡 生成物はランタイム前置部（ヘルパー関数群）を検出して読み飛ばし、
-// 💡 ヘルパー呼び出し（add/printv/uniPrint/V::Num 等）を UniLang の演算・
-// 💡 組み込みへ戻す。クラスは lowering 済み関数（Point/Point_sum）と
-// 💡 ディスパッチ表からメソッド呼び出しを復元する。
+// 💡 対応範囲は UniLang コア（変数・制御・関数・クラス・例外・print相当・真偽/null・複合代入）に収まる部分集合のみで、範囲外は明示エラーで停止する。
+// 💡 生成コードの逆変換も対象とし、Rust/Java/C#/Kotlin/Swift/C/C++ ではランタイム前置部を読み飛ばし、ヘルパー呼び出しやディスパッチ表から元の式・メソッド呼び出しを復元する。
 
 use std::collections::HashMap;
 
@@ -843,7 +834,15 @@ fn helper_names(lang: &str, name: &str) -> bool {
         ),
         "typescript" | "javascript" => matches!(
             name,
-            "uniTypeParts" | "uniTypeNameCompatible" | "uniCheckType" | "uni_str" | "uniActualType" | "uniStr" | "uniPrint" | "uniLen" | "uniAdd"
+            "uniTypeParts"
+                | "uniTypeNameCompatible"
+                | "uniCheckType"
+                | "uni_str"
+                | "uniActualType"
+                | "uniStr"
+                | "uniPrint"
+                | "uniLen"
+                | "uniAdd"
         ),
         "go" => matches!(
             name,
@@ -942,13 +941,13 @@ fn rev_lines(mut src: String, mut ruby: bool) -> Vec<String> {
         let i = i as i64;
         let mut line = line;
         if ruby {
-            if (&(trim_space(&line.clone()))).starts_with("=begin") {
+            if (trim_space(&line.clone())).starts_with("=begin") {
                 in_ruby_block = true;
             }
             if in_ruby_block {
                 let __t1 = (i) as usize;
                 lines[__t1] = "".to_string();
-                if (&(trim_space(&line.clone()))).starts_with("=end") {
+                if (trim_space(&line.clone())).starts_with("=end") {
                     in_ruby_block = false;
                 }
                 continue 'lp1;
@@ -982,7 +981,7 @@ fn rev_lines(mut src: String, mut ruby: bool) -> Vec<String> {
                 if (k < (line.clone().len() as i64)) {
                     k += 1;
                 }
-                sb.extend_from_slice(&(slice_str(&line.clone(), j, k)).as_bytes());
+                sb.extend_from_slice((slice_str(&line.clone(), j, k)).as_bytes());
                 j = k;
                 continue 'lp2;
             }
@@ -1029,9 +1028,9 @@ fn strip_line_comment(s: &str, mut markers: Vec<String>) -> String {
             i += 1;
             continue 'lp4;
         }
-        'lp6: for (_, m) in markers.clone().into_iter().enumerate() {
+        'lp6: for m in markers.clone().into_iter() {
             let mut m = m;
-            if (&(slice_from(s, i))).starts_with(&m.clone()) {
+            if (slice_from(s, i)).starts_with(&m.clone()) {
                 return trim_right_chars(&(slice_to(s, i)), " \t");
             }
         }
@@ -1238,7 +1237,7 @@ fn replace_outside(s: &str, re: &str, repl: &str) -> String {
             if (j < (s.len() as i64)) {
                 j += 1;
             }
-            out.extend_from_slice(&(slice_str(s, i, j)).as_bytes());
+            out.extend_from_slice((slice_str(s, i, j)).as_bytes());
             i = j;
             continue 'lp15;
         }
@@ -1249,7 +1248,7 @@ fn replace_outside(s: &str, re: &str, repl: &str) -> String {
         {
             j += 1;
         }
-        out.extend_from_slice(&(re_replace_all(&re, &(slice_str(s, i, j)), repl)).as_bytes());
+        out.extend_from_slice((re_replace_all(re, &(slice_str(s, i, j)), repl)).as_bytes());
         i = j;
     }
     return String::from_utf8_lossy(&out).into_owned();
@@ -1282,7 +1281,7 @@ fn contains_outside(s: &str, sub: &str) -> bool {
             i += 1;
             continue 'lp18;
         }
-        if (&(slice_from(s, i))).starts_with(sub) {
+        if (slice_from(s, i)).starts_with(sub) {
             return true;
         }
         i += 1;
@@ -1309,7 +1308,7 @@ impl RevCtx {
             let mut is_dollar = (((byte_at(s, i) == b'$') && ((i + 1) < (s.len() as i64)))
                 && (byte_at(s, (i + 1)) == b'"'));
             if ((byte_at(s, i) == b'`') || is_dollar) {
-                let mut quote = (b'`' as u8);
+                let mut quote = b'`';
                 let mut start = i;
                 if is_dollar {
                     quote = b'"';
@@ -1333,7 +1332,7 @@ impl RevCtx {
                         if (end < 0) {
                             return Err("文字列補間が閉じていません".to_string());
                         }
-                        parts.push((("str(".to_string() + &(slice_str(s, (j + 2), end))) + ")"));
+                        parts.push(("str(".to_string() + &(slice_str(s, (j + 2), end))) + ")");
                         j = (end + 1);
                         lit_start = j;
                         continue 'lp21;
@@ -1355,7 +1354,7 @@ impl RevCtx {
                         if (k >= 0) {
                             return Err("書式指定付き文字列補間は未対応です".to_string());
                         }
-                        parts.push((("str(".to_string() + &inner.clone()) + ")"));
+                        parts.push(("str(".to_string() + &inner.clone()) + ")");
                         j = (end + 1);
                         lit_start = j;
                         continue 'lp21;
@@ -1366,13 +1365,13 @@ impl RevCtx {
                     return Err("文字列が閉じていません".to_string());
                 }
                 if ((parts.clone().len() as i64) == 0) {
-                    out.extend_from_slice(&(go_quote(&(slice_str(s, (i + 1), j)))).as_bytes());
+                    out.extend_from_slice((go_quote(&(slice_str(s, (i + 1), j)))).as_bytes());
                 } else {
                     if (j > lit_start) {
                         parts.push(go_quote(&(slice_str(s, lit_start, j))));
                     }
                     out.extend_from_slice(
-                        &(("(".to_string() + &((parts).join(" + "))) + ")").as_bytes(),
+                        (("(".to_string() + &((parts).join(" + "))) + ")").as_bytes(),
                     );
                 }
                 let _ = start;
@@ -1396,8 +1395,7 @@ impl RevCtx {
                             if (end < 0) {
                                 return Err("文字列補間が閉じていません".to_string());
                             }
-                            parts
-                                .push((("str(".to_string() + &(slice_str(s, (j + 2), end))) + ")"));
+                            parts.push(("str(".to_string() + &(slice_str(s, (j + 2), end))) + ")");
                             j = (end + 1);
                             lit_start = j;
                             continue 'lp22;
@@ -1424,7 +1422,7 @@ impl RevCtx {
                         if (end < 0) {
                             return Err("文字列補間が閉じていません".to_string());
                         }
-                        parts.push((("str(".to_string() + &(slice_str(s, (open + 1), end))) + ")"));
+                        parts.push(("str(".to_string() + &(slice_str(s, (open + 1), end))) + ")");
                         j = (end + 1);
                         lit_start = j;
                         continue 'lp22;
@@ -1442,8 +1440,7 @@ impl RevCtx {
                             if (end < 0) {
                                 return Err("文字列補間が閉じていません".to_string());
                             }
-                            parts
-                                .push((("str(".to_string() + &(slice_str(s, (j + 2), end))) + ")"));
+                            parts.push(("str(".to_string() + &(slice_str(s, (j + 2), end))) + ")");
                             j = (end + 1);
                             lit_start = j;
                             continue 'lp22;
@@ -1459,7 +1456,7 @@ impl RevCtx {
                             {
                                 k += 1;
                             }
-                            parts.push((("str(".to_string() + &(slice_str(s, (j + 1), k))) + ")"));
+                            parts.push(("str(".to_string() + &(slice_str(s, (j + 1), k))) + ")");
                             j = k;
                             lit_start = j;
                             continue 'lp22;
@@ -1468,17 +1465,17 @@ impl RevCtx {
                     j += 1;
                 }
                 if (j >= (s.len() as i64)) {
-                    out.extend_from_slice(&(slice_from(s, i)).as_bytes());
+                    out.extend_from_slice((slice_from(s, i)).as_bytes());
                     break 'lp20;
                 }
                 if ((parts.clone().len() as i64) == 0) {
-                    out.extend_from_slice(&(slice_str(s, i, (j + 1))).as_bytes());
+                    out.extend_from_slice((slice_str(s, i, (j + 1))).as_bytes());
                 } else {
                     if j > lit_start {
                         parts.push(go_quote(&unescape_basic(&slice_str(s, lit_start, j))));
                     }
                     out.extend_from_slice(
-                        &(("(".to_string() + &((parts).join(" + "))) + ")").as_bytes(),
+                        (("(".to_string() + &((parts).join(" + "))) + ")").as_bytes(),
                     );
                 }
                 i = (j + 1);
@@ -1495,7 +1492,7 @@ impl RevCtx {
                 if (j < (s.len() as i64)) {
                     j += 1;
                 }
-                out.extend_from_slice(&(slice_str(s, i, j)).as_bytes());
+                out.extend_from_slice((slice_str(s, i, j)).as_bytes());
                 i = j;
                 continue 'lp20;
             }
@@ -1515,8 +1512,7 @@ impl RevCtx {
     unused_assignments
 )]
 fn is_ident_start(mut b: u8) -> bool {
-    return ((((b == b'_') || ((b >= b'A') && (b <= b'Z'))) || ((b >= b'a') && (b <= b'z')))
-        || (b >= 0x80));
+    return ((((b == b'_') || b.is_ascii_uppercase()) || b.is_ascii_lowercase()) || (b >= 0x80));
     Default::default()
 }
 
@@ -1548,7 +1544,7 @@ impl RevCtx {
                 if (j < (s.len() as i64)) {
                     j += 1;
                 }
-                out.extend_from_slice(&(slice_str(s, i, j)).as_bytes());
+                out.extend_from_slice((slice_str(s, i, j)).as_bytes());
                 i = j;
                 continue 'lp25;
             }
@@ -1581,7 +1577,7 @@ impl RevCtx {
                         // 💡 メソッド呼び出しは後段で扱うため、既知の修飾名だけ取り込む
                         let mut rest = slice_from(s, (j + 1));
                         let mut known = false;
-                        'lp30: for (_, p) in vec![
+                        'lp30: for p in vec![
                             "out.println".to_string(),
                             "out.print".to_string(),
                             "WriteLine".to_string(),
@@ -1600,10 +1596,9 @@ impl RevCtx {
                             "ToString".to_string(),
                         ]
                         .into_iter()
-                        .enumerate()
                         {
                             let mut p = p;
-                            if (&rest.clone()).starts_with(&p.clone()) {
+                            if rest.clone().starts_with(&p.clone()) {
                                 known = true;
                             }
                         }
@@ -1640,7 +1635,7 @@ impl RevCtx {
                         return err.clone().map_or(Ok("".to_string()), Err);
                     }
                     let mut args = split_top(&inner.clone(), b',');
-                    if (trim_space(&inner.clone()) == "") {
+                    if (trim_space(&inner.clone()).is_empty()) {
                         args = Vec::new();
                     }
                     let (mut repl, mut ok, mut err) =
@@ -1649,9 +1644,9 @@ impl RevCtx {
                         return err.clone().map_or(Ok("".to_string()), Err);
                     }
                     if ok {
-                        out.extend_from_slice(&repl.clone().as_bytes());
+                        out.extend_from_slice(repl.clone().as_bytes());
                     } else {
-                        out.extend_from_slice(&(slice_str(s, i, (end + 1))).as_bytes());
+                        out.extend_from_slice((slice_str(s, i, (end + 1))).as_bytes());
                     }
                     i = (end + 1);
                     continue 'lp25;
@@ -1667,7 +1662,7 @@ impl RevCtx {
                         return err.clone().map_or(Ok("".to_string()), Err);
                     }
                     let mut args: Vec<String> = Vec::new();
-                    if (trim_space(&inner.clone()) != "") {
+                    if (!trim_space(&inner.clone()).is_empty()) {
                         args = split_top(&inner.clone(), b',');
                     }
                     args = self.strip_arg_labels(args.clone());
@@ -1677,16 +1672,16 @@ impl RevCtx {
                         return err.clone().map_or(Ok("".to_string()), Err);
                     }
                     if ok {
-                        out.extend_from_slice(&repl.clone().as_bytes());
+                        out.extend_from_slice(repl.clone().as_bytes());
                     } else {
                         out.extend_from_slice(
-                            &(((name.clone() + "(") + &((args).join(", "))) + ")").as_bytes(),
+                            (((name.clone() + "(") + &((args).join(", "))) + ")").as_bytes(),
                         );
                     }
                     i = (end + 1);
                     continue 'lp25;
                 }
-                out.extend_from_slice(&name.clone().as_bytes());
+                out.extend_from_slice(name.clone().as_bytes());
                 i = j;
                 continue 'lp25;
             }
@@ -1718,7 +1713,7 @@ impl RevCtx {
                             re_captures("^[A-Za-z_]\\w*:\\s*(.+)$", &(trim_space(&a.clone())));
                         if !m.clone().is_empty() {
                             let __t1 = (i) as usize;
-                            args[__t1] = m.clone()[(1) as usize].clone();
+                            args[__t1] = m.clone()[1_usize].clone();
                         }
                     }
                 }
@@ -1730,7 +1725,7 @@ impl RevCtx {
                             re_captures("^[A-Za-z_]\\w*\\s*=\\s*(.+)$", &(trim_space(&a.clone())));
                         if !m.clone().is_empty() {
                             let __t2 = (i) as usize;
-                            args[__t2] = m.clone()[(1) as usize].clone();
+                            args[__t2] = m.clone()[1_usize].clone();
                         }
                     }
                 }
@@ -1769,7 +1764,7 @@ fn receiver_start(s: &str, mut dot: i64) -> i64 {
             return i;
         }
         if ((c == b')') || (c == b']')) {
-            let mut open = (b'(' as u8);
+            let mut open = b'(';
             if (c == b']') {
                 open = b'[';
             }
@@ -1789,7 +1784,7 @@ fn receiver_start(s: &str, mut dot: i64) -> i64 {
             i -= 1;
             continue 'lp37;
         }
-        if ((is_ident_start(c) || ((c >= b'0') && (c <= b'9'))) || (c == b'.')) {
+        if ((is_ident_start(c) || c.is_ascii_digit()) || (c == b'.')) {
             i -= 1;
             continue 'lp37;
         }
@@ -1818,20 +1813,20 @@ impl RevCtx {
             let mut found = false;
             'lp41: while !loc.clone().is_empty() {
                 // 💡 文字列内の一致は飛ばす
-                if inside_string(&s.clone(), loc.clone()[(0) as usize]) {
+                if inside_string(&s.clone(), loc.clone()[0_usize]) {
                     let mut next = re_captures_index(
                         METHOD_CALL_RE,
-                        &(slice_from(&s.clone(), loc.clone()[(1) as usize])),
+                        &(slice_from(&s.clone(), loc.clone()[1_usize])),
                     );
                     if next.clone().is_empty() {
                         loc = Vec::new();
                         break 'lp41;
                     }
                     loc = vec![
-                        (next.clone()[(0) as usize] + loc.clone()[(1) as usize]),
-                        (next.clone()[(1) as usize] + loc.clone()[(1) as usize]),
-                        (next.clone()[(2) as usize] + loc.clone()[(1) as usize]),
-                        (next.clone()[(3) as usize] + loc.clone()[(1) as usize]),
+                        (next.clone()[0_usize] + loc.clone()[1_usize]),
+                        (next.clone()[1_usize] + loc.clone()[1_usize]),
+                        (next.clone()[2_usize] + loc.clone()[1_usize]),
+                        (next.clone()[3_usize] + loc.clone()[1_usize]),
                     ];
                     continue 'lp41;
                 }
@@ -1840,23 +1835,19 @@ impl RevCtx {
             if loc.clone().is_empty() {
                 return Ok(replace_all_str(&s.clone(), "\u{0}", "."));
             }
-            let mut method = slice_str(
-                &s.clone(),
-                loc.clone()[(2) as usize],
-                loc.clone()[(3) as usize],
-            );
-            let mut open = (loc.clone()[(1) as usize] - 1);
+            let mut method = slice_str(&s.clone(), loc.clone()[2_usize], loc.clone()[3_usize]);
+            let mut open = (loc.clone()[1_usize] - 1);
             let mut end = matching_close(&s.clone(), open);
             if (end < 0) {
                 return Ok(replace_all_str(&s.clone(), "\u{0}", "."));
             }
             let mut inner = slice_str(&s.clone(), (open + 1), end);
             let mut args: Vec<String> = Vec::new();
-            if (trim_space(&inner.clone()) != "") {
+            if (!trim_space(&inner.clone()).is_empty()) {
                 args = split_top(&inner.clone(), b',');
             }
-            let mut start = receiver_start(&s.clone(), loc.clone()[(0) as usize]);
-            let mut recv = trim_space(&(slice_str(&s.clone(), start, loc.clone()[(0) as usize])));
+            let mut start = receiver_start(&s.clone(), loc.clone()[0_usize]);
+            let mut recv = trim_space(&(slice_str(&s.clone(), start, loc.clone()[0_usize])));
             let mut repl = String::new();
             'sw42: {
                 match method.as_str() {
@@ -1883,38 +1874,35 @@ impl RevCtx {
                     }
                     "get" => {
                         if ((args.clone().len() as i64) == 1) {
-                            repl = (((recv.clone() + "[") + &(args.clone()[(0) as usize].clone()))
-                                + "]");
+                            repl =
+                                (((recv.clone() + "[") + &(args.clone()[0_usize].clone())) + "]");
                         }
                     }
                     "push" | "add" | "append" | "push_back" => {
                         // 💡 文としての push は代入へ戻す（式中では push() として扱う）
                         if ((args.clone().len() as i64) == 1) {
                             repl = (((("push(".to_string() + &recv.clone()) + ", ")
-                                + &(args.clone()[(0) as usize].clone()))
+                                + &(args.clone()[0_usize].clone()))
                                 + ")");
                         }
                     }
                     "put" | "insert" => {
                         if ((args.clone().len() as i64) == 2) {
-                            repl = ((((recv.clone() + "[")
-                                + &(args.clone()[(0) as usize].clone()))
+                            repl = ((((recv.clone() + "[") + &(args.clone()[0_usize].clone()))
                                 + "] = ")
-                                + &(args.clone()[(1) as usize].clone()));
+                                + &(args.clone()[1_usize].clone()));
                         }
                     }
-                    "await" => {
-                        if ((args.clone().len() as i64) == 0) {
-                            repl = ("await ".to_string() + &recv.clone());
-                        }
+                    "await" if ((args.clone().len() as i64) == 0) => {
+                        repl = ("await ".to_string() + &recv.clone());
                     }
                     _ => {}
                 }
             }
             if (repl.clone() == "") {
                 // 💡 書き換え対象でないメソッドはそのまま残し、次を探すため印を付ける
-                s = ((slice_to(&s.clone(), loc.clone()[(0) as usize]) + "\u{0}")
-                    + &(slice_from(&s.clone(), (loc.clone()[(0) as usize] + 1))));
+                s = ((slice_to(&s.clone(), loc.clone()[0_usize]) + "\u{0}")
+                    + &(slice_from(&s.clone(), (loc.clone()[0_usize] + 1))));
                 iter += 1;
                 continue 'lp40;
             }
@@ -1948,31 +1936,26 @@ impl RevCtx {
                 break;
             }
             let mut loc = re_captures_index(PROPERTY_CALL_RE, &s.clone());
-            if (loc.clone().is_empty() || inside_string(&s.clone(), loc.clone()[(0) as usize])) {
+            if (loc.clone().is_empty() || inside_string(&s.clone(), loc.clone()[0_usize])) {
                 break 'lp43;
             }
             // 💡 .to_s(...) 形式はメソッド書き換え側で処理済み
-            if ((loc.clone()[(1) as usize] < (s.clone().len() as i64))
-                && (byte_at(&s.clone(), loc.clone()[(1) as usize]) == b'('))
+            if ((loc.clone()[1_usize] < (s.clone().len() as i64))
+                && (byte_at(&s.clone(), loc.clone()[1_usize]) == b'('))
             {
                 return s.clone();
             }
-            let mut start = receiver_start(&s.clone(), loc.clone()[(0) as usize]);
-            let mut recv = trim_space(&(slice_str(&s.clone(), start, loc.clone()[(0) as usize])));
+            let mut start = receiver_start(&s.clone(), loc.clone()[0_usize]);
+            let mut recv = trim_space(&(slice_str(&s.clone(), start, loc.clone()[0_usize])));
             if (recv.clone() == "") {
                 return s.clone();
             }
             let mut fn_ = "str".to_string();
-            if (slice_str(
-                &s.clone(),
-                loc.clone()[(2) as usize],
-                loc.clone()[(3) as usize],
-            ) == "to_i")
-            {
+            if (slice_str(&s.clone(), loc.clone()[2_usize], loc.clone()[3_usize]) == "to_i") {
                 fn_ = "int".to_string();
             }
             s = (((((slice_to(&s.clone(), start) + &fn_.clone()) + "(") + &recv.clone()) + ")")
-                + &(slice_from(&s.clone(), loc.clone()[(1) as usize])));
+                + &(slice_from(&s.clone(), loc.clone()[1_usize])));
             iter += 1;
         }
         // 💡 既知メソッドの括弧なし呼び出し p.sum -> p.sum()
@@ -1982,21 +1965,17 @@ impl RevCtx {
             if !(iter < 32) {
                 break;
             }
-            let mut loc = re_captures_index(&method_re, &s.clone());
-            if (loc.clone().is_empty() || inside_string(&s.clone(), loc.clone()[(0) as usize])) {
+            let mut loc = re_captures_index(method_re, &s.clone());
+            if (loc.clone().is_empty() || inside_string(&s.clone(), loc.clone()[0_usize])) {
                 return replace_all_str(&s.clone(), "\u{0}", ".");
             }
-            let mut name = slice_str(
-                &s.clone(),
-                loc.clone()[(2) as usize],
-                loc.clone()[(3) as usize],
-            );
-            if ((loc.clone()[(1) as usize] < (s.clone().len() as i64))
-                && (byte_at(&s.clone(), loc.clone()[(1) as usize]) == b'('))
+            let mut name = slice_str(&s.clone(), loc.clone()[2_usize], loc.clone()[3_usize]);
+            if ((loc.clone()[1_usize] < (s.clone().len() as i64))
+                && (byte_at(&s.clone(), loc.clone()[1_usize]) == b'('))
             {
                 // 💡 括弧付きは対象外として印を付けて次へ
-                s = ((slice_to(&s.clone(), loc.clone()[(0) as usize]) + "\u{0}")
-                    + &(slice_from(&s.clone(), (loc.clone()[(0) as usize] + 1))));
+                s = ((slice_to(&s.clone(), loc.clone()[0_usize]) + "\u{0}")
+                    + &(slice_from(&s.clone(), (loc.clone()[0_usize] + 1))));
                 iter += 1;
                 continue 'lp44;
             }
@@ -2008,13 +1987,13 @@ impl RevCtx {
                 }
             }
             if (!known) {
-                s = ((slice_to(&s.clone(), loc.clone()[(0) as usize]) + "\u{0}")
-                    + &(slice_from(&s.clone(), (loc.clone()[(0) as usize] + 1))));
+                s = ((slice_to(&s.clone(), loc.clone()[0_usize]) + "\u{0}")
+                    + &(slice_from(&s.clone(), (loc.clone()[0_usize] + 1))));
                 iter += 1;
                 continue 'lp44;
             }
-            s = ((slice_to(&s.clone(), loc.clone()[(1) as usize]) + "()")
-                + &(slice_from(&s.clone(), loc.clone()[(1) as usize])));
+            s = ((slice_to(&s.clone(), loc.clone()[1_usize]) + "()")
+                + &(slice_from(&s.clone(), loc.clone()[1_usize])));
             iter += 1;
         }
         return replace_all_str(&s.clone(), "\u{0}", ".");
@@ -2065,7 +2044,7 @@ impl RevCtx {
         unused_assignments
     )]
     fn emit(&mut self, s: &str) {
-        self.out.push((("    ").repeat((self.depth) as usize) + s));
+        self.out.push(("    ").repeat((self.depth) as usize) + s);
     }
 }
 
@@ -2091,11 +2070,11 @@ impl RevCtx {
                 &(unwrap_outer(s.clone())),
             );
             if !m.clone().is_empty() {
-                let (mut inner, mut err) = split_result(self.expr(m.clone()[(1) as usize].clone()));
+                let (mut inner, mut err) = split_result(self.expr(m.clone()[1_usize].clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
                 }
-                return Ok((("range(".to_string() + &inner.clone()) + ")"));
+                return Ok(("range(".to_string() + &inner.clone()) + ")");
             }
         }
         let mut err: Option<String> = None;
@@ -2103,13 +2082,13 @@ impl RevCtx {
         s = __t1;
         err = __t2;
         if err.clone().is_some() {
-            return Err(self.errf(format!("{}", err.clone().unwrap_or_default())));
+            return Err(self.errf(err.clone().unwrap_or_default().to_string()));
         }
         // 💡 言語別の字句置換
         'sw48: {
             match self.lang.as_str() {
                 "php" => {
-                    if (re_match("\\bfn\\s*\\(", &s.clone()) && (&s.clone()).contains("=>")) {
+                    if (re_match("\\bfn\\s*\\(", &s.clone()) && s.clone().contains("=>")) {
                         return Err(self.errf(format!("アロー関数は未対応です: {}", s.clone())));
                     }
                     s = replace_outside(&s.clone(), "=>", ":");
@@ -2189,24 +2168,40 @@ impl RevCtx {
             s = replace_outside(&s, r"\bstatic::(\w+)\(", "this.$1(");
             s = replace_outside(&s, r"\b([A-Z]\w*)::(\w+)\(", "$1.$2(");
             s = replace_outside(&s, r"\b([A-Z]\w*)::\$(\w+)", "$1.$2");
-            let mut flats: Vec<(String,String)> = self.static_fields.iter().map(|(k,v)|(k.clone(),v.clone())).collect();
+            let mut flats: Vec<(String, String)> = self
+                .static_fields
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             flats.sort();
-            for (flat,dotted) in flats { s = replace_outside(&s, &word_re(&flat), &dotted); }
+            for (flat, dotted) in flats {
+                s = replace_outside(&s, &word_re(&flat), &dotted);
+            }
         }
         if self.lang == "ruby" {
-            s = re_replace_all_func(r#"\b[A-Z]\w*\.instance_method\("(\w+)"\)\.bind_call\(this(?:,\s*)?"#, &s, &|m:&str| {
-                let mm=re_captures(r#"instance_method\("(\w+)"\)"#,m);
-                let mut name=mm.get(1).cloned().unwrap_or_default();
-                if name=="initialize" { name="init".to_string(); }
-                format!("super.{}(",name)
-            });
+            s = re_replace_all_func(
+                r#"\b[A-Z]\w*\.instance_method\("(\w+)"\)\.bind_call\(this(?:,\s*)?"#,
+                &s,
+                &|m: &str| {
+                    let mm = re_captures(r#"instance_method\("(\w+)"\)"#, m);
+                    let mut name = mm.get(1).cloned().unwrap_or_default();
+                    if name == "initialize" {
+                        name = "init".to_string();
+                    }
+                    format!("super.{}(", name)
+                },
+            );
             s = re_replace_all(r#"\bthis\.send\("(\w+)"(?:,\s*)?"#, &s, "this.$1(");
             s = re_replace_all(r"\bthis\.send\(:(\w+)(?:,\s*)?", &s, "this.$1(");
             s = re_replace_all(r#"\bsend\("(\w+)"(?:,\s*)?"#, &s, "this.$1(");
             s = re_replace_all(r"\bsend\(:(\w+)(?:,\s*)?", &s, "this.$1(");
-            s = replace_outside_func(&s, r"\b([A-Z]\w*)\.new\b(\s*\()?", &|m:&str| {
-                let mm=re_captures(r"^([A-Z]\w*)\.new\b(\s*\()?",m);
-                if mm.len()>2 && !mm[2].is_empty() { m.to_string() } else { format!("{}()",mm.get(1).cloned().unwrap_or_default()) }
+            s = replace_outside_func(&s, r"\b([A-Z]\w*)\.new\b(\s*\()?", |m: &str| {
+                let mm = re_captures(r"^([A-Z]\w*)\.new\b(\s*\()?", m);
+                if mm.len() > 2 && !mm[2].is_empty() {
+                    m.to_string()
+                } else {
+                    format!("{}()", mm.get(1).cloned().unwrap_or_default())
+                }
             });
         }
         // 💡 呼び出しの書き換え（組み込み相当・生成ヘルパー）
@@ -2214,16 +2209,16 @@ impl RevCtx {
         s = __t3;
         err = __t4;
         if err.clone().is_some() {
-            if (&(err.clone().clone().unwrap_or_default())).contains("逆変換:") {
+            if (err.clone().clone().unwrap_or_default()).contains("逆変換:") {
                 return err.clone().map_or(Ok("".to_string()), Err);
             }
-            return Err(self.errf(format!("{}", err.clone().unwrap_or_default())));
+            return Err(self.errf(err.clone().unwrap_or_default().to_string()));
         }
         let (__t5, __t6) = split_result(self.rewrite_method_calls(s.clone()));
         s = __t5;
         err = __t6;
         if err.clone().is_some() {
-            return Err(self.errf(format!("{}", err.clone().unwrap_or_default())));
+            return Err(self.errf(err.clone().unwrap_or_default().to_string()));
         }
         s = self.rewrite_property_calls(s.clone());
         s = self.rewrite_length_property(s.clone());
@@ -2236,10 +2231,10 @@ impl RevCtx {
         // 💡 push 相当のイディオム
         if (self.lang.clone() == "ruby") {
             let mut m = re_captures("^(.+?)\\s*\\+\\s*\\[(.*)\\]$", &(unwrap_outer(s.clone())));
-            if (!m.clone().is_empty() && (trim_space(&(m.clone()[(2) as usize].clone())) != "")) {
-                let mut elems = split_top(&(m.clone()[(2) as usize].clone()), b',');
-                let mut res = trim_space(&(m.clone()[(1) as usize].clone()));
-                'lp49: for (_, e) in elems.clone().into_iter().enumerate() {
+            if (!m.clone().is_empty() && (!trim_space(&(m.clone()[2_usize].clone())).is_empty())) {
+                let mut elems = split_top(&(m.clone()[2_usize].clone()), b',');
+                let mut res = trim_space(&(m.clone()[1_usize].clone()));
+                'lp49: for e in elems.clone().into_iter() {
                     let mut e = e;
                     res = (((("push(".to_string() + &res.clone()) + ", ") + &e.clone()) + ")");
                 }
@@ -2252,8 +2247,8 @@ impl RevCtx {
                 &(unwrap_outer(s.clone())),
             );
             if !m.clone().is_empty() {
-                s = (((("push(".to_string() + &(m.clone()[(1) as usize].clone())) + ", ")
-                    + &(m.clone()[(2) as usize].clone()))
+                s = (((("push(".to_string() + &(m.clone()[1_usize].clone())) + ", ")
+                    + &(m.clone()[2_usize].clone()))
                     + ")");
             }
         }
@@ -2295,23 +2290,22 @@ fn php_concat(s: &str) -> String {
             if (j < (s.len() as i64)) {
                 j += 1;
             }
-            out.extend_from_slice(&(slice_str(s, i, j)).as_bytes());
+            out.extend_from_slice((slice_str(s, i, j)).as_bytes());
             i = (j - 1);
             i += 1;
             continue 'lp50;
         }
         if (c == b'.') {
-            let mut prev = (0 as u8);
+            let mut prev = 0_u8;
             if ((out.len() as i64) > 0) {
                 let mut t = String::from_utf8_lossy(&out).into_owned();
                 prev = byte_at(&t.clone(), ((t.clone().len() as i64) - 1));
             }
-            let mut next = (0 as u8);
+            let mut next = 0_u8;
             if ((i + 1) < (s.len() as i64)) {
                 next = byte_at(s, (i + 1));
             }
-            let mut is_float =
-                ((((prev >= b'0') && (prev <= b'9')) && (next >= b'0')) && (next <= b'9'));
+            let mut is_float = ((prev.is_ascii_digit() && (next >= b'0')) && (next <= b'9'));
             if (((!is_float) && (next != b'.')) && (prev != b'.')) {
                 out.extend_from_slice(" + ".as_bytes());
                 i += 1;
@@ -2327,53 +2321,108 @@ fn php_concat(s: &str) -> String {
 
 impl RevCtx {
     fn rewrite_length_property(&mut self, s: String) -> String {
-        let class_fields=self.class_fields.clone();
-        replace_outside_func(&s, r"(\([^()]*\)|[\w]+(?:\.[\w]+)*)\.(length|size|count|Count|Length)\b", &|m:&str| {
-            let mm=re_captures(r"^(\([^()]*\)|[\w]+(?:\.[\w]+)*)\.(length|size|count|Count|Length)$",m);
-            if mm.len()<3 { return m.to_string(); }
-            let recv=mm[1].clone(); let prop=mm[2].clone();
-            if prop=="length" || prop=="Length" {
+        let class_fields = self.class_fields.clone();
+        replace_outside_func(
+            &s,
+            r"(\([^()]*\)|[\w]+(?:\.[\w]+)*)\.(length|size|count|Count|Length)\b",
+            |m: &str| {
+                let mm = re_captures(
+                    r"^(\([^()]*\)|[\w]+(?:\.[\w]+)*)\.(length|size|count|Count|Length)$",
+                    m,
+                );
+                if mm.len() < 3 {
+                    return m.to_string();
+                }
+                let recv = mm[1].clone();
+                let prop = mm[2].clone();
+                if prop == "length" || prop == "Length" {
+                    for fields in class_fields.values() {
+                        if fields.get(&prop).copied().unwrap_or(false) && !recv.starts_with('(') {
+                            let parts: Vec<&str> = recv.split('.').collect();
+                            if parts.len() == 1
+                                && parts[0]
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.is_ascii_uppercase())
+                                    .unwrap_or(false)
+                            {
+                                return m.to_string();
+                            }
+                        }
+                    }
+                    return format!("len({})", recv);
+                }
+                let parts: Vec<&str> = recv.split('.').collect();
+                let last = parts[parts.len() - 1];
+                if last
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false)
+                {
+                    return m.to_string();
+                }
+                if recv == "this" || recv == "super" {
+                    return m.to_string();
+                }
                 for fields in class_fields.values() {
-                    if fields.get(&prop).copied().unwrap_or(false) && !recv.starts_with('(') {
-                        let parts:Vec<&str>=recv.split('.').collect();
-                        if parts.len()==1 && parts[0].chars().next().map(|c|c.is_ascii_uppercase()).unwrap_or(false) { return m.to_string(); }
+                    if fields.get(&prop).copied().unwrap_or(false) {
+                        return m.to_string();
                     }
                 }
-                return format!("len({})",recv);
-            }
-            let parts:Vec<&str>=recv.split('.').collect();
-            let last=parts[parts.len()-1];
-            if last.chars().next().map(|c|c.is_ascii_uppercase()).unwrap_or(false) { return m.to_string(); }
-            if recv=="this" || recv=="super" { return m.to_string(); }
-            for fields in class_fields.values() { if fields.get(&prop).copied().unwrap_or(false) { return m.to_string(); } }
-            format!("len({})",recv)
-        })
+                format!("len({})", recv)
+            },
+        )
     }
 }
-fn strip_php_casts(s:&str)->String{
-    let mut s=s.to_string();
-    for (name,fnname) in [("string","str"),("int","int"),("integer","int")] {
-        let needle=format!("({})",name);
+fn strip_php_casts(s: &str) -> String {
+    let mut s = s.to_string();
+    for (name, fnname) in [("string", "str"), ("int", "int"), ("integer", "int")] {
+        let needle = format!("({})", name);
         loop {
-            let mut idx:Option<usize>=None;
-            let mut i=0;
-            while i+needle.len()<=s.len() {
-                if s[i..].starts_with(&needle) && !inside_string(&s,i as i64) { idx=Some(i); break; }
-                i+=s[i..].chars().next().map(|c|c.len_utf8()).unwrap_or(1);
+            let mut idx: Option<usize> = None;
+            let mut i = 0;
+            while i + needle.len() <= s.len() {
+                if s[i..].starts_with(&needle) && !inside_string(&s, i as i64) {
+                    idx = Some(i);
+                    break;
+                }
+                i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
             }
-            let Some(idx)=idx else { break; };
-            let mut j=idx+needle.len();
-            while j<s.len() && s.as_bytes()[j]==b' ' { j+=1; }
-            if j<s.len() && s.as_bytes()[j]==b'(' {
-                let end=matching_close(&s,j as i64);
-                if end<0 { break; }
-                let end=end as usize;
-                s=format!("{}{}({}){}",&s[..idx],fnname,&s[j+1..end],&s[end+1..]);
+            let Some(idx) = idx else {
+                break;
+            };
+            let mut j = idx + needle.len();
+            while j < s.len() && s.as_bytes()[j] == b' ' {
+                j += 1;
+            }
+            if j < s.len() && s.as_bytes()[j] == b'(' {
+                let end = matching_close(&s, j as i64);
+                if end < 0 {
+                    break;
+                }
+                let end = end as usize;
+                s = format!(
+                    "{}{}({}){}",
+                    &s[..idx],
+                    fnname,
+                    &s[j + 1..end],
+                    &s[end + 1..]
+                );
             } else {
-                let mut k=j;
-                while k<s.len() { let b=s.as_bytes()[k]; if is_ident_start(b)||b.is_ascii_digit()||b==b'.'||b==b'$' { k+=s[k..].chars().next().map(|c|c.len_utf8()).unwrap_or(1); } else { break; } }
-                if k==j { break; }
-                s=format!("{}{}({}){}",&s[..idx],fnname,&s[j..k],&s[k..]);
+                let mut k = j;
+                while k < s.len() {
+                    let b = s.as_bytes()[k];
+                    if is_ident_start(b) || b.is_ascii_digit() || b == b'.' || b == b'$' {
+                        k += s[k..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    } else {
+                        break;
+                    }
+                }
+                if k == j {
+                    break;
+                }
+                s = format!("{}{}({}){}", &s[..idx], fnname, &s[j..k], &s[k..]);
             }
         }
     }
@@ -2391,7 +2440,9 @@ impl RevCtx {
     fn strip_casts(&mut self, mut s: String) -> String {
         'sw52: {
             match self.lang.as_str() {
-                "php" => { s = strip_php_casts(&s); }
+                "php" => {
+                    s = strip_php_casts(&s);
+                }
                 "java" | "csharp" | "c" | "cpp" => {
                     s = replace_outside(&s.clone(), "\\((?:int|long|double|float|bool|boolean|char|String|string|object|Object|auto|size_t|unsigned|short|byte)\\)\\s*", "");
                 }
@@ -2433,34 +2484,34 @@ impl RevCtx {
     unused_assignments
 )]
 fn normalize_numbers(mut s: String) -> String {
-    s = replace_outside_func(&s.clone(), HEX_NUM_RE, &|m: &str| {
+    s = replace_outside_func(&s.clone(), HEX_NUM_RE, |m: &str| {
         let mut parts = re_captures(HEX_NUM_RE, m);
         let (mut v, mut err) = split_result(parse_int_radix(
-            &(replace_all_str(&(parts.clone()[(1) as usize].clone()), "_", "")),
+            &(replace_all_str(&(parts.clone()[1_usize].clone()), "_", "")),
             16,
         ));
         if err.clone().is_some() {
             return m.to_string();
         }
-        return v.to_string();
+        v.to_string()
     });
-    s = replace_outside_func(&s.clone(), BIN_NUM_RE, &|m: &str| {
+    s = replace_outside_func(&s.clone(), BIN_NUM_RE, |m: &str| {
         let mut parts = re_captures(BIN_NUM_RE, m);
         let (mut v, mut err) = split_result(parse_int_radix(
-            &(replace_all_str(&(parts.clone()[(1) as usize].clone()), "_", "")),
+            &(replace_all_str(&(parts.clone()[1_usize].clone()), "_", "")),
             2,
         ));
         if err.clone().is_some() {
             return m.to_string();
         }
-        return v.to_string();
+        v.to_string()
     });
-    s = replace_outside_func(&s.clone(), EXP_NUM_RE, &|m: &str| {
+    s = replace_outside_func(&s.clone(), EXP_NUM_RE, |m: &str| {
         let (mut v, mut err) = split_result(parse_float(m));
         if err.clone().is_some() {
             return m.to_string();
         }
-        return format_float_f(v);
+        format_float_f(v)
     });
     s = replace_outside(&s.clone(), SUFFIX_NUM_RE, "$1");
     'lp53: while re_match(UNDER_NUM_RE, &s.clone()) {
@@ -2493,7 +2544,7 @@ fn replace_outside_func(s: &str, re: &str, fn_: impl Fn(&str) -> String) -> Stri
             if (j < (s.len() as i64)) {
                 j += 1;
             }
-            out.extend_from_slice(&(slice_str(s, i, j)).as_bytes());
+            out.extend_from_slice((slice_str(s, i, j)).as_bytes());
             i = j;
             continue 'lp54;
         }
@@ -2504,7 +2555,7 @@ fn replace_outside_func(s: &str, re: &str, fn_: impl Fn(&str) -> String) -> Stri
         {
             j += 1;
         }
-        out.extend_from_slice(&(re_replace_all_func(&re, &(slice_str(s, i, j)), &fn_)).as_bytes());
+        out.extend_from_slice((re_replace_all_func(re, &(slice_str(s, i, j)), &fn_)).as_bytes());
         i = j;
     }
     return String::from_utf8_lossy(&out).into_owned();
@@ -2555,7 +2606,7 @@ fn convert_dict_brackets(mut s: String) -> String {
             // 💡 添字参照 xs[0] や空リストは対象外
             let mut trimmed = trim_space(&inner.clone());
             if ((trimmed.clone() == "")
-                || (!((&trimmed.clone()).starts_with("\"") || (&trimmed.clone()).starts_with("'"))))
+                || (!(trimmed.clone().starts_with("\"") || trimmed.clone().starts_with("'"))))
             {
                 i += 1;
                 continue 'lp58;
@@ -2563,14 +2614,14 @@ fn convert_dict_brackets(mut s: String) -> String {
             let mut parts = split_top(&inner.clone(), b',');
             let mut is_dict = ((parts.clone().len() as i64) > 0);
             let mut pairs: Vec<String> = Vec::new();
-            'lp60: for (_, p) in parts.clone().into_iter().enumerate() {
+            'lp60: for p in parts.clone().into_iter() {
                 let mut p = p;
                 let (mut k, mut v, mut ok) = split_dict_pair(&p.clone());
                 if (!ok) {
                     is_dict = false;
                     break 'lp60;
                 }
-                pairs.push(((k.clone() + ": ") + &v.clone()));
+                pairs.push((k.clone() + ": ") + &v.clone());
             }
             if (!is_dict) {
                 i += 1;
@@ -2636,7 +2687,7 @@ fn split_dict_pair(p: &str) -> (String, String, bool) {
                             true,
                         );
                     }
-                    if ((depth == 0) && (&(slice_from(p, i))).starts_with("=>")) {
+                    if ((depth == 0) && (slice_from(p, i)).starts_with("=>")) {
                         return (
                             trim_space(&(slice_to(p, i))),
                             trim_space(&(slice_from(p, (i + 2)))),
@@ -2713,7 +2764,7 @@ impl RevCtx {
                 if (j < (s.len() as i64)) {
                     j += 1;
                 }
-                out.extend_from_slice(&(slice_str(s, i, j)).as_bytes());
+                out.extend_from_slice((slice_str(s, i, j)).as_bytes());
                 i = j;
                 continue 'lp65;
             }
@@ -2727,7 +2778,7 @@ impl RevCtx {
                 }
                 let mut name = slice_str(s, i, j);
                 // 💡 直前が . の場合はメンバー参照として扱わない
-                let mut prev = (0 as u8);
+                let mut prev = 0_u8;
                 if ((out.len() as i64) > 0) {
                     let mut t = String::from_utf8_lossy(&out).into_owned();
                     let mut k = ((t.clone().len() as i64) - 1);
@@ -2742,7 +2793,7 @@ impl RevCtx {
                         k -= 1;
                     }
                 }
-                let mut next = (0 as u8);
+                let mut next = 0_u8;
                 let mut k = j;
                 'lp69: loop {
                     if !(k < (s.len() as i64)) {
@@ -2759,15 +2810,14 @@ impl RevCtx {
                 if ((((prev != b'.') && (!is_local)) && (name.clone() != "this"))
                     && (name.clone() != "super"))
                 {
-                    if ((next == b'(') && methods.get(&(name.clone())).copied().unwrap_or(false)) {
-                        out.extend_from_slice("this.".as_bytes());
-                    } else if (((next != b'(') && (next != b':'))
-                        && fields.get(&(name.clone())).copied().unwrap_or(false))
-                    {
-                        out.extend_from_slice("this.".as_bytes());
+                    let is_method = next == b'(' && methods.get(&name).copied().unwrap_or(false);
+                    let is_field =
+                        next != b'(' && next != b':' && fields.get(&name).copied().unwrap_or(false);
+                    if is_method || is_field {
+                        out.extend_from_slice(b"this.");
                     }
                 }
-                out.extend_from_slice(&name.clone().as_bytes());
+                out.extend_from_slice(name.clone().as_bytes());
                 i = j;
                 continue 'lp65;
             }
@@ -2803,7 +2853,7 @@ impl RevCtx {
             ("instanceof".to_string(), "instanceof".to_string()),
             ("typeof".to_string(), "typeof".to_string()),
         ];
-        'lp70: for (_, ch) in checks.clone().into_iter().enumerate() {
+        'lp70: for ch in checks.clone().into_iter() {
             let mut ch = ch;
             if contains_outside(s, &(ch.0.clone())) {
                 // 💡 >> はジェネリクスの閉じ括弧の連続があり得るため単独では弾かない
@@ -2837,7 +2887,7 @@ fn format_call(args: &[String]) -> (String, bool) {
     if ((args.len() as i64) == 0) {
         return ("print(\"\")".to_string(), true);
     }
-    let mut fmt_str = trim_space(&(args[(0) as usize].clone()));
+    let mut fmt_str = trim_space(&(args[0_usize].clone()));
     if (((fmt_str.clone().len() as i64) < 2) || (byte_at(&fmt_str.clone(), 0) != b'"')) {
         return ("".to_string(), false);
     }
@@ -2845,7 +2895,7 @@ fn format_call(args: &[String]) -> (String, bool) {
     if err.clone().is_some() {
         return ("".to_string(), false);
     }
-    let mut rest = args[1 as usize..].to_vec();
+    let mut rest = args[1_usize..].to_vec();
     // 💡 書式指定子を順に引数へ割り当てる
     let mut parts: Vec<String> = Vec::new();
     let mut arg_idx = 0;
@@ -2858,15 +2908,15 @@ fn format_call(args: &[String]) -> (String, bool) {
         if ((byte_at(&unq.clone(), i) == b'%') && ((i + 1) < (unq.clone().len() as i64))) {
             let mut j = (i + 1);
             'lp72: while ((j < (unq.clone().len() as i64))
-                && ("-+ #0123456789.*").contains((byte_at(&unq.clone(), j) as char)))
+                && ("-+ #0123456789.*").contains(byte_at(&unq.clone(), j) as char))
             {
                 j += 1;
             }
             if ((j < (unq.clone().len() as i64))
-                && ("difsgcuxXoeEgGp").contains((byte_at(&unq.clone(), j) as char)))
+                && ("difsgcuxXoeEgGp").contains(byte_at(&unq.clone(), j) as char))
             {
                 if (byte_at(&unq.clone(), j) == b'%') {
-                    lit.push_str("%");
+                    lit.push('%');
                     i = j;
                     i += 1;
                     continue 'lp71;
@@ -2878,14 +2928,14 @@ fn format_call(args: &[String]) -> (String, bool) {
                     parts.push(go_quote(&lit));
                     lit = String::new();
                 }
-                parts.push((("str(".to_string() + &(rest[(arg_idx) as usize].clone())) + ")"));
+                parts.push(("str(".to_string() + &(rest[(arg_idx) as usize].clone())) + ")");
                 arg_idx += 1;
                 i = j;
                 i += 1;
                 continue 'lp71;
             }
             if (byte_at(&unq.clone(), (i + 1)) == b'%') {
-                lit.push_str("%");
+                lit.push('%');
                 i += 1;
                 i += 1;
                 continue 'lp71;
@@ -2901,13 +2951,13 @@ fn format_call(args: &[String]) -> (String, bool) {
                 parts.push(go_quote(&lit));
                 lit = String::new();
             }
-            parts.push((("str(".to_string() + &(rest[(arg_idx) as usize].clone())) + ")"));
+            parts.push(("str(".to_string() + &(rest[(arg_idx) as usize].clone())) + ")");
             arg_idx += 1;
             i += 1;
             i += 1;
             continue 'lp71;
         }
-        lit.push_str(&((byte_at(&unq.clone(), i) as char).to_string()));
+        lit.push(byte_at(&unq.clone(), i) as char);
         i += 1;
     }
     if !lit.is_empty() {
@@ -2917,7 +2967,7 @@ fn format_call(args: &[String]) -> (String, bool) {
     // 💡 末尾の改行は print が付けるため落とす
     if ((parts.clone().len() as i64) > 0) {
         let mut last = parts.clone()[((parts.clone().len() as i64) - 1) as usize].clone();
-        if (&last.clone()).starts_with("\"") {
+        if last.clone().starts_with("\"") {
             let (mut v, mut err) = split_result(go_unquote(&last.clone()));
             if err.clone().is_none() {
                 v = trim_suffix(&v.clone(), "\n");
@@ -2935,22 +2985,22 @@ fn format_call(args: &[String]) -> (String, bool) {
     }
     if ((parts.clone().len() as i64) == 1) {
         // 💡 str(x) 単独は print(x) と同じ表示になる
-        if ((&(parts.clone()[(0) as usize].clone())).starts_with("str(")
-            && (&(parts.clone()[(0) as usize].clone())).ends_with(")"))
+        if ((parts.clone()[0_usize].clone()).starts_with("str(")
+            && (parts.clone()[0_usize].clone()).ends_with(")"))
         {
             return (
                 (("print(".to_string()
                     + &(slice_str(
-                        &(parts.clone()[(0) as usize].clone()),
+                        &(parts.clone()[0_usize].clone()),
                         4,
-                        ((parts.clone()[(0) as usize].clone().len() as i64) - 1),
+                        ((parts.clone()[0_usize].clone().len() as i64) - 1),
                     )))
                     + ")"),
                 true,
             );
         }
         return (
-            (("print(".to_string() + &(parts.clone()[(0) as usize].clone())) + ")"),
+            (("print(".to_string() + &(parts.clone()[0_usize].clone())) + ")"),
             true,
         );
     }
@@ -2983,9 +3033,9 @@ fn dict_from_pairs(args: &[String]) -> (String, bool) {
         k = trim_suffix(&k.clone(), ".to_string()");
         let mut m = re_captures("^str\\((\".*\")\\)$", &k.clone());
         if !m.clone().is_empty() {
-            k = m.clone()[(1) as usize].clone();
+            k = m.clone()[1_usize].clone();
         }
-        pairs.push(((k.clone() + ": ") + &(args[(i + 1) as usize].clone())));
+        pairs.push((k.clone() + ": ") + &(args[(i + 1) as usize].clone()));
         i += 2;
     }
     return ((("{".to_string() + &((pairs).join(", "))) + "}"), true);
@@ -3046,16 +3096,16 @@ impl RevCtx {
             ]
             .into_iter()
             .collect();
-            let (mut op, mut ok) = match bin_ops.get(&(name.to_string())) {
+            let (mut op, mut ok) = match bin_ops.get(name) {
                 Some(v) => (v.clone(), true),
                 None => (String::new(), false),
             };
             if (ok && ((args.clone().len() as i64) == 2)) {
                 return Ok((
-                    (((((("(".to_string() + &(args.clone()[(0) as usize].clone())) + " ")
+                    (((((("(".to_string() + &(args.clone()[0_usize].clone())) + " ")
                         + &op.clone())
                         + " ")
-                        + &(args.clone()[(1) as usize].clone()))
+                        + &(args.clone()[1_usize].clone()))
                         + ")"),
                     true,
                 ));
@@ -3064,27 +3114,49 @@ impl RevCtx {
                 match name {
                     "uniCheckType" | "UniCheckType" | "uni_check_type" => {
                         if !args.is_empty() {
-                            if args.len()>=2 {
-                                let want=args[1].trim().trim_matches('"');
-                                let base=want.split('<').next().unwrap_or("");
-                                if !matches!(base,""|"unknown"|"any"|"int"|"float"|"string"|"bool"|"null"|"void"|"list"|"dict") {
-                                    for key in self.dispatch.keys() { if key.starts_with(&format!("{}.",base)) { return Ok((args[0].clone(),true)); } }
+                            if args.len() >= 2 {
+                                let want = args[1].trim().trim_matches('"');
+                                let base = want.split('<').next().unwrap_or("");
+                                if !matches!(
+                                    base,
+                                    "" | "unknown"
+                                        | "any"
+                                        | "int"
+                                        | "float"
+                                        | "string"
+                                        | "bool"
+                                        | "null"
+                                        | "void"
+                                        | "list"
+                                        | "dict"
+                                ) {
+                                    for key in self.dispatch.keys() {
+                                        if key.starts_with(&format!("{}.", base)) {
+                                            return Ok((args[0].clone(), true));
+                                        }
+                                    }
                                 }
                             }
                             return Ok((format!("uniCheckType({})", args.join(", ")), true));
                         }
                     }
                     "uniCallMember" => {
-                        if args.len()>=3 {
-                            let mut rest=args[2..].to_vec();
-                            if rest.len()==1 {
-                                let a=rest[0].trim().to_string();
-                                if (a.starts_with('[')&&a.ends_with(']')) || (a.starts_with('{')&&a.ends_with('}')) {
-                                    let inner=a[1..a.len()-1].trim().to_string();
-                                    rest=if inner.is_empty() { Vec::new() } else { split_top(&inner,b',') };
+                        if args.len() >= 3 {
+                            let mut rest = args[2..].to_vec();
+                            if rest.len() == 1 {
+                                let a = rest[0].trim().to_string();
+                                if (a.starts_with('[') && a.ends_with(']'))
+                                    || (a.starts_with('{') && a.ends_with('}'))
+                                {
+                                    let inner = a[1..a.len() - 1].trim().to_string();
+                                    rest = if inner.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        split_top(&inner, b',')
+                                    };
                                 }
                             }
-                            let mut dargs=vec![args[0].clone(),args[1].clone()];
+                            let mut dargs = vec![args[0].clone(), args[1].clone()];
                             dargs.extend(rest);
                             return self.resolve_dispatch(&dargs);
                         }
@@ -3092,7 +3164,7 @@ impl RevCtx {
                     "neg" | "Neg" | "uniNeg" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
-                                (("(-".to_string() + &(args.clone()[(0) as usize].clone())) + ")"),
+                                (("(-".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                                 true,
                             ));
                         }
@@ -3101,15 +3173,15 @@ impl RevCtx {
                         // 💡 C 生成は uniPrint(個数, ...)、Rust は printv(vec![...])、
                         // C++ は uniPrint({ ... }) 形式
                         if ((self.lang.clone() == "c") && ((args.clone().len() as i64) >= 1)) {
-                            args = args.clone()[1 as usize..].to_vec();
+                            args = args.clone()[1_usize..].to_vec();
                         }
                         // 💡 リスト引数を包んだ形は Rust printv / C++ uniPrint({ ... }) のみ。
                         // 💡 uni_print([1, 2]) のリストは値そのものなので展開しない
                         if ((args.clone().len() as i64) == 1)
                             && (name == "printv" || self.lang == "cpp")
                         {
-                            let mut a = trim_space(&(args.clone()[(0) as usize].clone()));
-                            if ((&a.clone()).starts_with("[") && (&a.clone()).ends_with("]")) {
+                            let mut a = trim_space(&(args.clone()[0_usize].clone()));
+                            if (a.clone().starts_with("[") && a.clone().ends_with("]")) {
                                 let mut inner = trim_space(
                                     &(slice_str(&a.clone(), 1, ((a.clone().len() as i64) - 1))),
                                 );
@@ -3118,7 +3190,7 @@ impl RevCtx {
                                 }
                                 return Ok(((("print(".to_string() + &inner.clone()) + ")"), true));
                             }
-                            if ((&a.clone()).starts_with("{") && (&a.clone()).ends_with("}")) {
+                            if (a.clone().starts_with("{") && a.clone().ends_with("}")) {
                                 return Ok((
                                     (("print(".to_string()
                                         + &(trim_space(
@@ -3138,8 +3210,7 @@ impl RevCtx {
                     "lenv" | "Len" | "uniLen" | "uni_len" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
-                                (("len(".to_string() + &(args.clone()[(0) as usize].clone()))
-                                    + ")"),
+                                (("len(".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                                 true,
                             ));
                         }
@@ -3147,8 +3218,7 @@ impl RevCtx {
                     "rangev" | "Range" | "uniRange" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
-                                (("range(".to_string() + &(args.clone()[(0) as usize].clone()))
-                                    + ")"),
+                                (("range(".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                                 true,
                             ));
                         }
@@ -3177,7 +3247,7 @@ impl RevCtx {
                     "uniAwait" | "UniAwait" | "uni_await" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
-                                (("await ".to_string() + &(args.clone()[(0) as usize].clone()))),
+                                ("await ".to_string() + &(args.clone()[0_usize].clone())),
                                 true,
                             ));
                         }
@@ -3185,8 +3255,7 @@ impl RevCtx {
                     "intv" | "Int" | "uniInt" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
-                                (("int(".to_string() + &(args.clone()[(0) as usize].clone()))
-                                    + ")"),
+                                (("int(".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                                 true,
                             ));
                         }
@@ -3194,9 +3263,9 @@ impl RevCtx {
                     "pushv" | "Push" | "uniPush" => {
                         if ((args.clone().len() as i64) == 2) {
                             return Ok((
-                                (((("push(".to_string() + &(args.clone()[(0) as usize].clone()))
+                                (((("push(".to_string() + &(args.clone()[0_usize].clone()))
                                     + ", ")
-                                    + &(args.clone()[(1) as usize].clone()))
+                                    + &(args.clone()[1_usize].clone()))
                                     + ")"),
                                 true,
                             ));
@@ -3205,8 +3274,8 @@ impl RevCtx {
                     "index" | "Index" | "uniGet" => {
                         if ((args.clone().len() as i64) == 2) {
                             return Ok((
-                                (((args.clone()[(0) as usize].clone() + "[")
-                                    + &(args.clone()[(1) as usize].clone()))
+                                (((args.clone()[0_usize].clone() + "[")
+                                    + &(args.clone()[1_usize].clone()))
                                     + "]"),
                                 true,
                             ));
@@ -3215,10 +3284,10 @@ impl RevCtx {
                     "setindex" | "SetIndex" | "uniSet" => {
                         if ((args.clone().len() as i64) == 3) {
                             return Ok((
-                                ((((args.clone()[(0) as usize].clone() + "[")
-                                    + &(args.clone()[(1) as usize].clone()))
+                                ((((args.clone()[0_usize].clone() + "[")
+                                    + &(args.clone()[1_usize].clone()))
                                     + "] = ")
-                                    + &(args.clone()[(2) as usize].clone())),
+                                    + &(args.clone()[2_usize].clone())),
                                 true,
                             ));
                         }
@@ -3246,10 +3315,7 @@ impl RevCtx {
                     | "UniDict" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
-                                trim_prefix(
-                                    &(trim_space(&(args.clone()[(0) as usize].clone()))),
-                                    "&",
-                                ),
+                                trim_prefix(&(trim_space(&(args.clone()[0_usize].clone()))), "&"),
                                 true,
                             ));
                         }
@@ -3272,15 +3338,14 @@ impl RevCtx {
                     "vdict" => {
                         // 💡 C: vdict(個数, "k", v, ...) / C++: vdict({{"k", v}, ...})
                         if ((self.lang.clone() == "c") && ((args.clone().len() as i64) >= 1)) {
-                            let (mut d, mut ok) =
-                                dict_from_pairs(&(args.clone()[1 as usize..].to_vec()));
+                            let (mut d, mut ok) = dict_from_pairs(&args.clone()[1_usize..]);
                             if ok {
                                 return Ok((d.clone(), true));
                             }
                         }
                         if ((args.clone().len() as i64) == 1) {
-                            let mut a = trim_space(&(args.clone()[(0) as usize].clone()));
-                            if ((&a.clone()).starts_with("{") && (&a.clone()).ends_with("}")) {
+                            let mut a = trim_space(&(args.clone()[0_usize].clone()));
+                            if (a.clone().starts_with("{") && a.clone().ends_with("}")) {
                                 let mut inner = trim_space(
                                     &(slice_str(&a.clone(), 1, ((a.clone().len() as i64) - 1))),
                                 );
@@ -3288,14 +3353,10 @@ impl RevCtx {
                                     return Ok(("{}".to_string(), true));
                                 }
                                 let mut pairs: Vec<String> = Vec::new();
-                                'lp75: for (_, p) in
-                                    split_top(&inner.clone(), b',').into_iter().enumerate()
-                                {
+                                'lp75: for p in split_top(&inner.clone(), b',').into_iter() {
                                     let mut p = p;
                                     p = trim_space(&p.clone());
-                                    if ((&p.clone()).starts_with("{")
-                                        && (&p.clone()).ends_with("}"))
-                                    {
+                                    if (p.clone().starts_with("{") && p.clone().ends_with("}")) {
                                         let mut kv = split_top(
                                             &(slice_str(
                                                 &p.clone(),
@@ -3306,8 +3367,8 @@ impl RevCtx {
                                         );
                                         if ((kv.clone().len() as i64) == 2) {
                                             pairs.push(
-                                                ((kv.clone()[(0) as usize].clone() + ": ")
-                                                    + &(kv.clone()[(1) as usize].clone())),
+                                                ((kv.clone()[0_usize].clone() + ": ")
+                                                    + &(kv.clone()[1_usize].clone())),
                                             );
                                             continue 'lp75;
                                         }
@@ -3325,14 +3386,14 @@ impl RevCtx {
                         if ((self.lang.clone() == "c") && ((args.clone().len() as i64) >= 1)) {
                             return Ok((
                                 (("[".to_string()
-                                    + &((args.clone()[1 as usize..].to_vec()).join(", ")))
+                                    + &((args.clone()[1_usize..].to_vec()).join(", ")))
                                     + "]"),
                                 true,
                             ));
                         }
                         if ((args.clone().len() as i64) == 1) {
-                            let mut a = trim_space(&(args.clone()[(0) as usize].clone()));
-                            if ((&a.clone()).starts_with("{") && (&a.clone()).ends_with("}")) {
+                            let mut a = trim_space(&(args.clone()[0_usize].clone()));
+                            if (a.clone().starts_with("{") && a.clone().ends_with("}")) {
                                 return Ok((
                                     (("[".to_string()
                                         + &(trim_space(
@@ -3352,8 +3413,8 @@ impl RevCtx {
                     "std::collections::BTreeMap::from" => {
                         // 💡 [("k", v), ...] 形式のタプル列を辞書へ戻す
                         if ((args.clone().len() as i64) == 1) {
-                            let mut a = trim_space(&(args.clone()[(0) as usize].clone()));
-                            if ((&a.clone()).starts_with("[") && (&a.clone()).ends_with("]")) {
+                            let mut a = trim_space(&(args.clone()[0_usize].clone()));
+                            if (a.clone().starts_with("[") && a.clone().ends_with("]")) {
                                 let mut inner = trim_space(
                                     &(slice_str(&a.clone(), 1, ((a.clone().len() as i64) - 1))),
                                 );
@@ -3361,14 +3422,10 @@ impl RevCtx {
                                     return Ok(("{}".to_string(), true));
                                 }
                                 let mut flat: Vec<String> = Vec::new();
-                                'lp76: for (_, p) in
-                                    split_top(&inner.clone(), b',').into_iter().enumerate()
-                                {
+                                'lp76: for p in split_top(&inner.clone(), b',').into_iter() {
                                     let mut p = p;
                                     p = trim_space(&p.clone());
-                                    if ((&p.clone()).starts_with("(")
-                                        && (&p.clone()).ends_with(")"))
-                                    {
+                                    if (p.clone().starts_with("(") && p.clone().ends_with(")")) {
                                         let mut kv = split_top(
                                             &(slice_str(
                                                 &p.clone(),
@@ -3378,8 +3435,8 @@ impl RevCtx {
                                             b',',
                                         );
                                         if ((kv.clone().len() as i64) == 2) {
-                                            flat.push(kv.clone()[(0) as usize].clone());
-                                            flat.push(kv.clone()[(1) as usize].clone());
+                                            flat.push(kv.clone()[0_usize].clone());
+                                            flat.push(kv.clone()[1_usize].clone());
                                             continue 'lp76;
                                         }
                                     }
@@ -3398,7 +3455,7 @@ impl RevCtx {
                     "uniThrow" => {
                         if ((args.clone().len() as i64) == 1) {
                             return Ok((
-                                ("throw ".to_string() + &(args.clone()[(0) as usize].clone())),
+                                ("throw ".to_string() + &(args.clone()[0_usize].clone())),
                                 true,
                             ));
                         }
@@ -3410,12 +3467,12 @@ impl RevCtx {
                             if ((args.clone().len() as i64) == 2) {
                                 return Ok((
                                     ("throw ".to_string()
-                                        + &(unwrap_str_call(args.clone()[(1) as usize].clone()))),
+                                        + &(unwrap_str_call(args.clone()[1_usize].clone()))),
                                     true,
                                 ));
                             }
                             return Ok((
-                                ("throw ".to_string() + &(args.clone()[(0) as usize].clone())),
+                                ("throw ".to_string() + &(args.clone()[0_usize].clone())),
                                 true,
                             ));
                         }
@@ -3439,8 +3496,15 @@ impl RevCtx {
         // 💡 各言語の組み込み相当
         'sw77: {
             match name {
-                "console.log" | "System.out.println" | "System.out.print" | "Console.WriteLine"
-                | "Console.Write" | "System.Console.WriteLine" | "System.Console.Write" | "println" | "print" => {
+                "console.log"
+                | "System.out.println"
+                | "System.out.print"
+                | "Console.WriteLine"
+                | "Console.Write"
+                | "System.Console.WriteLine"
+                | "System.Console.Write"
+                | "println"
+                | "print" => {
                     if ((self.lang.clone() == "c") || (self.lang.clone() == "cpp")) {
                         break 'sw77;
                     }
@@ -3466,7 +3530,7 @@ impl RevCtx {
                 "puts" => {
                     if ((args.clone().len() as i64) == 1) {
                         return Ok((
-                            (("print(".to_string() + &(args.clone()[(0) as usize].clone())) + ")"),
+                            (("print(".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                             true,
                         ));
                     }
@@ -3475,7 +3539,7 @@ impl RevCtx {
                 "count" | "strlen" | "len" => {
                     if (((args.clone().len() as i64) == 1) && (self.lang.clone() != "rust")) {
                         return Ok((
-                            (("len(".to_string() + &(args.clone()[(0) as usize].clone())) + ")"),
+                            (("len(".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                             true,
                         ));
                     }
@@ -3483,21 +3547,21 @@ impl RevCtx {
                 "String" | "str" | "String.valueOf" | "std::to_string" | "Convert.ToString" => {
                     if ((args.clone().len() as i64) == 1) {
                         return Ok((
-                            (("str(".to_string() + &(args.clone()[(0) as usize].clone())) + ")"),
+                            (("str(".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                             true,
                         ));
                     }
                 }
                 "Number" => {
                     if ((args.clone().len() as i64) == 1) {
-                        return Ok((args.clone()[(0) as usize].clone(), true));
+                        return Ok((args.clone()[0_usize].clone(), true));
                     }
                 }
                 "Math.trunc" | "Math.floor" | "int" | "Int" | "Integer.parseInt"
                 | "Double.parseDouble" | "int.Parse" | "double.Parse" | "std::stoi" => {
                     if ((args.clone().len() as i64) == 1) {
                         return Ok((
-                            (("int(".to_string() + &(args.clone()[(0) as usize].clone())) + ")"),
+                            (("int(".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                             true,
                         ));
                     }
@@ -3513,13 +3577,13 @@ impl RevCtx {
                 "ListOf" => {
                     // 💡 C# 生成の ListOf はリテラルと反復用ラップの両方に使われる
                     if (self.in_for_iter && ((args.clone().len() as i64) == 1)) {
-                        return Ok((args.clone()[(0) as usize].clone(), true));
+                        return Ok((args.clone()[0_usize].clone(), true));
                     }
                     return Ok(((("[".to_string() + &(args.join(", "))) + "]"), true));
                 }
                 "mapOf" | "mutableMapOf" | "hashMapOf" => {
                     let mut pairs: Vec<String> = Vec::new();
-                    'lp78: for (_, a) in args.clone().into_iter().enumerate() {
+                    'lp78: for a in args.clone().into_iter() {
                         let mut a = a;
                         let mut kv = split_top_word(&a.clone(), "to");
                         if ((kv.clone().len() as i64) != 2) {
@@ -3528,8 +3592,7 @@ impl RevCtx {
                             );
                         }
                         pairs.push(
-                            ((kv.clone()[(0) as usize].clone() + ": ")
-                                + &(kv.clone()[(1) as usize].clone())),
+                            ((kv.clone()[0_usize].clone() + ": ") + &(kv.clone()[1_usize].clone())),
                         );
                     }
                     return Ok(((("{".to_string() + &((pairs).join(", "))) + "}"), true));
@@ -3537,10 +3600,10 @@ impl RevCtx {
                 "array" => {
                     // 💡 PHP array(...) はリスト/辞書リテラルへ
                     if ((args.clone().len() as i64) > 0) {
-                        let (_, _, mut ok) = split_dict_pair(&(args.clone()[(0) as usize].clone()));
+                        let (_, _, mut ok) = split_dict_pair(&(args.clone()[0_usize].clone()));
                         if ok {
                             let mut pairs: Vec<String> = Vec::new();
-                            'lp79: for (_, a) in args.clone().into_iter().enumerate() {
+                            'lp79: for a in args.clone().into_iter() {
                                 let mut a = a;
                                 let (mut k, mut v, mut ok) = split_dict_pair(&a.clone());
                                 if (!ok) {
@@ -3549,7 +3612,7 @@ impl RevCtx {
                                         a.clone()
                                     )));
                                 }
-                                pairs.push(((k.clone() + ": ") + &v.clone()));
+                                pairs.push((k.clone() + ": ") + &v.clone());
                             }
                             return Ok(((("{".to_string() + &((pairs).join(", "))) + "}"), true));
                         }
@@ -3558,16 +3621,16 @@ impl RevCtx {
                 }
                 "array_merge" => {
                     if ((args.clone().len() as i64) == 2) {
-                        let mut b = trim_space(&(args.clone()[(1) as usize].clone()));
-                        if ((&b.clone()).starts_with("[") && (&b.clone()).ends_with("]")) {
+                        let mut b = trim_space(&(args.clone()[1_usize].clone()));
+                        if (b.clone().starts_with("[") && b.clone().ends_with("]")) {
                             let mut elems = split_top(
                                 &(slice_str(&b.clone(), 1, ((b.clone().len() as i64) - 1))),
                                 b',',
                             );
-                            let mut res = args.clone()[(0) as usize].clone();
-                            'lp80: for (_, e) in elems.clone().into_iter().enumerate() {
+                            let mut res = args.clone()[0_usize].clone();
+                            'lp80: for e in elems.clone().into_iter() {
                                 let mut e = e;
-                                if (trim_space(&e.clone()) != "") {
+                                if (!trim_space(&e.clone()).is_empty()) {
                                     res = (((("push(".to_string() + &res.clone()) + ", ")
                                         + &e.clone())
                                         + ")");
@@ -3579,15 +3642,15 @@ impl RevCtx {
                 }
                 "range" => {
                     if (((self.lang.clone() == "php") && ((args.clone().len() as i64) == 2))
-                        && (trim_space(&(args.clone()[(0) as usize].clone())) == "0"))
+                        && (trim_space(&(args.clone()[0_usize].clone())) == "0"))
                     {
                         // 💡 foreach (range(0, n - 1) as $i) 生成形
-                        let mut hi = trim_space(&(args.clone()[(1) as usize].clone()));
+                        let mut hi = trim_space(&(args.clone()[1_usize].clone()));
                         let mut m = re_captures("^(.+?)\\s*-\\s*1$", &hi.clone());
                         if !m.clone().is_empty() {
                             return Ok((
                                 (("range(".to_string()
-                                    + &(trim_space(&(m.clone()[(1) as usize].clone()))))
+                                    + &(trim_space(&(m.clone()[1_usize].clone()))))
                                     + ")"),
                                 true,
                             ));
@@ -3596,19 +3659,19 @@ impl RevCtx {
                     }
                     if ((args.clone().len() as i64) == 1) {
                         return Ok((
-                            (("range(".to_string() + &(args.clone()[(0) as usize].clone())) + ")"),
+                            (("range(".to_string() + &(args.clone()[0_usize].clone())) + ")"),
                             true,
                         ));
                     }
                 }
                 "Some" => {
                     if ((args.clone().len() as i64) == 1) {
-                        return Ok((args.clone()[(0) as usize].clone(), true));
+                        return Ok((args.clone()[0_usize].clone(), true));
                     }
                 }
                 "String::from" => {
                     if ((args.clone().len() as i64) == 1) {
-                        return Ok((args.clone()[(0) as usize].clone(), true));
+                        return Ok((args.clone()[0_usize].clone(), true));
                     }
                 }
                 "String::new" => {
@@ -3636,7 +3699,7 @@ impl RevCtx {
 fn unwrap_str_call(mut s: String) -> String {
     s = trim_space(&s.clone());
     s = trim_prefix(&s.clone(), "&");
-    if ((&s.clone()).starts_with("str(")
+    if (s.clone().starts_with("str(")
         && (matching_close(&s.clone(), 3) == ((s.clone().len() as i64) - 1)))
     {
         return slice_str(&s.clone(), 4, ((s.clone().len() as i64) - 1));
@@ -3682,7 +3745,7 @@ fn split_top_word(s: &str, word: &str) -> Vec<String> {
                 }
                 _ => {
                     if ((depth == 0)
-                        && (&(slice_from(s, i))).starts_with(&((" ".to_string() + word) + " ")))
+                        && (slice_from(s, i)).starts_with(&((" ".to_string() + word) + " ")))
                     {
                         return vec![
                             trim_space(&(slice_to(s, i))),
@@ -3711,9 +3774,9 @@ impl RevCtx {
         if ((args.len() as i64) < 2) {
             return Err(self.errf("メソッドディスパッチ呼び出しが不正です".to_string()));
         }
-        let mut obj = unwrap_outer(trim_space(&(args[(0) as usize].clone())));
+        let mut obj = unwrap_outer(trim_space(&(args[0_usize].clone())));
         obj = trim_suffix(&obj.clone(), ".clone()");
-        let mut method_arg = trim_space(&(args[(1) as usize].clone()));
+        let mut method_arg = trim_space(&(args[1_usize].clone()));
         method_arg = trim_suffix(&method_arg.clone(), ".to_string()");
         method_arg = unwrap_str_call(method_arg.clone());
         let (mut method, mut err) = split_result(go_unquote(&method_arg.clone()));
@@ -3722,14 +3785,19 @@ impl RevCtx {
                 self.errf("メソッド名が文字列リテラルでないディスパッチは未対応です".to_string())
             );
         }
-        let mut rest = args[2 as usize..].to_vec();
-        if self.lang=="c" && !rest.is_empty() && re_match(r"^\d+$", rest[0].trim()) {
-            rest=rest[1..].to_vec();
-        } else if rest.len()==1 {
-            let a=rest[0].trim().to_string();
-            if (a.starts_with('{')&&a.ends_with('}')) || (a.starts_with('[')&&a.ends_with(']')) {
-                let inner=a[1..a.len()-1].trim().to_string();
-                rest=if inner.is_empty() { Vec::new() } else { split_top(&inner,b',') };
+        let mut rest = args[2_usize..].to_vec();
+        if self.lang == "c" && !rest.is_empty() && re_match(r"^\d+$", rest[0].trim()) {
+            rest = rest[1..].to_vec();
+        } else if rest.len() == 1 {
+            let a = rest[0].trim().to_string();
+            if (a.starts_with('{') && a.ends_with('}')) || (a.starts_with('[') && a.ends_with(']'))
+            {
+                let inner = a[1..a.len() - 1].trim().to_string();
+                rest = if inner.is_empty() {
+                    Vec::new()
+                } else {
+                    split_top(&inner, b',')
+                };
             }
         }
         // 💡 クラスを特定する: コンストラクタ呼び出し / 変数のクラス / 一意なメソッド
@@ -3738,7 +3806,7 @@ impl RevCtx {
         if !m.clone().is_empty() {
             fn_name = self
                 .dispatch
-                .get(&((m.clone()[(1) as usize].clone() + ".") + &method.clone()))
+                .get(&((m.clone()[1_usize].clone() + ".") + &method.clone()))
                 .cloned()
                 .unwrap_or_default();
         }
@@ -3755,15 +3823,23 @@ impl RevCtx {
                     .unwrap_or_default();
             }
         }
-        if fn_name.is_empty() && (obj=="_this"||obj=="this"||obj=="__uniObj") {
-            if let Some(scope)=self.fn_scopes.last() {
+        if fn_name.is_empty() && (obj == "_this" || obj == "this" || obj == "__uniObj") {
+            if let Some(scope) = self.fn_scopes.last() {
                 if !scope.class_name.is_empty() {
-                    fn_name=self.dispatch.get(&format!("{}.{}",scope.class_name,method)).cloned().unwrap_or_default();
+                    fn_name = self
+                        .dispatch
+                        .get(&format!("{}.{}", scope.class_name, method))
+                        .cloned()
+                        .unwrap_or_default();
                 }
             }
             if fn_name.is_empty() {
-                if let Some(cls)=self.class_stack.last() {
-                    fn_name=self.dispatch.get(&format!("{}.{}",cls.name,method)).cloned().unwrap_or_default();
+                if let Some(cls) = self.class_stack.last() {
+                    fn_name = self
+                        .dispatch
+                        .get(&format!("{}.{}", cls.name, method))
+                        .cloned()
+                        .unwrap_or_default();
                 }
             }
         }
@@ -3774,15 +3850,28 @@ impl RevCtx {
                 .cloned()
                 .unwrap_or_default();
             if ((cands.clone().len() as i64) == 1) {
-                fn_name = cands.clone()[(0) as usize].clone();
+                fn_name = cands.clone()[0_usize].clone();
             }
         }
         if (fn_name.clone() == "") {
-            if obj=="__uniObj" {
-                return Ok((format!("{}.{}({})",obj,method,rest.join(", ")),true));
+            if obj == "__uniObj" {
+                return Ok((format!("{}.{}({})", obj, method, rest.join(", ")), true));
             }
-            if self.dispatch_by_method.get(&method).map(|v|v.is_empty()).unwrap_or(true) {
-                return Ok((format!("uniCallMember({}, {:?}, [{}])",obj,method,rest.join(", ")),true));
+            if self
+                .dispatch_by_method
+                .get(&method)
+                .map(|v| v.is_empty())
+                .unwrap_or(true)
+            {
+                return Ok((
+                    format!(
+                        "uniCallMember({}, {:?}, [{}])",
+                        obj,
+                        method,
+                        rest.join(", ")
+                    ),
+                    true,
+                ));
             }
             return Err(self.errf(format!(
                 "メソッド {} のクラスを特定できないため逆変換できません",
@@ -3815,7 +3904,7 @@ impl RevCtx {
             return Ok(Vec::new());
         }
         let mut out: Vec<String> = Vec::new();
-        'lp85: for (_, p) in split_top(&s.clone(), b',').into_iter().enumerate() {
+        'lp85: for p in split_top(&s.clone(), b',').into_iter() {
             let mut p = p;
             p = trim_space(&p.clone());
             if (p.clone() == "") {
@@ -3855,11 +3944,10 @@ impl RevCtx {
             match self.lang.as_str() {
                 "typescript" => {
                     // 💡 name: Type / name?: Type
-                    if (&p.clone()).starts_with("...") {
+                    if p.clone().starts_with("...") {
                         return Err(self.errf(format!("可変長引数は未対応です: {}", orig.clone())));
                     }
-                    let mut name =
-                        trim_space(&(split_n_str(&p.clone(), ":", 2)[(0) as usize].clone()));
+                    let mut name = trim_space(&(split_n_str(&p.clone(), ":", 2)[0_usize].clone()));
                     name = trim_suffix(&name.clone(), "?");
                     name = trim_prefix(&name.clone(), "public ");
                     name = trim_prefix(&name.clone(), "private ");
@@ -3875,20 +3963,19 @@ impl RevCtx {
                     if m.clone().is_empty() {
                         return Err(self.errf(format!("引数が未対応です: {}", orig.clone())));
                     }
-                    if ((&p.clone()).contains("&$") || (&p.clone()).contains("...$")) {
+                    if (p.clone().contains("&$") || p.clone().contains("...$")) {
                         return Err(
                             self.errf(format!("参照・可変長引数は未対応です: {}", orig.clone()))
                         );
                     }
-                    return Ok(m.clone()[(1) as usize].clone());
+                    return Ok(m.clone()[1_usize].clone());
                 }
                 "rust" => {
                     if matches!(p.as_str(), "self" | "&self" | "&mut self" | "mut self") {
                         // 💡 impl メソッドの self は UniLang の this に対応し引数から除く
                         return Ok(String::new());
                     }
-                    let mut name =
-                        trim_space(&(split_n_str(&p.clone(), ":", 2)[(0) as usize].clone()));
+                    let mut name = trim_space(&(split_n_str(&p.clone(), ":", 2)[0_usize].clone()));
                     name = trim_prefix(&name.clone(), "mut ");
                     if (!re_match(IDENT_RE, &name.clone())) {
                         return Err(self.errf(format!("引数が未対応です: {}", orig.clone())));
@@ -3896,11 +3983,10 @@ impl RevCtx {
                     return Ok(name.clone());
                 }
                 "kotlin" => {
-                    if (&p.clone()).starts_with("vararg ") {
+                    if p.clone().starts_with("vararg ") {
                         return Err(self.errf(format!("可変長引数は未対応です: {}", orig.clone())));
                     }
-                    let mut name =
-                        trim_space(&(split_n_str(&p.clone(), ":", 2)[(0) as usize].clone()));
+                    let mut name = trim_space(&(split_n_str(&p.clone(), ":", 2)[0_usize].clone()));
                     name = trim_prefix(&name.clone(), "val ");
                     name = trim_prefix(&name.clone(), "var ");
                     if (!re_match(IDENT_RE, &name.clone())) {
@@ -3910,15 +3996,14 @@ impl RevCtx {
                 }
                 "swift" => {
                     // 💡 label name: Type / _ name: Type / name: Type
-                    let mut head =
-                        trim_space(&(split_n_str(&p.clone(), ":", 2)[(0) as usize].clone()));
+                    let mut head = trim_space(&(split_n_str(&p.clone(), ":", 2)[0_usize].clone()));
                     let mut fields = fields_str(&head.clone());
                     if ((fields.clone().len() as i64) == 0) {
                         return Err(self.errf(format!("引数が未対応です: {}", orig.clone())));
                     }
                     let mut name =
                         fields.clone()[((fields.clone().len() as i64) - 1) as usize].clone();
-                    if ((&p.clone()).contains("...") || (&p.clone()).contains("inout")) {
+                    if (p.clone().contains("...") || p.clone().contains("inout")) {
                         return Err(
                             self.errf(format!("可変長・inout 引数は未対応です: {}", orig.clone()))
                         );
@@ -3930,10 +4015,10 @@ impl RevCtx {
                 }
                 _ => {
                     // 💡 Java/C#/C/C++: Type name 形式
-                    if ((&p.clone()).contains("...") && (!self.generated)) {
+                    if (p.clone().contains("...") && (!self.generated)) {
                         return Err(self.errf(format!("可変長引数は未対応です: {}", orig.clone())));
                     }
-                    if (&p.clone()).contains("*") {
+                    if p.clone().contains("*") {
                         return Err(
                             self.errf(format!("ポインタ引数は未対応です: {}", orig.clone()))
                         );
@@ -3942,7 +4027,7 @@ impl RevCtx {
                     let mut fields = fields_str(&p.clone());
                     // 💡 修飾子を取り除く
                     let mut kept: Vec<String> = Vec::new();
-                    'lp87: for (_, f) in fields.clone().into_iter().enumerate() {
+                    'lp87: for f in fields.clone().into_iter() {
                         let mut f = f;
                         'sw88: {
                             match f.as_str() {
@@ -4048,7 +4133,7 @@ impl RevCtx {
         let mut m = re_captures("^([A-Z]\\w*)\\s*\\(", &rhs.clone());
         if !m.clone().is_empty() {
             self.var_class
-                .insert(name.to_string(), m.clone()[(1) as usize].clone());
+                .insert(name.to_string(), m.clone()[1_usize].clone());
         }
     }
 }
@@ -4064,7 +4149,7 @@ impl RevCtx {
 )]
 fn detect_generated(lang: &str, src: &str) -> bool {
     let mut markers = generated_markers(lang);
-    'lp92: for (_, m) in markers.clone().into_iter().enumerate() {
+    'lp92: for m in markers.clone().into_iter() {
         let mut m = m;
         if (src).contains(&m.clone()) {
             return true;
@@ -4114,20 +4199,20 @@ impl RevCtx {
         unused_assignments
     )]
     fn prescan_dispatch(&mut self, lines: &[String]) {
-        'lp94: for (_, line) in lines.iter().cloned().enumerate() {
+        'lp94: for line in lines.iter().cloned() {
             let mut line = line;
-            'lp95: for (_, re) in vec![DISPATCH_RE, DISPATCH_C_RE].into_iter().enumerate() {
+            'lp95: for re in vec![DISPATCH_RE, DISPATCH_C_RE].into_iter() {
                 let mut re = re;
-                let mut m = re_captures(&re, &line.clone());
+                let mut m = re_captures(re, &line.clone());
                 if !m.clone().is_empty() {
-                    let mut key = ((m.clone()[(1) as usize].clone() + ".")
-                        + &(m.clone()[(2) as usize].clone()));
+                    let mut key =
+                        ((m.clone()[1_usize].clone() + ".") + &(m.clone()[2_usize].clone()));
                     self.dispatch
-                        .insert(key.clone(), m.clone()[(3) as usize].clone());
+                        .insert(key.clone(), m.clone()[3_usize].clone());
                     self.dispatch_by_method
-                        .entry(m.clone()[(2) as usize].clone())
+                        .entry(m.clone()[2_usize].clone())
                         .or_default()
-                        .push(m.clone()[(3) as usize].clone());
+                        .push(m.clone()[3_usize].clone());
                 }
             }
         }
@@ -4171,7 +4256,7 @@ impl RevCtx {
             'lp98: for (i, t) in trimmed.clone().into_iter().enumerate() {
                 let i = i as i64;
                 let mut t = t;
-                if (re_match(&re, &t.clone()) && (&t.clone()).contains("{")) {
+                if (re_match(re, &t.clone()) && t.clone().contains("{")) {
                     main_idx = i;
                     break 'lp98;
                 }
@@ -4271,7 +4356,7 @@ impl RevCtx {
                     if !((x <= end) && (x < (lines.len() as i64))) {
                         break;
                     }
-                    if (&(lines[(x) as usize].clone())).contains("未捕捉の例外") {
+                    if (lines[(x) as usize].clone()).contains("未捕捉の例外") {
                         uncaught = true;
                     }
                     x += 1;
@@ -4287,7 +4372,7 @@ impl RevCtx {
                         break;
                     }
                     if ((depth_before.clone()[(x) as usize] == 1)
-                        && (&(trimmed.clone()[(x) as usize].clone())).starts_with("} catch"))
+                        && (trimmed.clone()[(x) as usize].clone()).starts_with("} catch"))
                     {
                         let mut y = x;
                         'lp105: loop {
@@ -4342,8 +4427,7 @@ impl RevCtx {
                 let mut ok = false;
                 while j < end && trimmed[j as usize].starts_with("defer func() {") {
                     let dend = block_end(lines, j);
-                    let seg: Vec<String> =
-                        lines[(j + 1) as usize..dend as usize].to_vec();
+                    let seg: Vec<String> = lines[(j + 1) as usize..dend as usize].to_vec();
                     if seg.join("\n").contains("recover()") {
                         let mut c: Vec<String> = Vec::new();
                         for l in &seg {
@@ -4393,8 +4477,7 @@ impl RevCtx {
             {
                 let end = block_end(lines, i);
                 let dend = block_end(lines, i + 1);
-                let fin: Vec<String> =
-                    lines[(i + 2) as usize..dend as usize].to_vec();
+                let fin: Vec<String> = lines[(i + 2) as usize..dend as usize].to_vec();
                 let inner = dend + 1;
                 if inner < end && trimmed[inner as usize] == "do {" {
                     let iend = block_end(lines, inner);
@@ -4465,38 +4548,46 @@ impl RevCtx {
                 }
             }
             // 💡 Rust: catch_unwind 形式
-            if ((self.lang.clone() == "rust") && (&t.clone()).contains("catch_unwind")) {
+            if ((self.lang.clone() == "rust") && t.clone().contains("catch_unwind")) {
                 rewrite.insert(i, "try {".to_string());
                 let end = block_end(lines, i);
                 let mut catch_var = "_e".to_string();
                 // 💡 外側の深さだけを見て、入れ子 try の catch 変数で上書きしない
-                let mut depth_before: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+                let mut depth_before: std::collections::HashMap<i64, i64> =
+                    std::collections::HashMap::new();
                 let mut depth = 0i64;
                 for j in i..=end {
-                    if j >= lines.len() as i64 { break; }
+                    if j >= lines.len() as i64 {
+                        break;
+                    }
                     depth_before.insert(j, depth);
                     depth += brace_delta(&lines[j as usize]);
                 }
                 for j in i + 1..=end {
-                    if j >= lines.len() as i64 { break; }
+                    if j >= lines.len() as i64 {
+                        break;
+                    }
                     if depth_before.get(&j).copied().unwrap_or(0) == 1
                         && trimmed[j as usize].starts_with("Err(_ex) =>")
                     {
-                        for k in j + 1..=end {
-                            if k >= lines.len() as i64 { break; }
+                        let k = j + 1;
+                        if k <= end && k < lines.len() as i64 {
                             let m = re_captures(r"let\s+mut\s+(\w+)\s*:", &trimmed[k as usize]);
                             if !m.is_empty() && trimmed[k as usize].contains("_ex") {
                                 catch_var = m[1].clone();
                                 self.skip_lines.insert(k, true);
                             }
-                            break;
                         }
                         break;
                     }
                 }
                 for j in i + 1..=end {
-                    if j >= lines.len() as i64 { break; }
-                    if depth_before.get(&j).copied().unwrap_or(0) != 1 { continue; }
+                    if j >= lines.len() as i64 {
+                        break;
+                    }
+                    if depth_before.get(&j).copied().unwrap_or(0) != 1 {
+                        continue;
+                    }
                     if trimmed[j as usize].starts_with("}))") {
                         rewrite.insert(j, format!("}} catch {} {{", catch_var));
                     }
@@ -4511,15 +4602,15 @@ impl RevCtx {
                 continue 'lp107;
             }
             // 💡 C: setjmp 形式
-            if ((self.lang.clone() == "c") && (&t.clone()).starts_with("uniJmpTop++")) {
+            if ((self.lang.clone() == "c") && t.clone().starts_with("uniJmpTop++")) {
                 self.skip_lines.insert(i, true);
                 continue 'lp107;
             }
-            if ((self.lang.clone() == "c") && (&t.clone()).contains("setjmp(")) {
+            if ((self.lang.clone() == "c") && t.clone().contains("setjmp(")) {
                 rewrite.insert(i, "try {".to_string());
                 continue 'lp107;
             }
-            if ((self.lang.clone() == "c") && (&t.clone()).starts_with("uniJmpTop--")) {
+            if ((self.lang.clone() == "c") && t.clone().starts_with("uniJmpTop--")) {
                 self.skip_lines.insert(i, true);
                 continue 'lp107;
             }
@@ -4534,7 +4625,7 @@ impl RevCtx {
                     if !m.clone().is_empty() {
                         rewrite.insert(
                             i,
-                            (("} catch ".to_string() + &(m.clone()[(1) as usize].clone())) + " {"),
+                            (("} catch ".to_string() + &(m.clone()[1_usize].clone())) + " {"),
                         );
                         self.skip_lines.insert(n, true);
                         continue 'lp107;
@@ -4542,8 +4633,7 @@ impl RevCtx {
                 }
             }
             // 💡 Swift: do / catch let _ex as UniThrow 形式
-            if (((self.lang.clone() == "swift")
-                && (&t.clone()).contains("catch let _ex as UniThrow"))
+            if (((self.lang.clone() == "swift") && t.clone().contains("catch let _ex as UniThrow"))
                 && (!self.skip_lines.get(&(i)).copied().unwrap_or(false)))
             {
                 let mut catch_var = "_e".to_string();
@@ -4554,11 +4644,11 @@ impl RevCtx {
                         &(trimmed.clone()[(n) as usize].clone()),
                     );
                     if !m.clone().is_empty() {
-                        catch_var = m.clone()[(1) as usize].clone();
+                        catch_var = m.clone()[1_usize].clone();
                         self.skip_lines.insert(n, true);
                     }
                 }
-                if (&t.clone()).starts_with("}") {
+                if t.clone().starts_with("}") {
                     rewrite.insert(i, (("} catch ".to_string() + &catch_var.clone()) + " {"));
                 } else {
                     rewrite.insert(i, (("catch ".to_string() + &catch_var.clone()) + " {"));
@@ -4606,26 +4696,25 @@ impl RevCtx {
                 continue 'lp107;
             }
             // 💡 Java/C#/Kotlin/C++/PHP: catch (... _ex) + 次行のメッセージ取り出し
-            if ((&t.clone()).contains("catch") && (&t.clone()).contains("_ex")) {
+            if (t.clone().contains("catch") && t.clone().contains("_ex")) {
                 let mut n = next_meaningful(&trimmed, i);
                 if (n >= 0) {
                     let mut patterns: Vec<String> = vec!["^(?:Object|object|var|V|String|string)\\s+(\\w+)\\s*=\\s*_ex\\d*\\.(?:getMessage\\(\\)|Message|message);?$".to_string(), "^var\\s+(\\w+)\\s*:\\s*Any\\?\\s*=\\s*_ex\\d*\\.message;?$".to_string(), "^V\\s+(\\w+)\\s*=\\s*_ex\\d*;?$".to_string(), "^\\$(\\w+)\\s*=\\s*\\$_ex->getMessage\\(\\);?$".to_string()];
-                    'lp113: for (_, re) in patterns.clone().into_iter().enumerate() {
+                    'lp113: for re in patterns.clone().into_iter() {
                         let mut re = re;
                         let mut m =
                             re_captures(&re.clone(), &(trimmed.clone()[(n) as usize].clone()));
                         if !m.clone().is_empty() {
-                            if (&t.clone()).starts_with("}") {
+                            if t.clone().starts_with("}") {
                                 rewrite.insert(
                                     i,
-                                    (("} catch ".to_string() + &(m.clone()[(1) as usize].clone()))
+                                    (("} catch ".to_string() + &(m.clone()[1_usize].clone()))
                                         + " {"),
                                 );
                             } else {
                                 rewrite.insert(
                                     i,
-                                    (("catch ".to_string() + &(m.clone()[(1) as usize].clone()))
-                                        + " {"),
+                                    (("catch ".to_string() + &(m.clone()[1_usize].clone())) + " {"),
                                 );
                             }
                             self.skip_lines.insert(n, true);
@@ -4664,18 +4753,18 @@ impl RevCtx {
             let mut t = t;
             // 💡 Kotlin/Swift/C++: for (_itemN in ...) { var x = _itemN
             let mut m = re_captures("_item(\\d+)", &t.clone());
-            if (!m.clone().is_empty() && (&t.clone()).starts_with("for")) {
+            if (!m.clone().is_empty() && t.clone().starts_with("for")) {
                 let mut n = next_meaningful(&trimmed, i);
                 if (n >= 0) {
-                    let mut decl_re = (("^(?:var|let|val|V|auto|Object|object)\\s+(\\w+)(?:\\s*:[^=]+)?\\s*=\\s*_item".to_string() + &(m.clone()[(1) as usize].clone())) + ";?$");
+                    let mut decl_re = (("^(?:var|let|val|V|auto|Object|object)\\s+(\\w+)(?:\\s*:[^=]+)?\\s*=\\s*_item".to_string() + &(m.clone()[1_usize].clone())) + ";?$");
                     let mut dm = re_captures(&decl_re, &(trimmed.clone()[(n) as usize].clone()));
                     if !dm.clone().is_empty() {
                         rewrite.insert(
                             i,
                             replace_n_str(
                                 &t.clone(),
-                                &("_item".to_string() + &(m.clone()[(1) as usize].clone())),
-                                &(dm.clone()[(1) as usize].clone()),
+                                &("_item".to_string() + &(m.clone()[1_usize].clone())),
+                                &(dm.clone()[1_usize].clone()),
                                 1,
                             ),
                         );
@@ -4690,9 +4779,8 @@ impl RevCtx {
                 if !m.clone().is_empty() {
                     let mut n1 = next_meaningful(&trimmed, i);
                     if ((n1 < 0)
-                        || (!(&(trimmed.clone()[(n1) as usize].clone())).contains(
-                            &(("uniListLen(".to_string() + &(m.clone()[(1) as usize].clone()))
-                                + ")"),
+                        || (!(trimmed.clone()[(n1) as usize].clone()).contains(
+                            &(("uniListLen(".to_string() + &(m.clone()[1_usize].clone())) + ")"),
                         )))
                     {
                         continue 'lp115;
@@ -4703,7 +4791,7 @@ impl RevCtx {
                     }
                     let mut dm = re_captures(
                         &(("^V\\s+(\\w+)\\s*=\\s*uniIndexNum\\(".to_string()
-                            + &(m.clone()[(1) as usize].clone()))
+                            + &(m.clone()[1_usize].clone()))
                             + ","),
                         &(trimmed.clone()[(n2) as usize].clone()),
                     );
@@ -4712,8 +4800,8 @@ impl RevCtx {
                     }
                     rewrite.insert(
                         i,
-                        (((("for (".to_string() + &(dm.clone()[(1) as usize].clone())) + " in ")
-                            + &(trim_space(&(m.clone()[(2) as usize].clone()))))
+                        (((("for (".to_string() + &(dm.clone()[1_usize].clone())) + " in ")
+                            + &(trim_space(&(m.clone()[2_usize].clone()))))
                             + ") {"),
                     );
                     self.skip_lines.insert(n1, true);
@@ -4731,90 +4819,157 @@ impl RevCtx {
 // 💡 braceToUni は TypeScript/PHP/Rust/Java/C#/Kotlin/Swift/C/C++ の部分集合を変換する
 // 💡 brace_preprocess は async 外枠・静的フィールド形式を通常形へ寄せる
 impl RevCtx {
-    fn prescan_static_inits(&mut self, lines:&[String]) {
-        let mut decl_null: HashMap<String,bool>=HashMap::new();
-        let mut class_field_null: HashMap<String,bool>=HashMap::new();
-        let literal=r#"^(-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|true|false|null|nil|None|\[.*\]|\{.*\}|V::Num\(-?[\d.]+\)|vnum\(-?[\d.]+\))$"#;
-        let mut depth=0i64; let mut cur_class=String::new(); let mut class_depth=-1i64;
-        for (i,raw) in lines.iter().enumerate() {
-            let t=strip_line_comment(raw, vec!["//".to_string()]).trim().to_string();
-            if t.is_empty() { continue; }
-            let m=re_captures(r"^(?:public\s+|private\s+|internal\s+|final\s+|open\s+|abstract\s+|sealed\s+|data\s+)*(?:class|struct|interface|trait)\s+(\w+)",&t);
-            if !m.is_empty() && t.contains('{') { cur_class=m[1].clone(); class_depth=depth; }
-            let m1=re_captures(r"^thread_local!\s*\{\s*static\s+UNI_STATIC_(\w+)\s*:",&t);
-            let m2=re_captures(r"^(?:var|let|val)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(null|nil|None))?;?$",&t);
-            let m3=if self.lang=="typescript" { re_captures(r"^(?:public\s+|private\s+|protected\s+|readonly\s+)*static\s+(\w+)[?!]?(?:\s*:\s*[^=]+)?(?:\s*=\s*(null|nil|undefined))?;?$",&t) } else { Vec::new() };
-            let m4=re_captures(r"^(?:public\s+|private\s+|protected\s+|internal\s+)*(?:static\s+)(?:[\w:<>\[\], ?*&]+\s+)?\$?(\w+)\s*(?:=\s*(null|nil))?;?$",&t);
-            let m5=re_captures(r"^V\s+(\w+)\s*;$",&t);
-            let m6=re_captures(r"^(?:public\s+|private\s+|protected\s+|internal\s+|final\s+|const\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s+(\w+)\s*(?:=\s*(null|nil))?;?$",&t);
-            if !m1.is_empty() {
-                decl_null.insert(m1[1].clone(),true);
-            } else if !m2.is_empty() {
-                if !t.contains('=') || (m2.len()>2 && !m2[2].is_empty()) { decl_null.insert(m2[1].clone(),true); }
-            } else if !m3.is_empty() {
-                let name=m3[1].clone();
-                if !cur_class.is_empty() {
-                    class_field_null.insert(format!("{}.{}",cur_class,name),true);
-                    decl_null.insert(format!("{}_{}",cur_class,name),true);
-                }
-                decl_null.insert(name,true);
-            } else if !m4.is_empty() && !t.contains('(') {
-                let name=m4[1].clone();
-                if !cur_class.is_empty() {
-                    class_field_null.insert(format!("{}.{}",cur_class,name),true);
-                    decl_null.insert(format!("{}_{}",cur_class,name),true);
-                    if self.lang=="php" { self.static_fields.insert(format!("{}_{}",cur_class,name),format!("{}.{}",cur_class,name)); }
-                }
-                decl_null.insert(name,true);
-            } else if !m5.is_empty() {
-                decl_null.insert(m5[1].clone(),true);
-            } else if !m6.is_empty() && !t.contains('(') {
-                if !t.contains('=') || (m6.len()>2 && !m6[2].is_empty()) { decl_null.insert(m6[1].clone(),true); }
+    fn prescan_static_inits(&mut self, lines: &[String]) {
+        let mut decl_null: HashMap<String, bool> = HashMap::new();
+        let mut class_field_null: HashMap<String, bool> = HashMap::new();
+        let literal = r#"^(-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|true|false|null|nil|None|\[.*\]|\{.*\}|V::Num\(-?[\d.]+\)|vnum\(-?[\d.]+\))$"#;
+        let mut depth = 0i64;
+        let mut cur_class = String::new();
+        let mut class_depth = -1i64;
+        for (i, raw) in lines.iter().enumerate() {
+            let t = strip_line_comment(raw, vec!["//".to_string()])
+                .trim()
+                .to_string();
+            if t.is_empty() {
+                continue;
             }
-            if depth<=1 {
-                let ma=re_captures(r"^([A-Z]\w*)\.(\w+)\s*=\s*(.+?);?$",&t);
+            let m = re_captures(
+                r"^(?:public\s+|private\s+|internal\s+|final\s+|open\s+|abstract\s+|sealed\s+|data\s+)*(?:class|struct|interface|trait)\s+(\w+)",
+                &t,
+            );
+            if !m.is_empty() && t.contains('{') {
+                cur_class = m[1].clone();
+                class_depth = depth;
+            }
+            let m1 = re_captures(r"^thread_local!\s*\{\s*static\s+UNI_STATIC_(\w+)\s*:", &t);
+            let m2 = re_captures(
+                r"^(?:var|let|val)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(null|nil|None))?;?$",
+                &t,
+            );
+            let m3 = if self.lang == "typescript" {
+                re_captures(
+                    r"^(?:public\s+|private\s+|protected\s+|readonly\s+)*static\s+(\w+)[?!]?(?:\s*:\s*[^=]+)?(?:\s*=\s*(null|nil|undefined))?;?$",
+                    &t,
+                )
+            } else {
+                Vec::new()
+            };
+            let m4 = re_captures(
+                r"^(?:public\s+|private\s+|protected\s+|internal\s+)*(?:static\s+)(?:[\w:<>\[\], ?*&]+\s+)?\$?(\w+)\s*(?:=\s*(null|nil))?;?$",
+                &t,
+            );
+            let m5 = re_captures(r"^V\s+(\w+)\s*;$", &t);
+            let m6 = re_captures(
+                r"^(?:public\s+|private\s+|protected\s+|internal\s+|final\s+|const\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s+(\w+)\s*(?:=\s*(null|nil))?;?$",
+                &t,
+            );
+            if !m1.is_empty() {
+                decl_null.insert(m1[1].clone(), true);
+            } else if !m2.is_empty() {
+                if !t.contains('=') || (m2.len() > 2 && !m2[2].is_empty()) {
+                    decl_null.insert(m2[1].clone(), true);
+                }
+            } else if !m3.is_empty() {
+                let name = m3[1].clone();
+                if !cur_class.is_empty() {
+                    class_field_null.insert(format!("{}.{}", cur_class, name), true);
+                    decl_null.insert(format!("{}_{}", cur_class, name), true);
+                }
+                decl_null.insert(name, true);
+            } else if !m4.is_empty() && !t.contains('(') {
+                let name = m4[1].clone();
+                if !cur_class.is_empty() {
+                    class_field_null.insert(format!("{}.{}", cur_class, name), true);
+                    decl_null.insert(format!("{}_{}", cur_class, name), true);
+                    if self.lang == "php" {
+                        self.static_fields.insert(
+                            format!("{}_{}", cur_class, name),
+                            format!("{}.{}", cur_class, name),
+                        );
+                    }
+                }
+                decl_null.insert(name, true);
+            } else if !m5.is_empty() {
+                decl_null.insert(m5[1].clone(), true);
+            } else if !m6.is_empty()
+                && !t.contains('(')
+                && (!t.contains('=') || (m6.len() > 2 && !m6[2].is_empty()))
+            {
+                decl_null.insert(m6[1].clone(), true);
+            }
+            if depth <= 1 {
+                let ma = re_captures(r"^([A-Z]\w*)\.(\w+)\s*=\s*(.+?);?$", &t);
                 if !ma.is_empty() {
-                    let key=format!("{}.{}",ma[1],ma[2]);
-                    if class_field_null.get(&key).copied().unwrap_or(false) && !self.static_inits.contains_key(&key) && re_match(literal,ma[3].trim()) {
-                        self.static_inits.insert(key,ma[3].trim().to_string());
-                        self.static_init_skip.insert(i as i64,true);
+                    let key = format!("{}.{}", ma[1], ma[2]);
+                    if class_field_null.get(&key).copied().unwrap_or(false)
+                        && !self.static_inits.contains_key(&key)
+                        && re_match(literal, ma[3].trim())
+                    {
+                        self.static_inits.insert(key, ma[3].trim().to_string());
+                        self.static_init_skip.insert(i as i64, true);
                     }
                 } else {
-                    let mb=re_captures(r"^(\w+)\s*=\s*(.+?);?$",&t);
-                    if !mb.is_empty() && decl_null.get(&mb[1]).copied().unwrap_or(false) && !self.static_inits.contains_key(&mb[1]) && re_match(literal,mb[2].trim()) {
-                        self.static_inits.insert(mb[1].clone(),mb[2].trim().to_string());
-                        self.static_init_skip.insert(i as i64,true);
+                    let mb = re_captures(r"^(\w+)\s*=\s*(.+?);?$", &t);
+                    if !mb.is_empty()
+                        && decl_null.get(&mb[1]).copied().unwrap_or(false)
+                        && !self.static_inits.contains_key(&mb[1])
+                        && re_match(literal, mb[2].trim())
+                    {
+                        self.static_inits
+                            .insert(mb[1].clone(), mb[2].trim().to_string());
+                        self.static_init_skip.insert(i as i64, true);
                     }
                 }
             }
-            depth+=brace_delta(&t);
-            if !cur_class.is_empty() && depth<=class_depth { cur_class=String::new(); class_depth=-1; }
+            depth += brace_delta(&t);
+            if !cur_class.is_empty() && depth <= class_depth {
+                cur_class = String::new();
+                class_depth = -1;
+            }
         }
     }
-    fn is_import_line(&self, content:&str)->bool { re_match(r"^(import|using|use|package)\s+",content) }
-    fn check_import_line(&self, content:&str)->Result<(),String>{
-        if !self.is_import_line(content) { return Ok(()); }
+    fn is_import_line(&self, content: &str) -> bool {
+        re_match(r"^(import|using|use|package)\s+", content)
+    }
+    fn check_import_line(&self, content: &str) -> Result<(), String> {
+        if !self.is_import_line(content) {
+            return Ok(());
+        }
         match self.lang.as_str() {
             "typescript" => {
-                if content.starts_with("import type ") { return Ok(()); }
-                Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がありません）",content)))
+                if content.starts_with("import type ") {
+                    return Ok(());
+                }
+                Err(self.errf(format!(
+                    "{} は未対応です（UniLangにモジュール機構がありません）",
+                    content
+                )))
             }
-            "php" => Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がありません）",content))),
-            "rust" => Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がなく、対応する組み込みもありません）",content))),
+            "php" => Err(self.errf(format!(
+                "{} は未対応です（UniLangにモジュール機構がありません）",
+                content
+            ))),
+            "rust" => Err(self.errf(format!(
+                "{} は未対応です（UniLangにモジュール機構がなく、対応する組み込みもありません）",
+                content
+            ))),
             "kotlin" => {
-                let m=re_captures(r"^import\s+[\w.]+\.(\w+)$",content);
+                let m = re_captures(r"^import\s+[\w.]+\.(\w+)$", content);
                 if !m.is_empty() {
-                    let rest=self.src.replacen(content,"",1);
-                    if re_match(&format!(r"\b{}\b",regex::escape(&m[1])),&rest) {
+                    let rest = self.src.replacen(content, "", 1);
+                    if re_match(&format!(r"\b{}\b", regex::escape(&m[1])), &rest) {
                         return Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がなく、{} に対応する組み込みもありません）",content,m[1])));
                     }
                 }
                 if content.ends_with(".*") {
-                    return Err(self.errf(format!("{} は未対応です（UniLangにモジュール機構がありません）",content)));
+                    return Err(self.errf(format!(
+                        "{} は未対応です（UniLangにモジュール機構がありません）",
+                        content
+                    )));
                 }
                 Ok(())
             }
-            _ => Ok(())
+            _ => Ok(()),
         }
     }
 }
@@ -4828,7 +4983,9 @@ fn brace_preprocess(lang: &str, src: &str) -> String {
         while i < lines.len() {
             if i + 1 < lines.len()
                 && lines[i].contains("function ")
-                && lines[i + 1].trim().starts_with("return new UniTask(function() use (")
+                && lines[i + 1]
+                    .trim()
+                    .starts_with("return new UniTask(function() use (")
             {
                 out.push(format!("async {}", lines[i].trim()));
                 i += 1;
@@ -4871,7 +5028,10 @@ fn brace_preprocess(lang: &str, src: &str) -> String {
             let m = re_captures(r"^fn\s+(\w+)\((.*)\)\s*->\s*V\s*\{$", &t);
             if !m.is_empty()
                 && i + 2 < lines.len()
-                && lines[i + 1].contains(&format!("uni_make_task(Box::new(move || {}__uni_impl(", m[1]))
+                && lines[i + 1].contains(&format!(
+                    "uni_make_task(Box::new(move || {}__uni_impl(",
+                    m[1]
+                ))
             {
                 i += 3;
                 continue;
@@ -4996,7 +5156,9 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
         let i = i as i64;
         let mut raw = raw;
         c.line_no = (i + 1);
-        if c.static_init_skip.get(&(i)).copied().unwrap_or(false) { continue 'lp116; }
+        if c.static_init_skip.get(&(i)).copied().unwrap_or(false) {
+            continue 'lp116;
+        }
         if c.skip_lines.get(&(i)).copied().unwrap_or(false) {
             if c.skip_depth >= 0 {
                 c.depth += brace_delta(&raw);
@@ -5040,12 +5202,19 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
             continue 'lp116;
         }
         {
-            let m=re_captures(r"^thread_local!\s*\{\s*static\s+UNI_STATIC_(\w+)\s*:",&content);
+            let m = re_captures(
+                r"^thread_local!\s*\{\s*static\s+UNI_STATIC_(\w+)\s*:",
+                &content,
+            );
             if !m.is_empty() {
-                let mut init=c.static_inits.get(&m[1]).cloned().unwrap_or_default();
-                if init.is_empty() { init="null".to_string(); } else { init=c.expr(init)?; }
-                c.declared.insert(m[1].clone(),true);
-                c.emit(&format!("let {} = {}",m[1],init));
+                let mut init = c.static_inits.get(&m[1]).cloned().unwrap_or_default();
+                if init.is_empty() {
+                    init = "null".to_string();
+                } else {
+                    init = c.expr(init)?;
+                }
+                c.declared.insert(m[1].clone(), true);
+                c.emit(&format!("let {} = {}", m[1], init));
                 continue 'lp116;
             }
         }
@@ -5063,14 +5232,14 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
         let mut parts = split_top(&content.clone(), b';');
         if ((parts.clone().len() as i64) > 1) {
             let mut non_empty = 0;
-            'lp117: for (_, p) in parts.clone().into_iter().enumerate() {
+            'lp117: for p in parts.clone().into_iter() {
                 let mut p = p;
-                if (trim_space(&p.clone()) != "") {
+                if (!trim_space(&p.clone()).is_empty()) {
                     non_empty += 1;
                 }
             }
-            if ((non_empty > 1) && (!(&content.clone()).starts_with("for"))) {
-                'lp118: for (_, p) in parts.clone().into_iter().enumerate() {
+            if ((non_empty > 1) && (!content.clone().starts_with("for"))) {
+                'lp118: for p in parts.clone().into_iter() {
                     let mut p = p;
                     p = trim_space(&p.clone());
                     if (p.clone() == "") {
@@ -5095,7 +5264,7 @@ fn brace_to_uni(lang: &str, src: &str) -> Result<String, String> {
             lang, c.depth
         ));
     }
-    return Ok(((c.out).join("\n") + "\n"));
+    return Ok((c.out).join("\n") + "\n");
     Ok(Default::default())
 }
 
@@ -5202,23 +5371,19 @@ impl RevCtx {
             self.close_block();
             return Ok(());
         }
-        let mut close_after = (&rest.clone()).ends_with("}");
+        let mut close_after = rest.clone().ends_with("}");
         if close_after {
             rest = trim_space(&(slice_to(&rest.clone(), ((rest.clone().len() as i64) - 1))));
         }
         // 💡 try { A } catch e { B } のような一行形式を分ける
-        'lp119: for (_, sep) in vec!["} catch".to_string(), "} else".to_string()]
-            .into_iter()
-            .enumerate()
-        {
+        'lp119: for sep in vec!["} catch".to_string(), "} else".to_string()].into_iter() {
             let mut sep = sep;
             let mut idx = index_str(&rest.clone(), &sep.clone());
             if ((idx >= 0) && (!inside_string(&rest.clone(), idx))) {
                 let mut left = trim_space(&(slice_to(&rest.clone(), idx)));
                 let mut right = trim_space(&(slice_from(&rest.clone(), idx)));
                 if (left.clone() != "") {
-                    'lp120: for (_, part) in split_top(&left.clone(), b';').into_iter().enumerate()
-                    {
+                    'lp120: for part in split_top(&left.clone(), b';').into_iter() {
                         let mut part = part;
                         part = trim_space(&part.clone());
                         if (part.clone() == "") {
@@ -5240,7 +5405,7 @@ impl RevCtx {
                 return Ok(());
             }
         }
-        'lp121: for (_, p) in split_top(&rest.clone(), b';').into_iter().enumerate() {
+        'lp121: for p in split_top(&rest.clone(), b';').into_iter() {
             let mut p = p;
             p = trim_space(&p.clone());
             if (p.clone() == "") {
@@ -5328,17 +5493,22 @@ impl RevCtx {
                 .to_string(),
             "^(?:static\\s+)?(?:V|void|char\\*|double|bool|int)\\s+(\\w+)\\s*\\(".to_string(),
         ];
-        'lp122: for (_, re) in patterns.clone().into_iter().enumerate() {
+        'lp122: for re in patterns.clone().into_iter() {
             let mut re = re;
             let mut m = re_captures(&re.clone(), content);
             if !m.clone().is_empty() {
-                name = m.clone()[(1) as usize].clone();
+                name = m.clone()[1_usize].clone();
                 break 'lp122;
             }
         }
         if matches!(
             name.as_str(),
-            "uniCallValue" | "uniCallMember" | "uniDisplayValue" | "uniLenValue" | "uniCallValueTyped" | "uniSubstType"
+            "uniCallValue"
+                | "uniCallMember"
+                | "uniDisplayValue"
+                | "uniLenValue"
+                | "uniCallValueTyped"
+                | "uniSubstType"
         ) {
             return false;
         }
@@ -5384,12 +5554,14 @@ impl RevCtx {
             return Ok(());
         }
         self.check_import_line(&content)?;
-        if self.is_import_line(&content) { return Ok(()); }
+        if self.is_import_line(&content) {
+            return Ok(());
+        }
         // 💡 ディレクティブ・前置部
-        'lp123: for (_, re) in DIRECTIVE_RES.into_iter().enumerate() {
+        'lp123: for re in DIRECTIVE_RES.iter() {
             let mut re = re;
-            if re_match(&re, &content.clone()) {
-                if ((&content.clone()).starts_with("#define") && (&content.clone()).contains("(")) {
+            if re_match(re, &content.clone()) {
+                if (content.clone().starts_with("#define") && content.clone().contains("(")) {
                     return Err(
                         self.errf(format!("関数形式マクロは未対応です: {}", content.clone()))
                     );
@@ -5408,8 +5580,11 @@ impl RevCtx {
             return Ok(());
         }
         // 💡 Swift の _ = 形式
-        if ((self.lang.clone() == "swift") && (&content.clone()).starts_with("_ = ")) {
-            content = format!("_uniDiscard = {}", trim_space(&(slice_from(&content.clone(), 4))));
+        if ((self.lang.clone() == "swift") && content.clone().starts_with("_ = ")) {
+            content = format!(
+                "_uniDiscard = {}",
+                trim_space(&(slice_from(&content.clone(), 4)))
+            );
         }
         // 💡 ブロック終了・else・catch
         if ((content.clone() == "}") || (content.clone() == "};")) {
@@ -5433,14 +5608,14 @@ impl RevCtx {
             self.close_block();
             return Ok(());
         }
-        if ((&content.clone()).starts_with("} else") || (&content.clone()).starts_with("else")) {
+        if (content.clone().starts_with("} else") || content.clone().starts_with("else")) {
             return self.process_else(&content.clone());
         }
-        if ((&content.clone()).starts_with("} catch") || (&content.clone()).starts_with("catch")) {
+        if (content.clone().starts_with("} catch") || content.clone().starts_with("catch")) {
             return self.process_catch(&content.clone());
         }
-        if ((&content.clone()).contains("finally")
-            && ((&content.clone()).starts_with("}") || (&content.clone()).starts_with("finally")))
+        if (content.clone().contains("finally")
+            && (content.clone().starts_with("}") || content.clone().starts_with("finally")))
         {
             return self.process_finally(&content.clone());
         }
@@ -5449,7 +5624,7 @@ impl RevCtx {
             Ok(false) => {}
             Err(e) => return Err(e),
         }
-        if (&content.clone()).starts_with("} while") {
+        if content.clone().starts_with("} while") {
             return Err(self.errf("do-while は未対応です".to_string()));
         }
         if ((self.lang.clone() == "typescript")
@@ -5472,12 +5647,12 @@ impl RevCtx {
         let mut m = re_captures(UNSUPPORTED_STMT_RE, &content.clone());
         if !m.clone().is_empty() {
             // 💡 生成コードの struct 等は前置部として処理済み
-            if (!(((self.lang.clone() == "cpp") && (&content.clone()).starts_with("struct"))
+            if (!(((self.lang.clone() == "cpp") && content.clone().starts_with("struct"))
                 && self.generated))
             {
                 return Err(self.errf(format!(
                     "{} は未対応です: {}",
-                    trim_space(&(m.clone()[(1) as usize].clone())),
+                    trim_space(&(m.clone()[1_usize].clone())),
                     content.clone()
                 )));
             }
@@ -5487,7 +5662,7 @@ impl RevCtx {
         {
             return Err(self.errf(format!("object 宣言は未対応です: {}", content.clone())));
         }
-        if ((&content.clone()).starts_with("do {") || (content.clone() == "do{")) {
+        if (content.clone().starts_with("do {") || (content.clone() == "do{")) {
             if (self.lang.clone() == "swift") {
                 self.open_block("try {".to_string(), None);
                 return self.process_rest(trim_space(
@@ -5528,7 +5703,6 @@ impl RevCtx {
     }
 }
 
-
 // 💡 processFinally は } finally { / finally { を UniLang finally へ変換する
 impl RevCtx {
     fn process_finally(&mut self, content: &str) -> Result<(), String> {
@@ -5559,10 +5733,8 @@ impl RevCtx {
     fn process_switch(&mut self, content: &str) -> Result<bool, String> {
         // 💡 arm（switch 直下）
         if let Some(sw) = self.switches.last() {
-            if self.depth == sw.depth_before + 1 {
-                if self.process_arm(content)? {
-                    return Ok(true);
-                }
+            if self.depth == sw.depth_before + 1 && self.process_arm(content)? {
+                return Ok(true);
             }
         }
         for kw in ["switch", "match", "when"] {
@@ -5639,10 +5811,7 @@ impl RevCtx {
         let mut def = false;
         #[allow(unused_assignments)]
         let mut rest = String::new();
-        let m = re_captures(
-            r"^(?:case|when)\s+(.+?)\s*(?::|=>|->)?\s*(\{.*)?$",
-            content,
-        );
+        let m = re_captures(r"^(?:case|when)\s+(.+?)\s*(?::|=>|->)?\s*(\{.*)?$", content);
         if !m.is_empty() && !m[1].contains('=') {
             rest = m[2].clone();
             for v in split_top(&m[1], b',') {
@@ -5713,8 +5882,8 @@ impl RevCtx {
             last.started = true;
         }
         let rest = rest.trim().to_string();
-        if rest.starts_with('{') {
-            return self.process_rest(rest[1..].trim().to_string()).map(|_| true);
+        if let Some(after) = rest.strip_prefix('{') {
+            return self.process_rest(after.trim().to_string()).map(|_| true);
         }
         if !rest.is_empty() {
             return self.process_line(rest).map(|_| true);
@@ -5735,7 +5904,7 @@ impl RevCtx {
     fn process_else(&mut self, content: &str) -> Result<(), String> {
         let mut rest = content.to_string();
         let mut prefix = "".to_string();
-        if (&rest.clone()).starts_with("}") {
+        if rest.clone().starts_with("}") {
             // 💡 古典的 for の増分があれば else 前に挿入する（通常は無い）
             if (((self.loops.len() as i64) > 0)
                 && (self.loops[((self.loops.len() as i64) - 1) as usize]
@@ -5750,23 +5919,21 @@ impl RevCtx {
             rest = trim_space(&(slice_from(&rest.clone(), 1)));
         }
         // 💡 else if / elseif
-        'lp124: for (_, kw) in vec![
+        'lp124: for kw in vec![
             "else if".to_string(),
             "elseif".to_string(),
             "else".to_string(),
         ]
         .into_iter()
-        .enumerate()
         {
             let mut kw = kw;
-            if ((((rest.clone() == kw.clone())
-                || (&rest.clone()).starts_with(&(kw.clone() + " ")))
-                || (&rest.clone()).starts_with(&(kw.clone() + "(")))
-                || (&rest.clone()).starts_with(&(kw.clone() + " {")))
+            if ((((rest.clone() == kw.clone()) || rest.clone().starts_with(&(kw.clone() + " ")))
+                || rest.clone().starts_with(&(kw.clone() + "(")))
+                || rest.clone().starts_with(&(kw.clone() + " {")))
             {
                 let mut tail = trim_space(&(slice_from(&rest.clone(), (kw.clone().len() as i64))));
                 if (kw.clone() == "else") {
-                    if (!(&tail.clone()).starts_with("{")) {
+                    if (!tail.clone().starts_with("{")) {
                         // 💡 else 文; 形式
                         self.emit(&(prefix.clone() + "else {"));
                         self.depth += 1;
@@ -5792,7 +5959,7 @@ impl RevCtx {
                 }
                 self.emit(&(((prefix.clone() + "else if ") + &cond_uni.clone()) + " {"));
                 self.depth += 1;
-                if (&body.clone()).starts_with("\u{1}") {
+                if body.clone().starts_with("\u{1}") {
                     let mut stmt = trim_space(&(slice_from(&body.clone(), 1)));
                     if (stmt.clone() != "") {
                         let mut err = split_unit(self.process_line(strip_semi(&stmt.clone())));
@@ -5823,18 +5990,18 @@ impl RevCtx {
     fn process_catch(&mut self, content: &str) -> Result<(), String> {
         let mut rest = content.to_string();
         let mut closed = false;
-        if (&rest.clone()).starts_with("}") {
+        if rest.clone().starts_with("}") {
             self.depth -= 1;
             rest = trim_space(&(slice_from(&rest.clone(), 1)));
             closed = true;
         }
-        if (!(&rest.clone()).starts_with("catch")) {
+        if (!rest.clone().starts_with("catch")) {
             return Err(self.errf(format!("catch の形式が未対応です: {}", content)));
         }
         let mut tail = trim_space(&(slice_from(&rest.clone(), ("catch".len() as i64))));
         let mut var_name = "_e".to_string();
         let mut body = "".to_string();
-        if (&tail.clone()).starts_with("(") {
+        if tail.clone().starts_with("(") {
             let mut end = matching_close(&tail.clone(), 0);
             if (end < 0) {
                 return Err(self.errf("catch の括弧が閉じていません".to_string()));
@@ -5842,32 +6009,32 @@ impl RevCtx {
             let mut inner = trim_space(&(slice_str(&tail.clone(), 1, end)));
             body = trim_space(&(slice_from(&tail.clone(), (end + 1))));
             var_name = catch_var_name(inner.clone());
-        } else if (&tail.clone()).starts_with("let ") {
+        } else if tail.clone().starts_with("let ") {
             // 💡 Swift: catch let e { / catch let e as SomeError {
             let mut fields = fields_str(&tail.clone());
             if ((fields.clone().len() as i64) >= 2) {
-                var_name = fields.clone()[(1) as usize].clone();
+                var_name = fields.clone()[1_usize].clone();
             }
             let mut idx = index_str(&tail.clone(), "{");
             if (idx >= 0) {
                 body = trim_space(&(slice_from(&tail.clone(), idx)));
             }
-        } else if (&tail.clone()).starts_with("{") {
+        } else if tail.clone().starts_with("{") {
             body = tail.clone();
         } else {
             // 💡 catch e { 形式（書き換え済み生成コード）
             let mut fields = fields_str(&tail.clone());
             if (((fields.clone().len() as i64) >= 1)
-                && re_match(IDENT_RE, &(fields.clone()[(0) as usize].clone())))
+                && re_match(IDENT_RE, &(fields.clone()[0_usize].clone())))
             {
-                var_name = fields.clone()[(0) as usize].clone();
+                var_name = fields.clone()[0_usize].clone();
             }
             let mut idx = index_str(&tail.clone(), "{");
             if (idx >= 0) {
                 body = trim_space(&(slice_from(&tail.clone(), idx)));
             }
         }
-        if (!(&body.clone()).starts_with("{")) {
+        if (!body.clone().starts_with("{")) {
             return Err(self.errf(format!("catch の形式が未対応です: {}", content)));
         }
         self.declared.insert(var_name.clone(), true);
@@ -5906,8 +6073,8 @@ fn catch_var_name(mut inner: String) -> String {
     inner = trim_prefix(&inner.clone(), "$");
     let mut fields = fields_str(&(replace_all_str(&inner.clone(), "&", " ")));
     if ((fields.clone().len() as i64) == 1) {
-        if re_match(IDENT_RE, &(fields.clone()[(0) as usize].clone())) {
-            return fields.clone()[(0) as usize].clone();
+        if re_match(IDENT_RE, &(fields.clone()[0_usize].clone())) {
+            return fields.clone()[0_usize].clone();
         }
         return "_e".to_string();
     }
@@ -5933,14 +6100,14 @@ impl RevCtx {
     )]
     fn split_cond_body(&mut self, mut tail: String) -> Result<(String, String), String> {
         tail = trim_space(&tail.clone());
-        if (&tail.clone()).starts_with("(") {
+        if tail.clone().starts_with("(") {
             let mut end = matching_close(&tail.clone(), 0);
             if (end < 0) {
                 return Err(self.errf("条件の括弧が閉じていません".to_string()));
             }
             let mut cond = slice_str(&tail.clone(), 1, end);
             let mut rest = trim_space(&(slice_from(&tail.clone(), (end + 1))));
-            if (&rest.clone()).starts_with("{") {
+            if rest.clone().starts_with("{") {
                 return Ok((cond.clone(), trim_space(&(slice_from(&rest.clone(), 1)))));
             }
             // 💡 括弧なし本体は呼び出し側で扱うため印を付ける
@@ -5979,52 +6146,50 @@ impl RevCtx {
             }
             return Ok(false);
         }
-        let mut m = re_captures(&re, content);
+        let mut m = re_captures(re, content);
         if m.clone().is_empty() {
             if (re_match("\\bclass\\s+\\w+", content) && (!(content).contains("="))) {
                 return Err(self.errf(format!("クラス宣言の形式が未対応です: {}", content)));
             }
             return Ok(false);
         }
-        let mut name = m.clone()[(1) as usize].clone();
+        let mut name = m.clone()[1_usize].clone();
         let mut parent = "".to_string();
         let mut rest = "".to_string();
         let mut inject_init = String::new();
         'sw125: {
             match self.lang.as_str() {
                 "typescript" | "java" => {
-                    parent = m.clone()[(3) as usize].clone();
-                    rest = m.clone()[(4) as usize].clone();
+                    parent = m.clone()[3_usize].clone();
+                    rest = m.clone()[4_usize].clone();
                 }
                 "csharp" => {
-                    if (m.clone()[(3) as usize].clone() != "") {
+                    if (m.clone()[3_usize].clone() != "") {
                         // 💡 基底クラスとインターフェースの区別は先頭を親とみなす
                         let mut first = trim_space(
-                            &(split_str(&(m.clone()[(3) as usize].clone()), ",")[(0) as usize]
-                                .clone()),
+                            &(split_str(&(m.clone()[3_usize].clone()), ",")[0_usize].clone()),
                         );
                         first = re_replace_all("<.*>$", &first.clone(), "");
                         if re_match(IDENT_RE, &first.clone()) {
                             parent = first.clone();
                         }
                     }
-                    rest = m.clone()[(4) as usize].clone();
+                    rest = m.clone()[4_usize].clone();
                 }
                 "kotlin" => {
-                    parent = m.clone()[(5) as usize].clone();
-                    rest = m.clone()[(9) as usize].clone();
+                    parent = m.clone()[5_usize].clone();
+                    rest = m.clone()[9_usize].clone();
                     // 💡 主コンストラクタの引数はフィールドとして初期化する
-                    if (m.clone()[(4) as usize].clone() != "") {
+                    if (m.clone()[4_usize].clone() != "") {
                         let (mut params, mut err) =
-                            split_result(self.parse_params(m.clone()[(4) as usize].clone()));
+                            split_result(self.parse_params(m.clone()[4_usize].clone()));
                         if err.clone().is_some() {
                             return err.clone().map_or(Ok(true), Err);
                         }
                         let mut assigns: Vec<String> = Vec::new();
-                        'lp126: for (_, p) in params.clone().into_iter().enumerate() {
+                        'lp126: for p in params.clone().into_iter() {
                             let mut p = p;
-                            assigns
-                                .push(((("this.".to_string() + &p.clone()) + " = ") + &p.clone()));
+                            assigns.push((("this.".to_string() + &p.clone()) + " = ") + &p.clone());
                             if self
                                 .class_fields
                                 .get(&(name.clone()))
@@ -6041,9 +6206,9 @@ impl RevCtx {
                                 .insert(p.clone(), true);
                         }
                         let mut super_call = "".to_string();
-                        if ((parent.clone() != "") && (m.clone()[(7) as usize].clone() != "")) {
+                        if ((parent.clone() != "") && (m.clone()[7_usize].clone() != "")) {
                             let (mut args, mut err) =
-                                split_result(self.expr_list(m.clone()[(7) as usize].clone()));
+                                split_result(self.expr_list(m.clone()[7_usize].clone()));
                             if err.clone().is_some() {
                                 return err.clone().map_or(Ok(true), Err);
                             }
@@ -6057,24 +6222,23 @@ impl RevCtx {
                     }
                 }
                 "swift" => {
-                    if (m.clone()[(3) as usize].clone() != "") {
+                    if (m.clone()[3_usize].clone() != "") {
                         let mut first = trim_space(
-                            &(split_str(&(m.clone()[(3) as usize].clone()), ",")[(0) as usize]
-                                .clone()),
+                            &(split_str(&(m.clone()[3_usize].clone()), ",")[0_usize].clone()),
                         );
                         if re_match(IDENT_RE, &first.clone()) {
                             parent = first.clone();
                         }
                     }
-                    rest = m.clone()[(4) as usize].clone();
+                    rest = m.clone()[4_usize].clone();
                 }
                 "php" => {
-                    parent = m.clone()[(2) as usize].clone();
-                    rest = m.clone()[(3) as usize].clone();
+                    parent = m.clone()[2_usize].clone();
+                    rest = m.clone()[3_usize].clone();
                 }
                 "cpp" => {
-                    parent = m.clone()[(2) as usize].clone();
-                    rest = m.clone()[(3) as usize].clone();
+                    parent = m.clone()[2_usize].clone();
+                    rest = m.clone()[3_usize].clone();
                 }
                 _ => {}
             }
@@ -6083,7 +6247,7 @@ impl RevCtx {
         if (((self.lang.clone() != "php") && (self.lang.clone() != "cpp"))
             && ((m.clone().len() as i64) > 2))
         {
-            type_params = m.clone()[(2) as usize].clone();
+            type_params = m.clone()[2_usize].clone();
         }
         let mut header = (("class ".to_string() + &name.clone()) + &type_params.clone());
         if (parent.clone() != "") {
@@ -6145,7 +6309,7 @@ impl RevCtx {
             return Ok("".to_string());
         }
         let mut out: Vec<String> = Vec::new();
-        'lp127: for (_, a) in split_top(&s.clone(), b',').into_iter().enumerate() {
+        'lp127: for a in split_top(&s.clone(), b',').into_iter() {
             let mut a = a;
             let (mut v, mut err) = split_result(self.expr(a.clone()));
             if err.clone().is_some() {
@@ -6250,15 +6414,23 @@ impl RevCtx {
             names: std::collections::HashMap::new(),
             class_name: String::new(),
         };
-        if let Some(i)=name.find('_') {
-            if i>0 && self.dispatch.contains_key(&format!("{}.{}",&name[..i],&name[i+1..])) {
-                scope.class_name=name[..i].to_string();
+        if let Some(i) = name.find('_') {
+            if i > 0
+                && self
+                    .dispatch
+                    .contains_key(&format!("{}.{}", &name[..i], &name[i + 1..]))
+            {
+                scope.class_name = name[..i].to_string();
             }
         }
         if self.in_class_direct() {
-            scope.class_name=self.class_stack.last().map(|c|c.name.clone()).unwrap_or_default();
+            scope.class_name = self
+                .class_stack
+                .last()
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
         }
-        'lp128: for (_, p) in params.clone().into_iter().enumerate() {
+        'lp128: for p in params.clone().into_iter() {
             let mut p = p;
             scope.names.insert(p.clone(), true);
         }
@@ -6292,11 +6464,11 @@ impl RevCtx {
                     if !m.clone().is_empty() {
                         return Ok((
                             Some(FnHeader {
-                                name: m.clone()[(2) as usize].clone(),
-                                params: m.clone()[(4) as usize].clone(),
-                                type_params: m.clone()[(3) as usize].clone(),
-                                async_: (m.clone()[(1) as usize].clone() != ""),
-                                rest: m.clone()[(5) as usize].clone(),
+                                name: m.clone()[2_usize].clone(),
+                                params: m.clone()[4_usize].clone(),
+                                type_params: m.clone()[3_usize].clone(),
+                                async_: (m.clone()[1_usize].clone() != ""),
+                                rest: m.clone()[5_usize].clone(),
                                 ..Default::default()
                             }),
                             true,
@@ -6308,46 +6480,42 @@ impl RevCtx {
                     if self.in_class_direct() {
                         let mut m = re_captures("^(?:public\\s+|private\\s+|protected\\s+|readonly\\s+|override\\s+|abstract\\s+)*(static\\s+)?(async\\s+)?(\\w+)(<[^>]*>)?\\s*\\((.*)\\)\\s*(?::\\s*[\\w<>\\[\\]| ]+)?\\s*\\{(.*)$", content);
                         if !m.clone().is_empty() {
-                            if is_control_keyword(&(m.clone()[(3) as usize].clone())) {
+                            if is_control_keyword(&(m.clone()[3_usize].clone())) {
                                 return Ok((None, false));
                             }
                             let mut h = FnHeader {
-                                name: m.clone()[(3) as usize].clone(),
-                                params: m.clone()[(5) as usize].clone(),
-                                type_params: m.clone()[(4) as usize].clone(),
-                                async_: (m.clone()[(2) as usize].clone() != ""),
-                                rest: m.clone()[(6) as usize].clone(),
-                                is_static: (m.clone()[(1) as usize].clone() != ""),
+                                name: m.clone()[3_usize].clone(),
+                                params: m.clone()[5_usize].clone(),
+                                type_params: m.clone()[4_usize].clone(),
+                                async_: (m.clone()[2_usize].clone() != ""),
+                                rest: m.clone()[6_usize].clone(),
+                                is_static: (m.clone()[1_usize].clone() != ""),
                                 ..Default::default()
                             };
                             // 💡 コンストラクタ引数プロパティはフィールド初期化へ
-                            if (m.clone()[(3) as usize].clone() == "constructor") {
+                            if (m.clone()[3_usize].clone() == "constructor") {
                                 let mut assigns: Vec<String> = Vec::new();
-                                'lp130: for (_, p) in
-                                    split_top(&(m.clone()[(5) as usize].clone()), b',')
-                                        .into_iter()
-                                        .enumerate()
+                                'lp130: for p in
+                                    split_top(&(m.clone()[5_usize].clone()), b',').into_iter()
                                 {
                                     let mut p = p;
                                     p = trim_space(&p.clone());
-                                    'lp131: for (_, mod_) in vec![
+                                    'lp131: for mod_ in vec![
                                         "public ".to_string(),
                                         "private ".to_string(),
                                         "protected ".to_string(),
                                         "readonly ".to_string(),
                                     ]
                                     .into_iter()
-                                    .enumerate()
                                     {
                                         let mut mod_ = mod_;
-                                        if (&p.clone()).starts_with(&mod_.clone()) {
+                                        if p.clone().starts_with(&mod_.clone()) {
                                             let mut nm = trim_space(
                                                 &(split_n_str(
                                                     &(trim_prefix(&p.clone(), &mod_.clone())),
                                                     ":",
                                                     2,
-                                                )
-                                                    [(0) as usize]
+                                                )[0_usize]
                                                     .clone()),
                                             );
                                             assigns.push(
@@ -6359,7 +6527,7 @@ impl RevCtx {
                                 }
                                 h.inject = (assigns).join("; ");
                                 if (h.clone().inject.clone() != "") {
-                                    h.inject.push_str(";");
+                                    h.inject.push(';');
                                     // 💡 注入文は1行で出すため末尾の ; を落とす
                                     h.inject = trim_suffix(&(h.clone().inject.clone()), ";");
                                 }
@@ -6373,11 +6541,11 @@ impl RevCtx {
                     if !m.clone().is_empty() {
                         return Ok((
                             Some(FnHeader {
-                                name: m.clone()[(3) as usize].clone(),
-                                params: m.clone()[(4) as usize].clone(),
-                                rest: m.clone()[(5) as usize].clone(),
-                                is_static: (m.clone()[(1) as usize].clone() != ""),
-                                async_: (m.clone()[(2) as usize].clone() != ""),
+                                name: m.clone()[3_usize].clone(),
+                                params: m.clone()[4_usize].clone(),
+                                rest: m.clone()[5_usize].clone(),
+                                is_static: (m.clone()[1_usize].clone() != ""),
+                                async_: (m.clone()[2_usize].clone() != ""),
                                 ..Default::default()
                             }),
                             true,
@@ -6394,11 +6562,11 @@ impl RevCtx {
                     if !m.clone().is_empty() {
                         return Ok((
                             Some(FnHeader {
-                                name: m.clone()[(2) as usize].clone(),
-                                params: m.clone()[(4) as usize].clone(),
-                                type_params: m.clone()[(3) as usize].clone(),
-                                async_: (m.clone()[(1) as usize].clone() != ""),
-                                rest: m.clone()[(5) as usize].clone(),
+                                name: m.clone()[2_usize].clone(),
+                                params: m.clone()[4_usize].clone(),
+                                type_params: m.clone()[3_usize].clone(),
+                                async_: (m.clone()[1_usize].clone() != ""),
+                                rest: m.clone()[5_usize].clone(),
                                 ..Default::default()
                             }),
                             true,
@@ -6413,12 +6581,12 @@ impl RevCtx {
                     if !m.clone().is_empty() {
                         return Ok((
                             Some(FnHeader {
-                                name: m.clone()[(3) as usize].clone(),
-                                params: m.clone()[(4) as usize].clone(),
-                                type_params: m.clone()[(2) as usize].clone(),
-                                async_: (m.clone()[(1) as usize].clone() != ""),
-                                rest: m.clone()[(5) as usize].clone(),
-                                single_expr: m.clone()[(6) as usize].clone(),
+                                name: m.clone()[3_usize].clone(),
+                                params: m.clone()[4_usize].clone(),
+                                type_params: m.clone()[2_usize].clone(),
+                                async_: (m.clone()[1_usize].clone() != ""),
+                                rest: m.clone()[5_usize].clone(),
+                                single_expr: m.clone()[6_usize].clone(),
                                 ..Default::default()
                             }),
                             true,
@@ -6431,13 +6599,13 @@ impl RevCtx {
                     if (!m.clone().is_empty() && self.in_class_direct()) {
                         let mut h = FnHeader {
                             name: "init".to_string(),
-                            params: m.clone()[(1) as usize].clone(),
-                            rest: m.clone()[(3) as usize].clone(),
+                            params: m.clone()[1_usize].clone(),
+                            rest: m.clone()[3_usize].clone(),
                             ..Default::default()
                         };
-                        if (m.clone()[(2) as usize].clone() != "") {
+                        if (m.clone()[2_usize].clone() != "") {
                             let (mut args, mut err) =
-                                split_result(self.expr_list(m.clone()[(2) as usize].clone()));
+                                split_result(self.expr_list(m.clone()[2_usize].clone()));
                             if err.clone().is_some() {
                                 return err.clone().map_or(Ok((None, true)), Err);
                             }
@@ -6456,12 +6624,12 @@ impl RevCtx {
                             ((content).contains("static func") || (content).contains("class func"));
                         return Ok((
                             Some(FnHeader {
-                                name: m.clone()[(1) as usize].clone(),
-                                params: m.clone()[(3) as usize].clone(),
-                                type_params: m.clone()[(2) as usize].clone(),
-                                async_: (m.clone()[(4) as usize].clone() != ""),
-                                rest: m.clone()[(5) as usize].clone(),
-                                is_static: is_static,
+                                name: m.clone()[1_usize].clone(),
+                                params: m.clone()[3_usize].clone(),
+                                type_params: m.clone()[2_usize].clone(),
+                                async_: (m.clone()[4_usize].clone() != ""),
+                                rest: m.clone()[5_usize].clone(),
+                                is_static,
                                 ..Default::default()
                             }),
                             true,
@@ -6472,8 +6640,8 @@ impl RevCtx {
                         return Ok((
                             Some(FnHeader {
                                 name: "init".to_string(),
-                                params: m.clone()[(1) as usize].clone(),
-                                rest: m.clone()[(2) as usize].clone(),
+                                params: m.clone()[1_usize].clone(),
+                                rest: m.clone()[2_usize].clone(),
                                 ..Default::default()
                             }),
                             true,
@@ -6535,51 +6703,48 @@ impl RevCtx {
             if !m.clone().is_empty() {
                 let mut h = FnHeader {
                     name: "init".to_string(),
-                    params: m.clone()[(1) as usize].clone(),
-                    rest: m.clone()[(4) as usize].clone(),
+                    params: m.clone()[1_usize].clone(),
+                    rest: m.clone()[4_usize].clone(),
                     ..Default::default()
                 };
                 let mut injects: Vec<String> = Vec::new();
-                if (m.clone()[(2) as usize].clone() != "") {
+                if (m.clone()[2_usize].clone() != "") {
                     let (mut args, mut err) =
-                        split_result(self.expr_list(m.clone()[(2) as usize].clone()));
+                        split_result(self.expr_list(m.clone()[2_usize].clone()));
                     if err.clone().is_some() {
                         return err.clone().map_or(Ok((None, true)), Err);
                     }
-                    injects.push((("super.init(".to_string() + &args.clone()) + ")"));
+                    injects.push(("super.init(".to_string() + &args.clone()) + ")");
                 }
-                if ((m.clone()[(3) as usize].clone() != "") && (self.lang.clone() == "cpp")) {
+                if ((m.clone()[3_usize].clone() != "") && (self.lang.clone() == "cpp")) {
                     // 💡 メンバ初期化子リスト
-                    'lp133: for (_, init) in split_top(&(m.clone()[(3) as usize].clone()), b',')
-                        .into_iter()
-                        .enumerate()
-                    {
+                    'lp133: for init in split_top(&(m.clone()[3_usize].clone()), b',').into_iter() {
                         let mut init = init;
                         init = trim_space(&init.clone());
                         let mut mm = re_captures("^(\\w+)\\s*\\((.*)\\)$", &init.clone());
                         if !mm.clone().is_empty() {
-                            if (mm.clone()[(1) as usize].clone() == cls.clone()) {
+                            if (mm.clone()[1_usize].clone() == cls.clone()) {
                                 continue 'lp133;
                             }
                             let (mut v, mut err) =
-                                split_result(self.expr(mm.clone()[(2) as usize].clone()));
+                                split_result(self.expr(mm.clone()[2_usize].clone()));
                             if err.clone().is_some() {
                                 return err.clone().map_or(Ok((None, true)), Err);
                             }
                             // 💡 親クラス名の初期化子は super.init として扱う
-                            if ((((mm.clone()[(1) as usize].clone().len() as i64) > 0)
-                                && (byte_at(&(mm.clone()[(1) as usize].clone()), 0) >= b'A'))
-                                && (byte_at(&(mm.clone()[(1) as usize].clone()), 0) <= b'Z'))
+                            if ((((mm.clone()[1_usize].clone().len() as i64) > 0)
+                                && (byte_at(&(mm.clone()[1_usize].clone()), 0) >= b'A'))
+                                && (byte_at(&(mm.clone()[1_usize].clone()), 0) <= b'Z'))
                             {
                                 let (mut args, mut err) =
-                                    split_result(self.expr_list(mm.clone()[(2) as usize].clone()));
+                                    split_result(self.expr_list(mm.clone()[2_usize].clone()));
                                 if err.clone().is_some() {
                                     return err.clone().map_or(Ok((None, true)), Err);
                                 }
-                                injects.push((("super.init(".to_string() + &args.clone()) + ")"));
+                                injects.push(("super.init(".to_string() + &args.clone()) + ")");
                             } else {
                                 injects.push(
-                                    ((("this.".to_string() + &(mm.clone()[(1) as usize].clone()))
+                                    ((("this.".to_string() + &(mm.clone()[1_usize].clone()))
                                         + " = ")
                                         + &v.clone()),
                                 );
@@ -6596,14 +6761,13 @@ impl RevCtx {
         }
         // 💡 通常の関数: 修飾子 戻り値型 名前(引数) { / 一行本体
         let mut re = "^((?:public|private|protected|internal|static|final|virtual|override|sealed|abstract|async|extern|inline|constexpr|friend)\\s+)*(?:<([^>]*)>\\s+)?([\\w:]+(?:<[^;{}]*>)?(?:\\[\\])?\\*?\\s*&?)\\s+(\\w+)\\s*\\((.*)\\)\\s*(?:const\\s*)?(?:override\\s*)?(?:throws\\s+[\\w,\\s]+)?\\s*\\{(.*)$";
-        let mut m = re_captures(&re, content);
+        let mut m = re_captures(re, content);
         if m.clone().is_empty() {
             // 💡 プロトタイプ宣言（C/C++）は読み飛ばす
             if ((self.lang.clone() == "c") || (self.lang.clone() == "cpp")) {
                 let mut m = re_captures("^(?:static\\s+|extern\\s+)?(?:void|int|long|double|float|bool|char|size_t|unsigned|std::[\\w:<>]+|[A-Z]\\w*)\\s*\\*?\\s+(\\w+)\\s*\\((.*)\\);$", content);
-                if ((!m.clone().is_empty()
-                    && (!is_control_keyword(&(m.clone()[(1) as usize].clone()))))
-                    && looks_like_prototype_params(m.clone()[(2) as usize].clone()))
+                if ((!m.clone().is_empty() && (!is_control_keyword(&(m.clone()[1_usize].clone()))))
+                    && looks_like_prototype_params(m.clone()[2_usize].clone()))
                 {
                     return Ok((
                         Some(FnHeader {
@@ -6619,9 +6783,9 @@ impl RevCtx {
             }
             return Ok((None, false));
         }
-        let mut mods = m.clone()[(1) as usize].clone();
-        let mut ret_type = trim_space(&(m.clone()[(3) as usize].clone()));
-        let mut name = m.clone()[(4) as usize].clone();
+        let mut mods = m.clone()[1_usize].clone();
+        let mut ret_type = trim_space(&(m.clone()[3_usize].clone()));
+        let mut name = m.clone()[4_usize].clone();
         if (is_control_keyword(&name.clone()) || is_control_keyword(&ret_type.clone())) {
             return Ok((None, false));
         }
@@ -6631,16 +6795,16 @@ impl RevCtx {
         }
         let mut h = FnHeader {
             name: name.clone(),
-            params: m.clone()[(5) as usize].clone(),
-            rest: m.clone()[(6) as usize].clone(),
-            is_static: (&mods.clone()).contains("static"),
-            async_: (&mods.clone()).contains("async"),
+            params: m.clone()[5_usize].clone(),
+            rest: m.clone()[6_usize].clone(),
+            is_static: mods.clone().contains("static"),
+            async_: mods.clone().contains("async"),
             ..Default::default()
         };
-        if (m.clone()[(2) as usize].clone() != "") {
-            h.type_params = (("<".to_string() + &(m.clone()[(2) as usize].clone())) + ">");
+        if (m.clone()[2_usize].clone() != "") {
+            h.type_params = (("<".to_string() + &(m.clone()[2_usize].clone())) + ">");
         }
-        if ((&ret_type.clone()).contains("*") && (!self.generated)) {
+        if (ret_type.clone().contains("*") && (!self.generated)) {
             return Err(self.errf(format!("ポインタ戻り値は未対応です: {}", content)));
         }
         return Ok((Some(h.clone()), true));
@@ -6664,7 +6828,7 @@ fn looks_like_prototype_params(mut params: String) -> bool {
     if contains_any(&params.clone(), "\"'") {
         return false;
     }
-    'lp134: for (_, p) in split_top(&params.clone(), b',').into_iter().enumerate() {
+    'lp134: for p in split_top(&params.clone(), b',').into_iter() {
         let mut p = p;
         p = trim_space(&p.clone());
         if (p.clone() == "...") {
@@ -6698,30 +6862,30 @@ impl RevCtx {
         iter = trim_space(&(unwrap_outer(iter.clone())));
         let mut m = re_captures("^0\\s*(\\.\\.<|\\.\\.|until)\\s*(.+)$", &iter.clone());
         if !m.clone().is_empty() {
-            let (mut v, mut err) = split_result(self.expr(m.clone()[(2) as usize].clone()));
+            let (mut v, mut err) = split_result(self.expr(m.clone()[2_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(("".to_string(), true)), Err);
             }
             // 💡 Kotlin の .. は終端を含む
-            if ((self.lang.clone() == "kotlin") && (m.clone()[(1) as usize].clone() == "..")) {
+            if ((self.lang.clone() == "kotlin") && (m.clone()[1_usize].clone() == "..")) {
                 return Ok(((("range((".to_string() + &v.clone()) + ") + 1)"), true));
             }
             return Ok(((("range(".to_string() + &v.clone()) + ")"), true));
         }
         let mut m = re_captures("^0\\s*(?:\\.\\.=|\\.\\.\\.)\\s*(\\d+)$", &iter.clone());
         if !m.clone().is_empty() {
-            let (mut n, _) = split_result(atoi(&(m.clone()[(1) as usize].clone())));
+            let (mut n, _) = split_result(atoi(&(m.clone()[1_usize].clone())));
             return Ok((format!("range({})", (n + 1)), true));
         }
         let mut m = re_captures("^(.+)\\.indices$", &iter.clone());
         if !m.clone().is_empty() {
-            let (mut v, mut err) = split_result(self.expr(m.clone()[(1) as usize].clone()));
+            let (mut v, mut err) = split_result(self.expr(m.clone()[1_usize].clone()));
             return err.clone().map_or(
                 Ok(((("range(len(".to_string() + &v.clone()) + "))"), true)),
                 Err,
             );
         }
-        if ((&iter.clone()).contains("..") || (&iter.clone()).contains("until")) {
+        if (iter.clone().contains("..") || iter.clone().contains("until")) {
             return Err(self.errf(format!(
                 "0 始まり以外の範囲式は未対応です: {}",
                 iter.clone()
@@ -6746,18 +6910,13 @@ impl RevCtx {
         let mut m = re_captures("^try\\s*\\{(.*)$", content);
         if !m.clone().is_empty() {
             self.open_block("try {".to_string(), None);
-            return self
-                .process_rest(m.clone()[(1) as usize].clone())
-                .map(|_| true);
+            return self.process_rest(m.clone()[1_usize].clone()).map(|_| true);
         }
         if ((content).starts_with("try ") || (content).starts_with("try(")) {
             return Err(self.errf(format!("try-with-resources 等は未対応です: {}", content)));
         }
         // 💡 if / while
-        'lp135: for (_, kw) in vec!["if".to_string(), "while".to_string()]
-            .into_iter()
-            .enumerate()
-        {
+        'lp135: for kw in vec!["if".to_string(), "while".to_string()].into_iter() {
             let mut kw = kw;
             if (((content == kw.clone()) || (content).starts_with(&(kw.clone() + " ")))
                 || (content).starts_with(&(kw.clone() + "(")))
@@ -6772,7 +6931,7 @@ impl RevCtx {
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok(true), Err);
                 }
-                if (&body.clone()).starts_with("\u{1}") {
+                if body.clone().starts_with("\u{1}") {
                     // 💡 括弧なし本体（単文）
                     let mut stmt = trim_space(&(slice_from(&body.clone(), 1)));
                     let mut inc = "".to_string();
@@ -6835,14 +6994,14 @@ impl RevCtx {
         let mut header = String::new();
         let mut body = String::new();
         let mut no_brace = false;
-        if (&tail.clone()).starts_with("(") {
+        if tail.clone().starts_with("(") {
             let mut end = matching_close(&tail.clone(), 0);
             if (end < 0) {
                 return Err(self.errf("for の括弧が閉じていません".to_string()));
             }
             header = trim_space(&(slice_str(&tail.clone(), 1, end)));
             let mut rest = trim_space(&(slice_from(&tail.clone(), (end + 1))));
-            if (&rest.clone()).starts_with("{") {
+            if rest.clone().starts_with("{") {
                 body = trim_space(&(slice_from(&rest.clone(), 1)));
             } else {
                 body = rest.clone();
@@ -6859,9 +7018,9 @@ impl RevCtx {
         // 💡 古典的 for (init; cond; inc)
         let mut parts = split_top(&header.clone(), b';');
         if ((parts.clone().len() as i64) == 3) {
-            let mut init = trim_space(&(parts.clone()[(0) as usize].clone()));
-            let mut cond = trim_space(&(parts.clone()[(1) as usize].clone()));
-            let mut inc_raw = trim_space(&(parts.clone()[(2) as usize].clone()));
+            let mut init = trim_space(&(parts.clone()[0_usize].clone()));
+            let mut cond = trim_space(&(parts.clone()[1_usize].clone()));
+            let mut inc_raw = trim_space(&(parts.clone()[2_usize].clone()));
             if (init.clone() != "") {
                 let mut err = split_unit(self.process_line(init.clone()));
                 if err.clone().is_some() {
@@ -6907,28 +7066,28 @@ impl RevCtx {
                         &header.clone(),
                     );
                     if m.clone().is_empty() {
-                        if (&header.clone()).contains(" in ") {
+                        if header.clone().contains(" in ") {
                             return Err(
                                 self.errf(format!("for-in（キー反復）は未対応です: {}", content))
                             );
                         }
                         return Err(self.errf(format!("for の形式が未対応です: {}", content)));
                     }
-                    var_name = m.clone()[(1) as usize].clone();
-                    iter = m.clone()[(2) as usize].clone();
+                    var_name = m.clone()[1_usize].clone();
+                    iter = m.clone()[2_usize].clone();
                 }
                 "php" => {
                     let mut m = re_captures("^(.+?)\\s+as\\s+\\$(\\w+)$", &header.clone());
                     if m.clone().is_empty() {
-                        if (&header.clone()).contains("=>") {
+                        if header.clone().contains("=>") {
                             return Err(
                                 self.errf(format!("キー付き foreach は未対応です: {}", content))
                             );
                         }
                         return Err(self.errf(format!("foreach の形式が未対応です: {}", content)));
                     }
-                    iter = m.clone()[(1) as usize].clone();
-                    var_name = m.clone()[(2) as usize].clone();
+                    iter = m.clone()[1_usize].clone();
+                    var_name = m.clone()[2_usize].clone();
                 }
                 "java" => {
                     let mut m = re_captures(
@@ -6938,8 +7097,8 @@ impl RevCtx {
                     if m.clone().is_empty() {
                         return Err(self.errf(format!("for の形式が未対応です: {}", content)));
                     }
-                    var_name = m.clone()[(1) as usize].clone();
-                    iter = m.clone()[(2) as usize].clone();
+                    var_name = m.clone()[1_usize].clone();
+                    iter = m.clone()[2_usize].clone();
                 }
                 "csharp" => {
                     let mut m = re_captures(
@@ -6949,8 +7108,8 @@ impl RevCtx {
                     if m.clone().is_empty() {
                         return Err(self.errf(format!("foreach の形式が未対応です: {}", content)));
                     }
-                    var_name = m.clone()[(1) as usize].clone();
-                    iter = m.clone()[(2) as usize].clone();
+                    var_name = m.clone()[1_usize].clone();
+                    iter = m.clone()[2_usize].clone();
                 }
                 "cpp" => {
                     let mut m = re_captures(
@@ -6960,8 +7119,8 @@ impl RevCtx {
                     if m.clone().is_empty() {
                         return Err(self.errf(format!("for の形式が未対応です: {}", content)));
                     }
-                    var_name = m.clone()[(1) as usize].clone();
-                    iter = m.clone()[(2) as usize].clone();
+                    var_name = m.clone()[1_usize].clone();
+                    iter = m.clone()[2_usize].clone();
                 }
                 _ => {
                     // 💡 Rust/Kotlin/Swift: for x in xs
@@ -6970,15 +7129,15 @@ impl RevCtx {
                         &header.clone(),
                     );
                     if m.clone().is_empty() {
-                        if (&header.clone()).contains("(") {
+                        if header.clone().contains("(") {
                             return Err(
                                 self.errf(format!("タプル分解の for は未対応です: {}", content))
                             );
                         }
                         return Err(self.errf(format!("for の形式が未対応です: {}", content)));
                     }
-                    var_name = m.clone()[(1) as usize].clone();
-                    iter = m.clone()[(2) as usize].clone();
+                    var_name = m.clone()[1_usize].clone();
+                    iter = m.clone()[2_usize].clone();
                 }
             }
         }
@@ -7032,117 +7191,169 @@ impl RevCtx {
         unused_assignments
     )]
     fn process_field(&mut self, content: &str) -> Result<bool, String> {
-        let s=strip_semi(content);
-        let m=re_captures(r"^(?:public|private|protected|internal)\s+[\w<>\[\]?]+\s+(\w+)\s*\{\s*(?:get|set)\b",content);
+        let s = strip_semi(content);
+        let m = re_captures(
+            r"^(?:public|private|protected|internal)\s+[\w<>\[\]?]+\s+(\w+)\s*\{\s*(?:get|set)\b",
+            content,
+        );
         if !m.is_empty() {
-            if let Some(cls)=self.class_stack.last().map(|c|c.name.clone()) {
-                self.class_fields.entry(cls).or_default().insert(m[1].clone(),true);
+            if let Some(cls) = self.class_stack.last().map(|c| c.name.clone()) {
+                self.class_fields
+                    .entry(cls)
+                    .or_default()
+                    .insert(m[1].clone(), true);
             }
             return Ok(true);
         }
-        let (mut fname, mut init, mut has_init, mut is_field)=(String::new(),String::new(),false,false);
+        let (mut fname, mut init, mut has_init, mut is_field) =
+            (String::new(), String::new(), false, false);
         match self.lang.as_str() {
             "typescript" => {
-                let m=re_captures(r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+|declare\s+)*(\w+)[?!]?(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",&s);
-                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+                let m = re_captures(
+                    r"^(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+|declare\s+)*(\w+)[?!]?(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",
+                    &s,
+                );
+                if !m.is_empty() {
+                    fname = m[1].clone();
+                    init = m.get(2).cloned().unwrap_or_default();
+                    has_init = !init.is_empty();
+                    is_field = true;
+                }
             }
             "php" => {
-                let mut m=re_captures(r"^(?:public|private|protected|var)(?:\s+static)?(?:\s+\??[\w|]+)?\s+\$(\w+)(?:\s*=\s*(.+))?$",&s);
-                if m.is_empty() { m=re_captures(r"^static\s+(?:public|private|protected)?(?:\s+\??[\w|]+)?\s+\$(\w+)(?:\s*=\s*(.+))?$",&s); }
-                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+                let mut m = re_captures(
+                    r"^(?:public|private|protected|var)(?:\s+static)?(?:\s+\??[\w|]+)?\s+\$(\w+)(?:\s*=\s*(.+))?$",
+                    &s,
+                );
+                if m.is_empty() {
+                    m = re_captures(
+                        r"^static\s+(?:public|private|protected)?(?:\s+\??[\w|]+)?\s+\$(\w+)(?:\s*=\s*(.+))?$",
+                        &s,
+                    );
+                }
+                if !m.is_empty() {
+                    fname = m[1].clone();
+                    init = m.get(2).cloned().unwrap_or_default();
+                    has_init = !init.is_empty();
+                    is_field = true;
+                }
             }
             "kotlin" => {
-                let m=re_captures(r"^(?:private\s+|public\s+|protected\s+|internal\s+|lateinit\s+|const\s+|open\s+|final\s+|override\s+)*(?:var|val)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",&s);
-                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+                let m = re_captures(
+                    r"^(?:private\s+|public\s+|protected\s+|internal\s+|lateinit\s+|const\s+|open\s+|final\s+|override\s+)*(?:var|val)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",
+                    &s,
+                );
+                if !m.is_empty() {
+                    fname = m[1].clone();
+                    init = m.get(2).cloned().unwrap_or_default();
+                    has_init = !init.is_empty();
+                    is_field = true;
+                }
             }
             "swift" => {
-                let m=re_captures(r"^(?:public\s+|private\s+|internal\s+|fileprivate\s+|final\s+|lazy\s+|static\s+|class\s+|weak\s+|unowned\s+)*(?:var|let)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",&s);
-                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+                let m = re_captures(
+                    r"^(?:public\s+|private\s+|internal\s+|fileprivate\s+|final\s+|lazy\s+|static\s+|class\s+|weak\s+|unowned\s+)*(?:var|let)\s+(\w+)(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?$",
+                    &s,
+                );
+                if !m.is_empty() {
+                    fname = m[1].clone();
+                    init = m.get(2).cloned().unwrap_or_default();
+                    has_init = !init.is_empty();
+                    is_field = true;
+                }
             }
-            "java"|"csharp"|"c"|"cpp" => {
-                let m=re_captures(r"^(?:public\s+|private\s+|protected\s+|internal\s+|static\s+|final\s+|const\s+|volatile\s+|transient\s+|readonly\s+|sealed\s+|new\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s*\*?\s*&?\s*(\w+)(?:\[\d*\])?(?:\s*=\s*(.+))?$",&s);
-                if !m.is_empty() { fname=m[1].clone(); init=m.get(2).cloned().unwrap_or_default(); has_init=!init.is_empty(); is_field=true; }
+            "java" | "csharp" | "c" | "cpp" => {
+                let m = re_captures(
+                    r"^(?:public\s+|private\s+|protected\s+|internal\s+|static\s+|final\s+|const\s+|volatile\s+|transient\s+|readonly\s+|sealed\s+|new\s+)*[\w:]+(?:<[^>]*>)?(?:\[\])?\s*\*?\s*&?\s*(\w+)(?:\[\d*\])?(?:\s*=\s*(.+))?$",
+                    &s,
+                );
+                if !m.is_empty() {
+                    fname = m[1].clone();
+                    init = m.get(2).cloned().unwrap_or_default();
+                    has_init = !init.is_empty();
+                    is_field = true;
+                }
             }
             "rust" => {
-                let m=re_captures(r"^(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*[\w<>\[\], &]+$",&s);
-                if !m.is_empty() { fname=m[1].clone(); is_field=true; }
+                let m = re_captures(r"^(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*[\w<>\[\], &]+$", &s);
+                if !m.is_empty() {
+                    fname = m[1].clone();
+                    is_field = true;
+                }
             }
             _ => {}
         }
         if !is_field || fname.is_empty() {
-            if top_level_index(&s,b'=')>=0 && re_match(r"^(?:public|private|protected|internal|var|let|val|readonly|final|const|static)\b",&s) && !s.contains('(') {
-                return Err(self.errf(format!("フィールド初期化子の形式が未対応です: {}",content)));
+            if top_level_index(&s, b'=') >= 0
+                && re_match(
+                    r"^(?:public|private|protected|internal|var|let|val|readonly|final|const|static)\b",
+                    &s,
+                )
+                && !s.contains('(')
+            {
+                return Err(self.errf(format!("フィールド初期化子の形式が未対応です: {}", content)));
             }
             return Ok(false);
         }
-        let cls=self.class_stack.last().map(|c|c.name.clone()).unwrap_or_default();
-        if !cls.is_empty() { self.class_fields.entry(cls.clone()).or_default().insert(fname.clone(),true); }
-        let is_static=re_match(r"\bstatic\b",&s) || (self.lang=="swift" && re_match(r"\bclass\s+(?:var|let)\b",&s));
-        if is_static && self.lang=="php" && !cls.is_empty() {
-            self.static_fields.insert(format!("{}_{}",cls,fname),format!("{}.{}",cls,fname));
+        let cls = self
+            .class_stack
+            .last()
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        if !cls.is_empty() {
+            self.class_fields
+                .entry(cls.clone())
+                .or_default()
+                .insert(fname.clone(), true);
         }
-        let is_private=re_match(r"\bprivate\b",&s) && !fname.starts_with("_uni_priv");
-        let mut prefix=String::new();
-        if is_private { prefix.push_str("private "); }
-        if is_static { prefix.push_str("static "); }
+        let is_static = re_match(r"\bstatic\b", &s)
+            || (self.lang == "swift" && re_match(r"\bclass\s+(?:var|let)\b", &s));
+        if is_static && self.lang == "php" && !cls.is_empty() {
+            self.static_fields
+                .insert(format!("{}_{}", cls, fname), format!("{}.{}", cls, fname));
+        }
+        let is_private = re_match(r"\bprivate\b", &s) && !fname.starts_with("_uni_priv");
+        let mut prefix = String::new();
+        if is_private {
+            prefix.push_str("private ");
+        }
+        if is_static {
+            prefix.push_str("static ");
+        }
         prefix.push_str("let ");
-        let init_trim=init.trim().to_string();
-        let null_init=!has_init || matches!(init_trim.as_str(),"null"|"nil"|"None"|"undefined");
+        let init_trim = init.trim().to_string();
+        let null_init =
+            !has_init || matches!(init_trim.as_str(), "null" | "nil" | "None" | "undefined");
         if null_init {
             if is_static {
-                let mut raw=String::new();
-                for key in [format!("{}.{}",cls,fname),format!("{}_{}",cls,fname),fname.clone()] {
-                    if let Some(v)=self.static_inits.get(&key) { if !v.is_empty() { raw=v.clone(); break; } }
+                let mut raw = String::new();
+                for key in [
+                    format!("{}.{}", cls, fname),
+                    format!("{}_{}", cls, fname),
+                    fname.clone(),
+                ] {
+                    if let Some(v) = self.static_inits.get(&key) {
+                        if !v.is_empty() {
+                            raw = v.clone();
+                            break;
+                        }
+                    }
                 }
                 if !raw.is_empty() {
-                    let v=self.expr(raw)?;
-                    self.emit(&format!("{}{} = {}",prefix,fname,v));
+                    let v = self.expr(raw)?;
+                    self.emit(&format!("{}{} = {}", prefix, fname, v));
                 } else {
-                    self.emit(&format!("{}{} = null",prefix,fname));
+                    self.emit(&format!("{}{} = null", prefix, fname));
                 }
             } else {
-                self.emit(&format!("{}{}",prefix,fname));
+                self.emit(&format!("{}{}", prefix, fname));
             }
             return Ok(true);
         }
-        let v=self.decl_rhs(init_trim)?;
-        self.emit(&format!("{}{} = {}",prefix,fname,v));
+        let v = self.decl_rhs(init_trim)?;
+        self.emit(&format!("{}{} = {}", prefix, fname, v));
         Ok(true)
     }
-}
-
-// 💡 extractFieldName はフィールド宣言から名前を取り出す
-#[allow(
-    unused_mut,
-    unused_parens,
-    unused_labels,
-    unreachable_code,
-    unused_assignments
-)]
-fn extract_field_name(s: &str) -> String {
-    let mut m = re_captures("\\$(\\w+)$", s);
-    if !m.clone().is_empty() {
-        return m.clone()[(1) as usize].clone();
-    }
-    let mut m = re_captures("\\b(?:var|let|val)\\s+(\\w+)", s);
-    if !m.clone().is_empty() {
-        return m.clone()[(1) as usize].clone();
-    }
-    let mut idx = index_str(s, ":");
-    if (idx >= 0) {
-        let mut fields = fields_str(&(slice_to(s, idx)));
-        if ((fields.clone().len() as i64) > 0) {
-            return fields[fields.len() - 1]
-                .trim_end_matches(['!', '?'])
-                .to_string();
-        }
-    }
-    let mut fields = fields_str(s);
-    if ((fields.clone().len() as i64) > 0) {
-        return fields.clone()[((fields.clone().len() as i64) - 1) as usize].clone();
-    }
-    return "".to_string();
-    Default::default()
 }
 
 // 💡 processDecl は変数宣言を処理する
@@ -7171,7 +7382,7 @@ impl RevCtx {
                     } else {
                         split_top(&m[1], b',')
                     };
-                    'lp139: for (_, part) in decl_parts.into_iter().enumerate() {
+                    'lp139: for part in decl_parts.into_iter() {
                         let mut part = part;
                         part = trim_space(&part.clone());
                         let mut dm = re_captures(
@@ -7182,8 +7393,8 @@ impl RevCtx {
                             return Err(self.errf(format!("変数宣言が未対応です: {}", content)));
                         }
                         let mut err = split_unit(self.emit_decl(
-                            &(dm.clone()[(1) as usize].clone()),
-                            &(dm.clone()[(2) as usize].clone()),
+                            &(dm.clone()[1_usize].clone()),
+                            &(dm.clone()[2_usize].clone()),
                         ));
                         if err.clone().is_some() {
                             return err.clone().map_or(Ok(true), Err);
@@ -7197,16 +7408,16 @@ impl RevCtx {
                         &s.clone(),
                     );
                     if m.clone().is_empty() {
-                        if (&s.clone()).starts_with("let ") {
+                        if s.clone().starts_with("let ") {
                             return Err(self
                                 .errf(format!("変数宣言が未対応です（分割代入等）: {}", content)));
                         }
                         return Ok(false);
                     }
-                    if (m.clone()[(1) as usize].clone() == "_") {
-                        if (m.clone()[(2) as usize].clone() != "") {
+                    if (m.clone()[1_usize].clone() == "_") {
+                        if (m.clone()[2_usize].clone() != "") {
                             let (mut v, mut err) =
-                                split_result(self.expr(m.clone()[(2) as usize].clone()));
+                                split_result(self.expr(m.clone()[2_usize].clone()));
                             if err.clone().is_some() {
                                 return err.clone().map_or(Ok(true), Err);
                             }
@@ -7215,10 +7426,7 @@ impl RevCtx {
                         return Ok(true);
                     }
                     return self
-                        .emit_decl(
-                            &(m.clone()[(1) as usize].clone()),
-                            &(m.clone()[(2) as usize].clone()),
-                        )
+                        .emit_decl(&(m.clone()[1_usize].clone()), &(m.clone()[2_usize].clone()))
                         .map(|_| true);
                 }
                 "kotlin" | "swift" => {
@@ -7234,10 +7442,7 @@ impl RevCtx {
                         return Ok(false);
                     }
                     return self
-                        .emit_decl(
-                            &(m.clone()[(1) as usize].clone()),
-                            &(m.clone()[(2) as usize].clone()),
-                        )
+                        .emit_decl(&(m.clone()[1_usize].clone()), &(m.clone()[2_usize].clone()))
                         .map(|_| true);
                 }
                 "php" => {
@@ -7249,11 +7454,11 @@ impl RevCtx {
                     if (self.lang.clone() == "cpp") {
                         let mut m =
                             re_captures("^([A-Z]\\w*)\\s+(\\w+)(?:\\((.*)\\))?$", &s.clone());
-                        if !m.clone().is_empty() && m[1]!="V" {
+                        if !m.clone().is_empty() && m[1] != "V" {
                             let mut args = "".to_string();
-                            if (m.clone()[(3) as usize].clone() != "") {
+                            if (m.clone()[3_usize].clone() != "") {
                                 let (mut v, mut err) =
-                                    split_result(self.expr_list(m.clone()[(3) as usize].clone()));
+                                    split_result(self.expr_list(m.clone()[3_usize].clone()));
                                 if err.clone().is_some() {
                                     return err.clone().map_or(Ok(true), Err);
                                 }
@@ -7261,9 +7466,8 @@ impl RevCtx {
                             }
                             return self
                                 .emit_decl(
-                                    &(m.clone()[(2) as usize].clone()),
-                                    &(((m.clone()[(1) as usize].clone() + "(") + &args.clone())
-                                        + ")"),
+                                    &(m.clone()[2_usize].clone()),
+                                    &(((m.clone()[1_usize].clone() + "(") + &args.clone()) + ")"),
                                 )
                                 .map(|_| true);
                         }
@@ -7271,20 +7475,16 @@ impl RevCtx {
                     let mut m = re_captures(TYPE_DECL_RE, &s.clone());
                     if !m.clone().is_empty() {
                         // 💡 関数呼び出しや代入との誤認を避ける
-                        if (&(m.clone()[(2) as usize].clone())).contains("(") {
+                        if (m.clone()[2_usize].clone()).contains("(") {
                             return Ok(false);
                         }
                         return self
-                            .emit_decl(
-                                &(m.clone()[(2) as usize].clone()),
-                                &(m.clone()[(4) as usize].clone()),
-                            )
+                            .emit_decl(&(m.clone()[2_usize].clone()), &(m.clone()[4_usize].clone()))
                             .map(|_| true);
                     }
                     // 💡 ポインタ宣言
                     if re_match("^\\w+\\s*\\*\\s*\\w+", &s.clone()) {
-                        if ((&s.clone()).starts_with("char*")
-                            || (&s.clone()).starts_with("const char*"))
+                        if (s.clone().starts_with("char*") || s.clone().starts_with("const char*"))
                         {
                             let mut m = re_captures(
                                 "^(?:const\\s+)?char\\*\\s+(\\w+)(?:\\s*=\\s*(.+))?$",
@@ -7293,8 +7493,8 @@ impl RevCtx {
                             if !m.clone().is_empty() {
                                 return self
                                     .emit_decl(
-                                        &(m.clone()[(1) as usize].clone()),
-                                        &(m.clone()[(2) as usize].clone()),
+                                        &(m.clone()[1_usize].clone()),
+                                        &(m.clone()[2_usize].clone()),
                                     )
                                     .map(|_| true);
                             }
@@ -7327,11 +7527,11 @@ impl RevCtx {
                 .names
                 .insert(name.to_string(), true);
         }
-        if matches!(trim_space(rhs).as_str(),""|"null"|"nil"|"None") {
-            if let Some(raw)=self.static_inits.get(name).cloned() {
+        if matches!(trim_space(rhs).as_str(), "" | "null" | "nil" | "None") {
+            if let Some(raw) = self.static_inits.get(name).cloned() {
                 if !raw.is_empty() {
-                    let v=self.expr(raw)?;
-                    self.emit(&format!("let {} = {}",name,v));
+                    let v = self.expr(raw)?;
+                    self.emit(&format!("let {} = {}", name, v));
                     return Ok(());
                 }
             }
@@ -7386,8 +7586,8 @@ impl RevCtx {
         if (((((((self.lang.clone() == "java") || (self.lang.clone() == "csharp"))
             || (self.lang.clone() == "c"))
             || (self.lang.clone() == "cpp"))
-            && (&rhs.clone()).starts_with("{"))
-            && (&rhs.clone()).ends_with("}"))
+            && rhs.clone().starts_with("{"))
+            && rhs.clone().ends_with("}"))
             && (matching_close(&rhs.clone(), 0) == ((rhs.clone().len() as i64) - 1)))
         {
             let mut inner =
@@ -7397,37 +7597,37 @@ impl RevCtx {
             }
             let mut parts = split_top(&inner.clone(), b',');
             // 💡 {{"k", v}, ...} は辞書
-            if (&(trim_space(&(parts.clone()[(0) as usize].clone())))).starts_with("{") {
+            if (trim_space(&(parts.clone()[0_usize].clone()))).starts_with("{") {
                 let mut pairs: Vec<String> = Vec::new();
-                'lp140: for (_, p) in parts.clone().into_iter().enumerate() {
+                'lp140: for p in parts.clone().into_iter() {
                     let mut p = p;
                     p = trim_space(&p.clone());
-                    if ((&p.clone()).starts_with("{") && (&p.clone()).ends_with("}")) {
+                    if (p.clone().starts_with("{") && p.clone().ends_with("}")) {
                         let mut kv = split_top(
                             &(slice_str(&p.clone(), 1, ((p.clone().len() as i64) - 1))),
                             b',',
                         );
                         if ((kv.clone().len() as i64) == 2) {
                             let (mut k, mut err) =
-                                split_result(self.expr(kv.clone()[(0) as usize].clone()));
+                                split_result(self.expr(kv.clone()[0_usize].clone()));
                             if err.clone().is_some() {
                                 return err.clone().map_or(Ok("".to_string()), Err);
                             }
                             let (mut v, mut err) =
-                                split_result(self.expr(kv.clone()[(1) as usize].clone()));
+                                split_result(self.expr(kv.clone()[1_usize].clone()));
                             if err.clone().is_some() {
                                 return err.clone().map_or(Ok("".to_string()), Err);
                             }
-                            pairs.push(((k.clone() + ": ") + &v.clone()));
+                            pairs.push((k.clone() + ": ") + &v.clone());
                             continue 'lp140;
                         }
                     }
                     return Err(self.errf(format!("初期化子の形式が未対応です: {}", rhs.clone())));
                 }
-                return Ok((("{".to_string() + &((pairs).join(", "))) + "}"));
+                return Ok(("{".to_string() + &((pairs).join(", "))) + "}");
             }
             let mut elems: Vec<String> = Vec::new();
-            'lp141: for (_, p) in parts.clone().into_iter().enumerate() {
+            'lp141: for p in parts.clone().into_iter() {
                 let mut p = p;
                 let (mut v, mut err) = split_result(self.expr(p.clone()));
                 if err.clone().is_some() {
@@ -7435,7 +7635,7 @@ impl RevCtx {
                 }
                 elems.push(v.clone());
             }
-            return Ok((("[".to_string() + &((elems).join(", "))) + "]"));
+            return Ok(("[".to_string() + &((elems).join(", "))) + "]");
         }
         // 💡 new int[]{1, 2} / new List<object>{1, 2} / new ArrayList<>() 等
         let mut m = re_captures(
@@ -7443,15 +7643,15 @@ impl RevCtx {
             &rhs.clone(),
         );
         if !m.clone().is_empty() {
-            if (m.clone()[(1) as usize].clone() != "") {
-                return self.decl_rhs(m.clone()[(1) as usize].clone());
+            if (m.clone()[1_usize].clone() != "") {
+                return self.decl_rhs(m.clone()[1_usize].clone());
             }
-            if ((&rhs.clone()).contains("Map") || (&rhs.clone()).contains("Dictionary")) {
+            if (rhs.clone().contains("Map") || rhs.clone().contains("Dictionary")) {
                 return Ok("{}".to_string());
             }
-            if ((((&rhs.clone()).contains("List") || (&rhs.clone()).contains("Array"))
-                || (&rhs.clone()).contains("Vector"))
-                || (&rhs.clone()).contains("HashSet"))
+            if (((rhs.clone().contains("List") || rhs.clone().contains("Array"))
+                || rhs.clone().contains("Vector"))
+                || rhs.clone().contains("HashSet"))
             {
                 return Ok("[]".to_string());
             }
@@ -7489,7 +7689,7 @@ impl RevCtx {
             return err.clone().map_or(Ok("".to_string()), Err);
         }
         let mut parts: Vec<String> = Vec::new();
-        'lp142: for (_, l) in out.clone().into_iter().enumerate() {
+        'lp142: for l in out.clone().into_iter() {
             let mut l = l;
             parts.push(trim_space(&l.clone()));
         }
@@ -7538,7 +7738,7 @@ impl RevCtx {
     fn process_stmt(&mut self, content: &str) -> Result<(), String> {
         let mut s = strip_semi(content);
         // 💡 return
-        if ((s.clone() == "return") || (&s.clone()).starts_with("return ")) {
+        if ((s.clone() == "return") || s.clone().starts_with("return ")) {
             let mut rest = trim_space(&(trim_prefix(&s.clone(), "return")));
             if (rest.clone() == "") {
                 self.emit("return null");
@@ -7570,14 +7770,14 @@ impl RevCtx {
             self.emit(&s.clone());
             return Ok(());
         }
-        if ((&s.clone()).starts_with("break ") || (&s.clone()).starts_with("continue ")) {
+        if (s.clone().starts_with("break ") || s.clone().starts_with("continue ")) {
             return Err(self.errf(format!(
                 "ラベル付き break/continue は未対応です: {}",
                 content
             )));
         }
         // 💡 throw
-        if ((&s.clone()).starts_with("throw ") || (s.clone() == "throw")) {
+        if (s.clone().starts_with("throw ") || (s.clone() == "throw")) {
             let mut rest = trim_space(&(trim_prefix(&s.clone(), "throw")));
             if (rest.clone() == "") {
                 return Err(self.errf("再 throw は未対応です".to_string()));
@@ -7585,7 +7785,7 @@ impl RevCtx {
             // 💡 throw new Exception("msg") / throw Exception("msg") 等
             let mut m = re_captures("^(?:new\\s+)?(?:[\\w:]+\\.)?(?:Exception|RuntimeException|runtime_error|Error|UniThrow)\\s*\\((.*)\\)$", &rest.clone());
             if !m.clone().is_empty() {
-                let mut inner = trim_space(&(m.clone()[(1) as usize].clone()));
+                let mut inner = trim_space(&(m.clone()[1_usize].clone()));
                 inner = trim_prefix(&inner.clone(), "value:");
                 inner = trim_space(&inner.clone());
                 // 💡 生成コードの throw new RuntimeException(s("boom")) 等
@@ -7605,7 +7805,7 @@ impl RevCtx {
         }
         // 💡 PHP echo / print
         if ((self.lang.clone() == "php")
-            && ((&s.clone()).starts_with("echo ") || (&s.clone()).starts_with("print ")))
+            && (s.clone().starts_with("echo ") || s.clone().starts_with("print ")))
         {
             let mut rest = trim_space(&(slice_from(&s.clone(), (index_str(&s.clone(), " ") + 1))));
             // 💡 echo expr . "\n"; 生成形
@@ -7613,7 +7813,7 @@ impl RevCtx {
             // 💡 echo "caught\n"; 形式の末尾改行も落とす
             let mut m = re_captures("^\"(.*)\\\\n\"$", &rest.clone());
             if !m.clone().is_empty() {
-                rest = go_quote(&(m.clone()[(1) as usize].clone()));
+                rest = go_quote(&(m.clone()[1_usize].clone()));
             }
             let (mut v, mut err) = split_result(self.expr(rest.clone()));
             if err.clone().is_some() {
@@ -7626,7 +7826,7 @@ impl RevCtx {
         if ((self.lang.clone() == "cpp") && re_match("^(?:std::)?cout\\s*<<", &s.clone())) {
             let mut rest = re_replace_all("^(?:std::)?cout\\s*<<\\s*", &s.clone(), "");
             let mut parts: Vec<String> = Vec::new();
-            'lp144: for (_, p) in split_shift(&rest.clone()).into_iter().enumerate() {
+            'lp144: for p in split_shift(&rest.clone()).into_iter() {
                 let mut p = p;
                 p = trim_space(&p.clone());
                 if ((((p.clone() == "std::endl") || (p.clone() == "endl"))
@@ -7644,12 +7844,12 @@ impl RevCtx {
             if ((parts.clone().len() as i64) == 0) {
                 self.emit("print(\"\")");
             } else if ((parts.clone().len() as i64) == 1) {
-                self.emit(&(("print(".to_string() + &(parts.clone()[(0) as usize].clone())) + ")"));
+                self.emit(&(("print(".to_string() + &(parts.clone()[0_usize].clone())) + ")"));
             } else {
                 let mut strs: Vec<String> = Vec::new();
-                'lp145: for (_, p) in parts.clone().into_iter().enumerate() {
+                'lp145: for p in parts.clone().into_iter() {
                     let mut p = p;
-                    strs.push((("str(".to_string() + &p.clone()) + ")"));
+                    strs.push(("str(".to_string() + &p.clone()) + ")");
                 }
                 self.emit(&(("print(".to_string() + &((strs).join(" + "))) + ")"));
             }
@@ -7659,10 +7859,10 @@ impl RevCtx {
         let mut m = re_captures(INC_DEC_RE, &s.clone());
         if !m.clone().is_empty() {
             let mut op = "+".to_string();
-            if (m.clone()[(2) as usize].clone() == "--") {
+            if (m.clone()[2_usize].clone() == "--") {
                 op = "-".to_string();
             }
-            let (mut t, mut err) = split_result(self.expr(m.clone()[(1) as usize].clone()));
+            let (mut t, mut err) = split_result(self.expr(m.clone()[1_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
@@ -7672,10 +7872,10 @@ impl RevCtx {
         let mut m = re_captures(PRE_INC_DEC_RE, &s.clone());
         if !m.clone().is_empty() {
             let mut op = "+".to_string();
-            if (m.clone()[(1) as usize].clone() == "--") {
+            if (m.clone()[1_usize].clone() == "--") {
                 op = "-".to_string();
             }
-            let (mut t, mut err) = split_result(self.expr(m.clone()[(2) as usize].clone()));
+            let (mut t, mut err) = split_result(self.expr(m.clone()[2_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
@@ -7686,7 +7886,7 @@ impl RevCtx {
         let mut m = re_captures(PUSH_STMT_RE, &s.clone());
         if (!m.clone().is_empty() && (matching_close(&s.clone(), index_str(&s.clone(), "(")) >= 0))
         {
-            let mut recv_raw = trim_space(&(m.clone()[(1) as usize].clone()));
+            let mut recv_raw = trim_space(&(m.clone()[1_usize].clone()));
             // 💡 レシーバが単純な形のときだけ対象にする
             if re_match(
                 TARGET_RE,
@@ -7696,7 +7896,7 @@ impl RevCtx {
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok(()), Err);
                 }
-                let (mut arg, mut err) = split_result(self.expr(m.clone()[(3) as usize].clone()));
+                let (mut arg, mut err) = split_result(self.expr(m.clone()[3_usize].clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok(()), Err);
                 }
@@ -7709,16 +7909,16 @@ impl RevCtx {
         }
         // 💡 複合代入
         let mut m = re_captures(COMPOUND_ASSIGN_RE, &s.clone());
-        if (!m.clone().is_empty() && self.valid_target(m.clone()[(1) as usize].clone())) {
-            let mut op = m.clone()[(2) as usize].clone();
+        if (!m.clone().is_empty() && self.valid_target(m.clone()[1_usize].clone())) {
+            let mut op = m.clone()[2_usize].clone();
             if (op.clone() == ".") {
                 op = "+".to_string();
             }
-            let (mut t, mut err) = split_result(self.expr(m.clone()[(1) as usize].clone()));
+            let (mut t, mut err) = split_result(self.expr(m.clone()[1_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
-            let (mut v, mut err) = split_result(self.expr(m.clone()[(3) as usize].clone()));
+            let (mut v, mut err) = split_result(self.expr(m.clone()[3_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
@@ -7731,30 +7931,34 @@ impl RevCtx {
         }
         // 💡 通常の代入
         let mut m = re_captures(PLAIN_ASSIGN_RE, &s.clone());
-        if (!m.clone().is_empty() && self.valid_target(m.clone()[(1) as usize].clone())) {
-            let mut t_raw = trim_space(&(m.clone()[(1) as usize].clone()));
+        if (!m.clone().is_empty() && self.valid_target(m.clone()[1_usize].clone())) {
+            let mut t_raw = trim_space(&(m.clone()[1_usize].clone()));
             let (mut t, mut err) = split_result(self.expr(t_raw.clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
-            let (mut v, mut err) = split_result(self.decl_rhs(m.clone()[(2) as usize].clone()));
+            let (mut v, mut err) = split_result(self.decl_rhs(m.clone()[2_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
-            if self.cur_fn=="init" && v=="null" && !self.class_stack.is_empty() {
-                let mm=re_captures(r"^this\.(\w+)$",&t);
+            if self.cur_fn == "init" && v == "null" && !self.class_stack.is_empty() {
+                let mm = re_captures(r"^this\.(\w+)$", &t);
                 if !mm.is_empty() {
-                    let cls=self.class_stack.last().unwrap().name.clone();
-                    let depth_before=self.class_stack.last().unwrap().depth_before;
-                    let entry=self.class_fields.entry(cls).or_default();
+                    let cls = self.class_stack.last().unwrap().name.clone();
+                    let depth_before = self.class_stack.last().unwrap().depth_before;
+                    let entry = self.class_fields.entry(cls).or_default();
                     if !entry.get(&mm[1]).copied().unwrap_or(false) {
-                        entry.insert(mm[1].clone(),true);
-                        let out_idx=self.ruby_class_out_idx;
-                        let cnt=*self.ruby_inserted.get(&out_idx).unwrap_or(&0);
-                        self.ruby_inserted.insert(out_idx,cnt+1);
-                        let pos=out_idx+1+cnt;
-                        let line=format!("{}let {}","    ".repeat((depth_before+1).max(0) as usize),mm[1]);
-                        self.out.insert(pos,line);
+                        entry.insert(mm[1].clone(), true);
+                        let out_idx = self.ruby_class_out_idx;
+                        let cnt = *self.ruby_inserted.get(&out_idx).unwrap_or(&0);
+                        self.ruby_inserted.insert(out_idx, cnt + 1);
+                        let pos = out_idx + 1 + cnt;
+                        let line = format!(
+                            "{}let {}",
+                            "    ".repeat((depth_before + 1).max(0) as usize),
+                            mm[1]
+                        );
+                        self.out.insert(pos, line);
                     }
                     return Ok(());
                 }
@@ -7823,7 +8027,7 @@ fn split_shift(s: &str) -> Vec<String> {
                     depth -= 1;
                 }
                 _ => {
-                    if ((depth == 0) && (&(slice_from(s, i))).starts_with("<<")) {
+                    if ((depth == 0) && (slice_from(s, i)).starts_with("<<")) {
                         parts.push(slice_str(s, start, i));
                         i += 1;
                         start = (i + 1);
@@ -7934,8 +8138,10 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
     let mut c = new_rev_ctx("ruby", src);
     c.generated = c.generated || was_generated;
     for line in src.split('\n') {
-        let m=re_captures(r"^([A-Z]\w*_\w+)\s*=",line.trim());
-        if !m.is_empty() { c.static_vars.insert(m[1].clone(),true); }
+        let m = re_captures(r"^([A-Z]\w*_\w+)\s*=", line.trim());
+        if !m.is_empty() {
+            c.static_vars.insert(m[1].clone(), true);
+        }
     }
     let mut lines = rev_lines(src.to_string(), true);
     let mut stack: Vec<String> = Vec::new();
@@ -7969,7 +8175,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
             skip_ruby = 1;
             continue 'lp149;
         }
-        'lp150: for (_, u) in vec![
+        'lp150: for u in vec![
             "require".to_string(),
             "require_relative".to_string(),
             "include ".to_string(),
@@ -7989,18 +8195,21 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
             "END".to_string(),
         ]
         .into_iter()
-        .enumerate()
         {
             let mut u = u;
-            if (&content.clone()).starts_with(&u.clone()) {
+            if content.clone().starts_with(&u.clone()) {
                 if matches!(
                     u.as_str(),
                     "attr_reader" | "attr_writer" | "private" | "protected" | "public"
                 ) {
                     break 'lp150;
                 }
-                if matches!(u.as_str(),"require"|"require_relative") {
-                    return Err(c.errf(format!("{} は未対応です（UniLangにモジュール機構がありません）: {}",trim_space(&u),content)));
+                if matches!(u.as_str(), "require" | "require_relative") {
+                    return Err(c.errf(format!(
+                        "{} は未対応です（UniLangにモジュール機構がありません）: {}",
+                        trim_space(&u),
+                        content
+                    )));
                 }
                 return Err(c.errf(format!("{} は未対応です", trim_space(&u.clone()))));
             }
@@ -8010,19 +8219,19 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
         {
             continue 'lp149;
         }
-        if (((&content.clone()).starts_with("attr_accessor")
-            || (&content.clone()).starts_with("attr_reader"))
-            || (&content.clone()).starts_with("attr_writer"))
+        if ((content.clone().starts_with("attr_accessor")
+            || content.clone().starts_with("attr_reader"))
+            || content.clone().starts_with("attr_writer"))
         {
-            if let Some(sp)=content.find(' ') {
-                for part in content[sp+1..].split(',') {
-                    let name=part.trim().trim_start_matches(':').trim().to_string();
-                    if re_match(IDENT_RE,&name) && !c.class_stack.is_empty() {
-                        let cls=c.class_stack.last().unwrap().name.clone();
-                        let entry=c.class_fields.entry(cls).or_default();
+            if let Some(sp) = content.find(' ') {
+                for part in content[sp + 1..].split(',') {
+                    let name = part.trim().trim_start_matches(':').trim().to_string();
+                    if re_match(IDENT_RE, &name) && !c.class_stack.is_empty() {
+                        let cls = c.class_stack.last().unwrap().name.clone();
+                        let entry = c.class_fields.entry(cls).or_default();
                         if !entry.get(&name).copied().unwrap_or(false) {
-                            entry.insert(name.clone(),true);
-                            c.emit(&format!("let {}",name));
+                            entry.insert(name.clone(), true);
+                            c.emit(&format!("let {}", name));
                         }
                     }
                 }
@@ -8030,41 +8239,44 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
             continue 'lp149;
         }
         {
-            let m=re_captures(r"^(\w+)\s*=\s*(.+)\.(map|select|filter)\s*\{\s*\|(\w+)\|\s*(.+)\}$",&content);
+            let m = re_captures(
+                r"^(\w+)\s*=\s*(.+)\.(map|select|filter)\s*\{\s*\|(\w+)\|\s*(.+)\}$",
+                &content,
+            );
             if !m.is_empty() {
-                let recv=c.expr(m[2].trim().to_string())?;
-                let body=c.expr(m[5].trim().to_string())?;
-                c.declared.insert(m[4].clone(),true);
+                let recv = c.expr(m[2].trim().to_string())?;
+                let body = c.expr(m[5].trim().to_string())?;
+                c.declared.insert(m[4].clone(), true);
                 if !c.declared.get(&m[1]).copied().unwrap_or(false) {
-                    c.declared.insert(m[1].clone(),true);
-                    c.emit(&format!("let {} = []",m[1]));
+                    c.declared.insert(m[1].clone(), true);
+                    c.emit(&format!("let {} = []", m[1]));
                 } else {
-                    c.emit(&format!("{} = []",m[1]));
+                    c.emit(&format!("{} = []", m[1]));
                 }
-                c.open_block(format!("for {} in {} {{",m[4],recv),Some(String::new()));
-                if m[3]=="map" {
-                    c.emit(&format!("{} = push({}, {})",m[1],m[1],body));
+                c.open_block(format!("for {} in {} {{", m[4], recv), Some(String::new()));
+                if m[3] == "map" {
+                    c.emit(&format!("{} = push({}, {})", m[1], m[1], body));
                 } else {
-                    c.open_block(format!("if {} {{",body),None);
-                    c.emit(&format!("{} = push({}, {})",m[1],m[1],m[4]));
+                    c.open_block(format!("if {} {{", body), None);
+                    c.emit(&format!("{} = push({}, {})", m[1], m[1], m[4]));
                     c.close_block();
                 }
                 c.close_block();
                 continue 'lp149;
             }
         }
-        if ((&content.clone()).contains(" do |") || (&content.clone()).ends_with(" do")) {
+        if (content.clone().contains(" do |") || content.clone().ends_with(" do")) {
             // 💡 xs.each do |x| 形式
             let mut m = re_captures("^(.+)\\.each\\s+do\\s*\\|(\\w+)\\|$", &content.clone());
             if !m.clone().is_empty() {
-                let (mut iter, mut err) = split_result(c.expr(m.clone()[(1) as usize].clone()));
+                let (mut iter, mut err) = split_result(c.expr(m.clone()[1_usize].clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
                 }
-                c.declared.insert(m.clone()[(2) as usize].clone(), true);
+                c.declared.insert(m.clone()[2_usize].clone(), true);
                 let mut inc = "".to_string();
                 c.open_block(
-                    (((("for ".to_string() + &(m.clone()[(2) as usize].clone())) + " in ")
+                    (((("for ".to_string() + &(m.clone()[2_usize].clone())) + " in ")
                         + &iter.clone())
                         + " {"),
                     Some(inc.clone()),
@@ -8086,46 +8298,59 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                     stack.truncate(stack.len() - 1);
                     c.close_block();
                 }
-                if stack.last().map(|k| k.as_str())==Some("def") && !c.out.is_empty() {
-                    let last=c.out.last().unwrap().clone();
-                    let trimmed=last.trim().to_string();
-                    let indent_len=last.len()-last.trim_start_matches(' ').len();
-                    if indent_len==(c.depth*4) as usize && trimmed!="}"
-                        && !trimmed.starts_with("return") && !trimmed.starts_with("print(")
-                        && !trimmed.starts_with("let ") && !trimmed.starts_with("if ")
-                        && !trimmed.starts_with("for ") && !trimmed.starts_with("while ")
-                        && !trimmed.starts_with("throw") && trimmed!="break" && trimmed!="continue"
-                        && !trimmed.contains(" = ") {
-                        let indent=" ".repeat(indent_len);
-                        if let Some(l)=c.out.last_mut() { *l=format!("{}return {}",indent,trimmed); }
+                if stack.last().map(|k| k.as_str()) == Some("def") && !c.out.is_empty() {
+                    let last = c.out.last().unwrap().clone();
+                    let trimmed = last.trim().to_string();
+                    let indent_len = last.len() - last.trim_start_matches(' ').len();
+                    if indent_len == (c.depth * 4) as usize
+                        && trimmed != "}"
+                        && !trimmed.starts_with("return")
+                        && !trimmed.starts_with("print(")
+                        && !trimmed.starts_with("let ")
+                        && !trimmed.starts_with("if ")
+                        && !trimmed.starts_with("for ")
+                        && !trimmed.starts_with("while ")
+                        && !trimmed.starts_with("throw")
+                        && trimmed != "break"
+                        && trimmed != "continue"
+                        && !trimmed.contains(" = ")
+                    {
+                        let indent = " ".repeat(indent_len);
+                        if let Some(l) = c.out.last_mut() {
+                            *l = format!("{}return {}", indent, trimmed);
+                        }
                     }
                 }
-                if stack.last().map(|k| k.as_str())==Some("def") { c.cur_fn=String::new(); }
+                if stack.last().map(|k| k.as_str()) == Some("def") {
+                    c.cur_fn = String::new();
+                }
                 stack.truncate(stack.len() - 1);
                 c.close_block();
             } else if re_match("^class\\s+(\\w+)(?:\\s*<\\s*(\\w+))?$", &content.clone()) {
                 let mut m = re_captures("^class\\s+(\\w+)(?:\\s*<\\s*(\\w+))?$", &content.clone());
-                let mut header = ("class ".to_string() + &(m.clone()[(1) as usize].clone()));
-                if (m.clone()[(2) as usize].clone() != "") {
-                    header
-                        .push_str(&(" extends ".to_string() + &(m.clone()[(2) as usize].clone())));
+                let mut header = ("class ".to_string() + &(m.clone()[1_usize].clone()));
+                if (m.clone()[2_usize].clone() != "") {
+                    header.push_str(&(" extends ".to_string() + &(m.clone()[2_usize].clone())));
                 }
                 c.class_stack.push(RevClass {
-                    name: m.clone()[(1) as usize].clone(),
+                    name: m.clone()[1_usize].clone(),
                     depth_before: c.depth,
                 });
                 c.emit(&(header.clone() + " {"));
                 c.ruby_class_out_idx = c.out.len() - 1;
                 c.depth += 1;
                 stack.push("class".to_string());
-            } else if re_match(r"^(async\s+)?def\s+(?:self\.)?(\w+)(?:\((.*)\))?$", &content) {
-                let mut m = re_captures(r"^(async\s+)?def\s+(self\.)?(\w+)(?:\((.*)\))?$", &content);
+            } else if re_match(
+                r"^(async\s+)?def\s+(?:self\.)?(\w+)(?:\((.*)\))?$",
+                &content,
+            ) {
+                let mut m =
+                    re_captures(r"^(async\s+)?def\s+(self\.)?(\w+)(?:\((.*)\))?$", &content);
                 let mut name = m[3].clone();
                 if (name.clone() == "initialize") {
                     name = "init".to_string();
                 }
-                let (mut params, mut err) =
-                    split_result(c.parse_params_ruby(m[4].clone()));
+                let (mut params, mut err) = split_result(c.parse_params_ruby(m[4].clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
                 }
@@ -8163,15 +8388,15 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                     None,
                 );
                 stack.push("def".to_string());
-            } else if (&content.clone()).starts_with("def ") {
+            } else if content.clone().starts_with("def ") {
                 return Err(c.errf(format!(
                     "メソッド定義の形式が未対応です: {}",
                     content.clone()
                 )));
             } else if (re_match("^if\\s+(.+)$", &content.clone())
-                && (!(&content.clone()).contains(" then ")))
+                && (!content.clone().contains(" then ")))
             {
-                let mut cond = re_captures("^if\\s+(.+)$", &content.clone())[(1) as usize].clone();
+                let mut cond = re_captures("^if\\s+(.+)$", &content.clone())[1_usize].clone();
                 let (mut v, mut err) = split_result(c.expr(cond.clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
@@ -8179,8 +8404,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 c.open_block((("if ".to_string() + &v.clone()) + " {"), None);
                 stack.push("if".to_string());
             } else if re_match("^unless\\s+(.+)$", &content.clone()) {
-                let mut cond =
-                    re_captures("^unless\\s+(.+)$", &content.clone())[(1) as usize].clone();
+                let mut cond = re_captures("^unless\\s+(.+)$", &content.clone())[1_usize].clone();
                 let (mut v, mut err) = split_result(c.expr(cond.clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
@@ -8188,8 +8412,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 c.open_block((("if !(".to_string() + &v.clone()) + ") {"), None);
                 stack.push("if".to_string());
             } else if re_match("^elsif\\s+(.+)$", &content.clone()) {
-                let mut cond =
-                    re_captures("^elsif\\s+(.+)$", &content.clone())[(1) as usize].clone();
+                let mut cond = re_captures("^elsif\\s+(.+)$", &content.clone())[1_usize].clone();
                 let (mut v, mut err) = split_result(c.expr(cond.clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
@@ -8198,7 +8421,10 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 c.emit(&(("} else if ".to_string() + &v.clone()) + " {"));
                 c.depth += 1;
             } else if (content.clone() == "else") {
-                if matches!(stack.last().map(|k| k.as_str()), Some("when") | Some("case")) {
+                if matches!(
+                    stack.last().map(|k| k.as_str()),
+                    Some("when") | Some("case")
+                ) {
                     if stack.last().map(|k| k.as_str()) == Some("when") {
                         c.depth -= 1;
                         c.emit("}");
@@ -8212,8 +8438,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                     c.depth += 1;
                 }
             } else if re_match("^while\\s+(.+)$", &content.clone()) {
-                let mut cond =
-                    re_captures("^while\\s+(.+)$", &content.clone())[(1) as usize].clone();
+                let mut cond = re_captures("^while\\s+(.+)$", &content.clone())[1_usize].clone();
                 let (mut v, mut err) = split_result(c.expr(cond.clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
@@ -8225,8 +8450,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 );
                 stack.push("while".to_string());
             } else if re_match("^until\\s+(.+)$", &content.clone()) {
-                let mut cond =
-                    re_captures("^until\\s+(.+)$", &content.clone())[(1) as usize].clone();
+                let mut cond = re_captures("^until\\s+(.+)$", &content.clone())[1_usize].clone();
                 let (mut v, mut err) = split_result(c.expr(cond.clone()));
                 if err.clone().is_some() {
                     return err.clone().map_or(Ok("".to_string()), Err);
@@ -8239,7 +8463,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 stack.push("while".to_string());
             } else if re_match("^for\\s+(\\w+)\\s+in\\s+(.+)$", &content.clone()) {
                 let mut m = re_captures("^for\\s+(\\w+)\\s+in\\s+(.+)$", &content.clone());
-                let mut iter = trim_space(&(m.clone()[(2) as usize].clone()));
+                let mut iter = trim_space(&(m.clone()[2_usize].clone()));
                 iter = trim_suffix(&iter.clone(), ".to_a");
                 let mut iter_uni = String::new();
                 let (mut r, mut ok, mut err) = split_result2(c.range_expr_ruby(iter.clone()));
@@ -8254,10 +8478,10 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                     }
                     iter_uni = v.clone();
                 }
-                c.declared.insert(m.clone()[(1) as usize].clone(), true);
+                c.declared.insert(m.clone()[1_usize].clone(), true);
                 let mut inc = "".to_string();
                 c.open_block(
-                    (((("for ".to_string() + &(m.clone()[(1) as usize].clone())) + " in ")
+                    (((("for ".to_string() + &(m.clone()[1_usize].clone())) + " in ")
                         + &iter_uni.clone())
                         + " {"),
                     Some(inc.clone()),
@@ -8266,7 +8490,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
             } else if (content.clone() == "begin") {
                 c.open_block("try {".to_string(), None);
                 stack.push("begin".to_string());
-            } else if (&content.clone()).starts_with("rescue") {
+            } else if content.clone().starts_with("rescue") {
                 let mut m = re_captures(
                     "^rescue(?:\\s+[\\w:]+)?(?:\\s*=>\\s*(\\w+))?$",
                     &content.clone(),
@@ -8274,7 +8498,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 if m.clone().is_empty() {
                     return Err(c.errf(format!("rescue の形式が未対応です: {}", content.clone())));
                 }
-                let mut var_name = m.clone()[(1) as usize].clone();
+                let mut var_name = m.clone()[1_usize].clone();
                 if (var_name.clone() == "") {
                     var_name = "_e".to_string();
                 }
@@ -8287,13 +8511,13 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 c.depth -= 1;
                 c.emit("} finally {");
                 c.depth += 1;
-            } else if content.starts_with("case ") {
-                let subj = content["case ".len()..].trim().to_string();
+            } else if let Some(after) = content.strip_prefix("case ") {
+                let subj = after.trim().to_string();
                 let v = c.expr(subj)?;
                 c.open_block(format!("switch {} {{", v), None);
                 stack.push("case".to_string());
-            } else if content.starts_with("when ") {
-                let vals = content["when ".len()..].trim().to_string();
+            } else if let Some(after) = content.strip_prefix("when ") {
+                let vals = after.trim().to_string();
                 let mut out: Vec<String> = Vec::new();
                 for part in split_top(&vals, b',') {
                     out.push(c.expr(part.trim().to_string())?);
@@ -8305,7 +8529,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                 }
                 c.open_block(format!("case {} {{", out.join(", ")), None);
                 stack.push("when".to_string());
-            } else if (&content.clone()).starts_with("raise") {
+            } else if content.clone().starts_with("raise") {
                 let mut rest = trim_space(&(trim_prefix(&content.clone(), "raise")));
                 if (rest.clone() == "") {
                     return Err(c.errf("再 raise は未対応です".to_string()));
@@ -8315,14 +8539,14 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
                     &rest.clone(),
                 );
                 if !m.clone().is_empty() {
-                    rest = m.clone()[(1) as usize].clone();
+                    rest = m.clone()[1_usize].clone();
                 } else {
                     let mut m = re_captures(
                         "^(?:Exception|RuntimeError|StandardError)(?:\\.new)?\\((.*)\\)$",
                         &rest.clone(),
                     );
                     if !m.clone().is_empty() {
-                        rest = m.clone()[(1) as usize].clone();
+                        rest = m.clone()[1_usize].clone();
                     }
                 }
                 let (mut v, mut err) = split_result(c.expr(rest.clone()));
@@ -8341,7 +8565,7 @@ pub fn ruby_to_uni(src: &str) -> Result<String, String> {
     if (((stack.clone().len() as i64) > 0) || (c.depth != 0)) {
         return Err("ruby逆変換: end が不足しています".to_string());
     }
-    return Ok(((c.out).join("\n") + "\n"));
+    return Ok((c.out).join("\n") + "\n");
     Ok(Default::default())
 }
 
@@ -8360,11 +8584,11 @@ impl RevCtx {
             return Ok(Vec::new());
         }
         let mut out: Vec<String> = Vec::new();
-        'lp152: for (_, p) in split_top(&s.clone(), b',').into_iter().enumerate() {
+        'lp152: for p in split_top(&s.clone(), b',').into_iter() {
             let mut p = p;
             p = trim_space(&p.clone());
-            if ((contains_any(&p.clone(), "*&") || (&p.clone()).contains("="))
-                || (&p.clone()).contains(":"))
+            if ((contains_any(&p.clone(), "*&") || p.clone().contains("="))
+                || p.clone().contains(":"))
             {
                 return Err(self.errf(format!(
                     "引数が未対応です（既定値・可変長・キーワード）: {}",
@@ -8395,17 +8619,17 @@ impl RevCtx {
         iter = trim_space(&(unwrap_outer(iter.clone())));
         let mut m = re_captures("^0\\.\\.\\.(.+)$", &iter.clone());
         if !m.clone().is_empty() {
-            let (mut v, mut err) = split_result(self.expr(m.clone()[(1) as usize].clone()));
+            let (mut v, mut err) = split_result(self.expr(m.clone()[1_usize].clone()));
             return err
                 .clone()
                 .map_or(Ok(((("range(".to_string() + &v.clone()) + ")"), true)), Err);
         }
         let mut m = re_captures("^0\\.\\.(\\d+)$", &iter.clone());
         if !m.clone().is_empty() {
-            let (mut n, _) = split_result(atoi(&(m.clone()[(1) as usize].clone())));
+            let (mut n, _) = split_result(atoi(&(m.clone()[1_usize].clone())));
             return Ok((format!("range({})", (n + 1)), true));
         }
-        if (&iter.clone()).contains("..") {
+        if iter.clone().contains("..") {
             return Err(self.errf(format!(
                 "0 始まり以外の範囲式は未対応です: {}",
                 iter.clone()
@@ -8425,6 +8649,7 @@ impl RevCtx {
         unreachable_code,
         unused_assignments
     )]
+    #[allow(clippy::only_used_in_recursion)]
     fn ruby_stmt(&mut self, content: &str, lines: &[String], mut idx: i64) -> Result<(), String> {
         let mut s = content.to_string();
         if !self.class_stack.is_empty() {
@@ -8442,15 +8667,15 @@ impl RevCtx {
                 if !(j >= 0) {
                     break;
                 }
-                if (&(self.out[(j) as usize].clone())).contains("catch _ex") {
+                if (self.out[(j) as usize].clone()).contains("catch _ex") {
                     let __t1 = (j) as usize;
                     self.out[__t1] = replace_n_str(
                         &(self.out[(j) as usize].clone()),
                         "catch _ex",
-                        &("catch ".to_string() + &(m.clone()[(1) as usize].clone())),
+                        &("catch ".to_string() + &(m.clone()[1_usize].clone())),
                         1,
                     );
-                    self.declared.insert(m.clone()[(1) as usize].clone(), true);
+                    self.declared.insert(m.clone()[1_usize].clone(), true);
                     return Ok(());
                 }
                 j -= 1;
@@ -8459,17 +8684,16 @@ impl RevCtx {
         }
         // 💡 修飾子 if/unless
         let mut m = re_captures("^(.+?)\\s+(if|unless)\\s+(.+)$", &s.clone());
-        if (!m.clone().is_empty() && (!(&(m.clone()[(1) as usize].clone())).contains("="))) {
-            let (mut cond, mut err) = split_result(self.expr(m.clone()[(3) as usize].clone()));
+        if (!m.clone().is_empty() && (!(m.clone()[1_usize].clone()).contains("="))) {
+            let (mut cond, mut err) = split_result(self.expr(m.clone()[3_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
-            if (m.clone()[(2) as usize].clone() == "unless") {
+            if (m.clone()[2_usize].clone() == "unless") {
                 cond = (("!(".to_string() + &cond.clone()) + ")");
             }
             self.open_block((("if ".to_string() + &cond.clone()) + " {"), None);
-            let mut err =
-                split_unit(self.ruby_stmt(&(m.clone()[(1) as usize].clone()), lines, idx));
+            let mut err = split_unit(self.ruby_stmt(&(m.clone()[1_usize].clone()), lines, idx));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
@@ -8479,9 +8703,9 @@ impl RevCtx {
         // 💡 puts / print / p
         let mut m = re_captures("^(?:puts|print|p)\\s+(.+)$", &s.clone());
         if (!m.clone().is_empty()
-            && (!(&(trim_space(&(m.clone()[(1) as usize].clone())))).starts_with("=")))
+            && (!(trim_space(&(m.clone()[1_usize].clone()))).starts_with("=")))
         {
-            let (mut v, mut err) = split_result(self.expr(m.clone()[(1) as usize].clone()));
+            let (mut v, mut err) = split_result(self.expr(m.clone()[1_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
@@ -8493,7 +8717,7 @@ impl RevCtx {
             return Ok(());
         }
         // 💡 return / break / continue / next
-        if ((s.clone() == "return") || (&s.clone()).starts_with("return ")) {
+        if ((s.clone() == "return") || s.clone().starts_with("return ")) {
             let mut rest = trim_space(&(trim_prefix(&s.clone(), "return")));
             if (rest.clone() == "") {
                 self.emit("return null");
@@ -8516,18 +8740,17 @@ impl RevCtx {
         }
         // 💡 複合代入
         let mut m = re_captures(COMPOUND_ASSIGN_RE, &s.clone());
-        if (!m.clone().is_empty() && self.valid_target_ruby(m.clone()[(1) as usize].clone())) {
-            let (mut t, mut err) = split_result(self.expr(m.clone()[(1) as usize].clone()));
+        if (!m.clone().is_empty() && self.valid_target_ruby(m.clone()[1_usize].clone())) {
+            let (mut t, mut err) = split_result(self.expr(m.clone()[1_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
-            let (mut v, mut err) = split_result(self.expr(m.clone()[(3) as usize].clone()));
+            let (mut v, mut err) = split_result(self.expr(m.clone()[3_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
             self.emit(
-                &(((((((t.clone() + " = ") + &t.clone()) + " ")
-                    + &(m.clone()[(2) as usize].clone()))
+                &(((((((t.clone() + " = ") + &t.clone()) + " ") + &(m.clone()[2_usize].clone()))
                     + " (")
                     + &v.clone())
                     + ")"),
@@ -8536,38 +8759,46 @@ impl RevCtx {
         }
         // 💡 代入（初出は let）
         let mut m = re_captures(PLAIN_ASSIGN_RE, &s.clone());
-        if (!m.clone().is_empty() && self.valid_target_ruby(m.clone()[(1) as usize].clone())) {
-            let mut t_raw = trim_space(&(m.clone()[(1) as usize].clone()));
+        if (!m.clone().is_empty() && self.valid_target_ruby(m.clone()[1_usize].clone())) {
+            let mut t_raw = trim_space(&(m.clone()[1_usize].clone()));
             let (mut t, mut err) = split_result(self.expr(t_raw.clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
-            let (mut v, mut err) = split_result(self.expr(m.clone()[(2) as usize].clone()));
+            let (mut v, mut err) = split_result(self.expr(m.clone()[2_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
-            if self.cur_fn=="init" && v=="null" && !self.class_stack.is_empty() {
-                let m=re_captures(r"^this\.(\w+)$",&t);
+            if self.cur_fn == "init" && v == "null" && !self.class_stack.is_empty() {
+                let m = re_captures(r"^this\.(\w+)$", &t);
                 if !m.is_empty() {
-                    let cls=self.class_stack.last().unwrap().name.clone();
-                    let entry=self.class_fields.entry(cls).or_default();
+                    let cls = self.class_stack.last().unwrap().name.clone();
+                    let entry = self.class_fields.entry(cls).or_default();
                     if !entry.get(&m[1]).copied().unwrap_or(false) {
-                        entry.insert(m[1].clone(),true);
-                        let out_idx=self.ruby_class_out_idx;
-                        let cnt=*self.ruby_inserted.get(&out_idx).unwrap_or(&0);
-                        self.ruby_inserted.insert(out_idx,cnt+1);
-                        let pos=out_idx+1+cnt;
-                        let line=format!("{}let {}","    ".repeat((self.depth-1).max(0) as usize),m[1]);
-                        self.out.insert(pos,line);
+                        entry.insert(m[1].clone(), true);
+                        let out_idx = self.ruby_class_out_idx;
+                        let cnt = *self.ruby_inserted.get(&out_idx).unwrap_or(&0);
+                        self.ruby_inserted.insert(out_idx, cnt + 1);
+                        let pos = out_idx + 1 + cnt;
+                        let line = format!(
+                            "{}let {}",
+                            "    ".repeat((self.depth - 1).max(0) as usize),
+                            m[1]
+                        );
+                        self.out.insert(pos, line);
                     }
                     return Ok(());
                 }
             }
-            if re_match(IDENT_RE,&t) && self.static_vars.get(&t).copied().unwrap_or(false) && self.depth==0 && !self.static_var_emitted.get(&t).copied().unwrap_or(false) {
-                self.static_var_emitted.insert(t.clone(),true);
-                self.declared.insert(t.clone(),true);
-                self.track_var_class(&t.clone(),v.clone());
-                self.emit(&format!("let {} = {}",t,v));
+            if re_match(IDENT_RE, &t)
+                && self.static_vars.get(&t).copied().unwrap_or(false)
+                && self.depth == 0
+                && !self.static_var_emitted.get(&t).copied().unwrap_or(false)
+            {
+                self.static_var_emitted.insert(t.clone(), true);
+                self.declared.insert(t.clone(), true);
+                self.track_var_class(&t.clone(), v.clone());
+                self.emit(&format!("let {} = {}", t, v));
                 return Ok(());
             }
             if (re_match(IDENT_RE, &t.clone())
@@ -8588,11 +8819,11 @@ impl RevCtx {
         // 💡 push 系
         let mut m = re_captures(PUSH_STMT_RE, &s.clone());
         if !m.clone().is_empty() {
-            let (mut recv, mut err) = split_result(self.expr(m.clone()[(1) as usize].clone()));
+            let (mut recv, mut err) = split_result(self.expr(m.clone()[1_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
-            let (mut arg, mut err) = split_result(self.expr(m.clone()[(3) as usize].clone()));
+            let (mut arg, mut err) = split_result(self.expr(m.clone()[3_usize].clone()));
             if err.clone().is_some() {
                 return err.clone().map_or(Ok(()), Err);
             }
@@ -8623,7 +8854,7 @@ impl RevCtx {
     )]
     fn valid_target_ruby(&mut self, mut t: String) -> bool {
         t = trim_space(&t.clone());
-        if ((&t.clone()).starts_with("@@") || (&t.clone()).starts_with("$")) {
+        if (t.clone().starts_with("@@") || t.clone().starts_with("$")) {
             return false;
         }
         t = re_replace_all("@(\\w+)", &t.clone(), "this.$1");

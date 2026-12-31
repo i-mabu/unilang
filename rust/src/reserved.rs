@@ -781,11 +781,10 @@ impl Renamer {
                     self.collect(&Node::Fn(m.clone()));
                 }
             }
-            Node::Return { val } => {
-                if let Some(v) = val {
-                    self.collect(v);
-                }
+            Node::Return { val: Some(v) } => {
+                self.collect(v);
             }
+            Node::Return { val: None } => {}
             Node::Throw(v) => self.collect(v),
             Node::Try {
                 body,
@@ -928,11 +927,10 @@ impl Renamer {
                     self.walk_fn(m, false);
                 }
             }
-            Node::Return { val } => {
-                if let Some(v) = val {
-                    self.walk(v);
-                }
+            Node::Return { val: Some(v) } => {
+                self.walk(v);
             }
+            Node::Return { val: None } => {}
             Node::Throw(v) => self.walk(v),
             Node::Try {
                 body,

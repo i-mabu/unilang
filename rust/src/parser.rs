@@ -40,7 +40,11 @@ fn quote_str(s: &str) -> String {
 // 💡 ソースを解析して Program を返す
 pub fn parse(src: &str) -> Result<Program, String> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, temp: 0 };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        temp: 0,
+    };
     let mut prog = Program { stmts: Vec::new() };
     while p.peek().kind != "eof" {
         if p.accept(";") {
@@ -115,9 +119,7 @@ impl Parser {
         let t = self.peek();
         let t_line = t.line;
         // 💡 ラムダ式文（fn(x) => ... / async lambda(x) ...）は式文として読む
-        let tok_at = |i: usize| -> &str {
-            self.toks.get(i).map(|x| x.text.as_str()).unwrap_or("")
-        };
+        let tok_at = |i: usize| -> &str { self.toks.get(i).map(|x| x.text.as_str()).unwrap_or("") };
         if t.text == "lambda"
             || (t.text == "fn" && tok_at(self.pos + 1) == "(")
             || (t.text == "async"
@@ -796,7 +798,11 @@ impl Parser {
             if self.accept(";") {
                 continue;
             }
-            let mut a = Arm { vals: Vec::new(), body: Vec::new(), def: false };
+            let mut a = Arm {
+                vals: Vec::new(),
+                body: Vec::new(),
+                def: false,
+            };
             if self.accept("case") || self.accept("when") {
                 loop {
                     let v = self.expr()?;
@@ -847,10 +853,7 @@ impl Parser {
                         {
                             j += 1;
                         }
-                        if j < self.toks.len()
-                            && self.toks[j].text == "=>"
-                            && j - self.pos <= 5
-                        {
+                        if j < self.toks.len() && self.toks[j].text == "=>" && j - self.pos <= 5 {
                             break;
                         }
                     }
@@ -919,7 +922,7 @@ impl Parser {
     // 💡 lambda_expr は lambda(x) 式 / fn(x) => 式 / lambda(x) { ... } /
     // fn fact(n) { ... }（自己参照名付き）/ async lambda(x) 式 を読む。
     fn lambda_expr(&mut self, async_: bool) -> Result<Node, String> {
-        let kw = self.next(); // lambda / fn
+        let kw = self.next(); // 💡 lambda または fn
         let mut name = String::new();
         if kw.text == "fn" && self.peek().kind == "ident" {
             name = self.next().text;
@@ -948,7 +951,9 @@ impl Parser {
             self.block()?
         } else {
             let v = self.expr()?;
-            vec![Node::Return { val: Some(Box::new(v)) }]
+            vec![Node::Return {
+                val: Some(Box::new(v)),
+            }]
         };
         Ok(Node::Lambda {
             name,

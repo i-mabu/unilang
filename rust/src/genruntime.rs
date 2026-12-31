@@ -151,7 +151,7 @@ impl TypedInfo {
                 if let Some(cls) = self.classes.get(&qual[..i]) {
                     for x in self.chain(cls) {
                         for m in &x.methods {
-                            if m.name == &qual[i + 1..] {
+                            if m.name == qual[i + 1..] {
                                 return (Some(m.clone()), Some(x.clone()));
                             }
                         }
@@ -172,23 +172,17 @@ pub struct FnSig {
     pub return_type: String,
     // 💡 type_params はシグネチャへ出す型パラメータ（使用分のみ）
     pub type_params: Vec<String>,
-    // 💡 raw_params は注釈・推定を含む全引数型（検査・推定用）
-    pub raw_params: Vec<String>,
-    pub raw_return: String,
 }
 
 impl TypedInfo {
     // 💡 raw_signature は注釈・推定による引数・戻り値型を返す（lowering 済み関数用）
-    pub fn raw_signature(
-        &self,
-        f: &FnDecl,
-    ) -> (String, Vec<String>, String, Vec<String>) {
+    pub fn raw_signature(&self, f: &FnDecl) -> (String, Vec<String>, String, Vec<String>) {
         let qual = self.fn_qual(f);
         let (src, cls) = self.source_fn(&qual);
         let mut raw_params = vec![String::new(); f.params.len()];
-        for i in 0..f.params.len() {
-            if i < f.param_types.len() && !f.param_types[i].is_empty() {
-                raw_params[i] = normalize_type(&f.param_types[i]);
+        for (slot, pt) in raw_params.iter_mut().zip(f.param_types.iter()) {
+            if !pt.is_empty() {
+                *slot = normalize_type(pt);
             }
         }
         if let Some(src) = &src {
@@ -302,8 +296,6 @@ impl TypedInfo {
         }
         let mut sig = FnSig {
             qual: qual.to_string(),
-            raw_params: raw_params.clone(),
-            raw_return: raw_return.clone(),
             ..Default::default()
         };
         sig.param_types = vec![String::new(); raw_params.len()];
@@ -605,20 +597,14 @@ impl TypedInfo {
                             };
                             if !allowed
                                 && !src.return_type.is_empty()
-                                && tp_set_contains(
-                                    type_params,
-                                    &normalize_type(&src.return_type),
-                                )
+                                && tp_set_contains(type_params, &normalize_type(&src.return_type))
                             {
                                 *ok = false;
                             }
                         } else {
                             walk_expr(info, val_node, false, tp_vars, ok);
                             if !src.return_type.is_empty()
-                                && tp_set_contains(
-                                    type_params,
-                                    &normalize_type(&src.return_type),
-                                )
+                                && tp_set_contains(type_params, &normalize_type(&src.return_type))
                             {
                                 *ok = false;
                             }
@@ -710,11 +696,8 @@ impl TypedInfo {
         String::new()
     }
 
-    // 💡 call_param_types は呼び出し先の型付け引数型を返す（通常関数・コンストラクタ・静的メソッド）。
+    // 💡 call_param_types_for_call は呼び出し先の型付け引数型を返す（通常関数・コンストラクタ・静的メソッド）。
     // 型パラメータは呼び出し側の型引数・推定で置換し、解決できない分は変換しない。
-    pub fn call_param_types(&self, name: &str, target: &str) -> Vec<String> {
-        self.call_param_types_for_call(name, &[], &[], &HashMap::new(), target)
-    }
 
     pub fn call_param_types_for_call(
         &self,
@@ -742,8 +725,14 @@ impl TypedInfo {
             out
         };
         if let Some(f) = self.fns.get(name).cloned() {
-            let bindings =
-                self.static_bindings(&f.type_params, type_args, &f.param_types, args, vars, &HashSet::new());
+            let bindings = self.static_bindings(
+                &f.type_params,
+                type_args,
+                &f.param_types,
+                args,
+                vars,
+                &HashSet::new(),
+            );
             return subst(self, &self.signature_for(&f, target).param_types, &bindings);
         }
         if let Some(cls) = self.classes.get(name).cloned() {
@@ -761,8 +750,14 @@ impl TypedInfo {
                 fake.body = init.body.clone();
                 param_types = init.param_types.clone();
             }
-            let bindings =
-                self.static_bindings(&cls.type_params, type_args, &param_types, args, vars, &HashSet::new());
+            let bindings = self.static_bindings(
+                &cls.type_params,
+                type_args,
+                &param_types,
+                args,
+                vars,
+                &HashSet::new(),
+            );
             return subst(
                 self,
                 &self
@@ -841,16 +836,13 @@ impl TypedInfo {
             body: m.body.clone(),
             ..Default::default()
         };
-        let sig =
-            self.signature_for_qual(&fake, &format!("{}.{}", defining.name, method), target);
+        let sig = self.signature_for_qual(&fake, &format!("{}.{}", defining.name, method), target);
         if !sig.param_types.is_empty() {
             let (_, recv_args) = type_base_args(&recv_type);
             let mut bindings: HashMap<String, String> = HashMap::new();
             let inst = Instance::new(cls.clone());
             *inst.type_args.borrow_mut() = recv_args;
-            if let Some(class_bindings) =
-                class_bindings_for(&inst, &defining.name, &self.classes)
-            {
+            if let Some(class_bindings) = class_bindings_for(&inst, &defining.name, &self.classes) {
                 for (k, v) in class_bindings {
                     bindings.insert(k, v);
                 }
@@ -912,8 +904,7 @@ pub fn tp_set_contains(type_params: &[String], t: &str) -> bool {
 pub fn builtin_type(base: &str) -> bool {
     matches!(
         base,
-        "int" | "float" | "string" | "bool" | "null" | "list" | "dict" | "any" | "unknown"
-            | "void"
+        "int" | "float" | "string" | "bool" | "null" | "list" | "dict" | "any" | "unknown" | "void"
     )
 }
 

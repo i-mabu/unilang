@@ -447,11 +447,6 @@ pub fn lower_stmts_ctx(stmts: &[Node], ctx: &LowerCtx) -> Vec<Node> {
     stmts.iter().map(|s| lower_stmt_ctx(s, ctx)).collect()
 }
 
-// 💡 lower_stmt はクラス表なしで文を lowering する
-pub fn lower_stmt(s: &Node) -> Node {
-    lower_stmt_ctx(s, &LowerCtx::default())
-}
-
 // 💡 lower_stmt_ctx はクラス表を使って文を lowering する
 pub fn lower_stmt_ctx(s: &Node, ctx: &LowerCtx) -> Node {
     match s {
@@ -550,11 +545,6 @@ pub fn ctx_class_ref(n: &Node, ctx: &LowerCtx) -> Option<Rc<ClassDecl>> {
         return ctx.classes.get(name).cloned();
     }
     None
-}
-
-// 💡 lower_expr はクラス表なしで式を lowering する
-pub fn lower_expr(n: &Node) -> Node {
-    lower_expr_ctx(n, &LowerCtx::default())
 }
 
 // 💡 lower_expr_ctx はクラス表を使って式を lowering する
@@ -659,50 +649,6 @@ pub fn lower_expr_ctx(n: &Node, ctx: &LowerCtx) -> Node {
     }
 }
 
-// 💡 check_try_body は try 本体内の return/break/continue を検出する
-// 💡 Go/Rust/C 生成では意味が変わるため明示エラーにする
-pub fn check_try_body(prog: &Program, target: &str) -> Result<(), String> {
-    fn walk_stmts(stmts: &[Node], in_try: bool, target: &str) -> Result<(), String> {
-        for s in stmts {
-            match s {
-                Node::Try {
-                    body,
-                    catch,
-                    finally,
-                    ..
-                } => {
-                    walk_stmts(body, true, target)?;
-                    walk_stmts(catch, in_try, target)?;
-                    walk_stmts(finally, in_try, target)?;
-                }
-                Node::If { then, else_, .. } => {
-                    walk_stmts(then, in_try, target)?;
-                    walk_stmts(else_, in_try, target)?;
-                }
-                Node::While { body, .. } => walk_stmts(body, in_try, target)?,
-                Node::For { body, .. } => walk_stmts(body, in_try, target)?,
-                Node::Fn(n) => walk_stmts(&n.body, false, target)?,
-                Node::Class(c) => {
-                    for m in &c.methods {
-                        walk_stmts(&m.body, false, target)?;
-                    }
-                }
-                Node::Return { .. } | Node::Break | Node::Continue => {
-                    if in_try {
-                        return Err(format!(
-                            "{}変換では try 本体内の return/break/continue は未対応です",
-                            target
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-    walk_stmts(&prog.stmts, false, target)
-}
-
 // 💡 class_fields は this.x 代入からフィールド名を集める（静的メソッドは除く）
 pub fn class_fields(c: &ClassDecl) -> Vec<String> {
     fn walk(stmts: &[Node], seen: &mut HashSet<String>, fields: &mut Vec<String>) {
@@ -776,19 +722,19 @@ pub fn rewrite_super_classes(
         copied.insert(c.name.clone(), cp.clone());
         out.push(cp);
     }
-    for i in 0..out.len() {
-        if out[i].parent_names().is_empty() {
+    for slot in &mut out {
+        if slot.parent_names().is_empty() {
             continue;
         }
-        for j in 0..out[i].methods.len() {
-            let old = out[i].clone();
+        for j in 0..slot.methods.len() {
+            let old = slot.clone();
             let new_body = rewrite_super_stmts(&old.methods[j].body, &old, &copied);
             let mut new_class = (*old).clone();
             let mut new_method = (*old.methods[j]).clone();
             new_method.body = new_body;
             new_class.methods[j] = Rc::new(new_method);
             let new_rc = Rc::new(new_class);
-            out[i] = new_rc.clone();
+            *slot = new_rc.clone();
             // 💡 同名クラスが重複する場合は Go 版の map と同じく最後の定義だけが参照先になる
             if let Some(current) = copied.get(&old.name) {
                 if Rc::ptr_eq(current, &old) {
@@ -942,6 +888,7 @@ pub fn rewrite_super_stmt(
 }
 
 // 💡 rewrite_super_expr は式中の super.m() を Parent_m(this, ...) へ書き換える
+#[allow(clippy::only_used_in_recursion)]
 pub fn rewrite_super_expr(
     n: &Node,
     c: &Rc<ClassDecl>,
@@ -1031,9 +978,7 @@ pub fn has_async(prog: &Program) -> bool {
                 true
             }
             Node::Lambda { body, async_, .. } => *async_ || walk_stmts(body),
-            Node::CallExpr { fn_, args } => {
-                walk_expr(fn_) || args.iter().any(walk_expr)
-            }
+            Node::CallExpr { fn_, args } => walk_expr(fn_) || args.iter().any(walk_expr),
             Node::Binary { l, r, .. } => walk_expr(l) || walk_expr(r),
             Node::Unary { v, .. } => walk_expr(v),
             Node::Index { obj, idx } => walk_expr(obj) || walk_expr(idx),
@@ -1189,11 +1134,10 @@ pub fn collect_refs(n: &Node, refs: &mut HashSet<String>) {
                 }
             }
         }
-        Node::Return { val } => {
-            if let Some(v) = val {
-                collect_refs(v, refs);
-            }
+        Node::Return { val: Some(v) } => {
+            collect_refs(v, refs);
         }
+        Node::Return { val: None } => {}
         Node::Throw(v) => collect_refs(v, refs),
         Node::Try {
             body,
@@ -1315,11 +1259,10 @@ pub fn bound_names(params: &[String], body: &[Node]) -> HashSet<String> {
                     walk(s, bound);
                 }
             }
-            Node::Return { val } => {
-                if let Some(v) = val {
-                    walk(v, bound);
-                }
+            Node::Return { val: Some(v) } => {
+                walk(v, bound);
             }
+            Node::Return { val: None } => {}
             Node::Throw(v) => walk(v, bound),
             Node::Try {
                 body,
@@ -1449,11 +1392,10 @@ fn rename_ruby_globals(prog: &mut Program) {
                     }
                 }
             }
-            Node::Return { val } => {
-                if let Some(v) = val {
-                    rename(v, captured, bound);
-                }
+            Node::Return { val: Some(v) } => {
+                rename(v, captured, bound);
             }
+            Node::Return { val: None } => {}
             Node::Throw(v) => rename(v, captured, bound),
             Node::Try {
                 body,
