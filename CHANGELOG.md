@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reverse-conversion round-trip fixes and expansion: generated code
+  for all 13 targets now round-trips (generate -> reverse -> rerun)
+  for the representative programs covering fields/static/private,
+  multiple inheritance, generics, multi-value `match`/`switch` arms
+  (no `uniTruthy` residue), arithmetic, and `range`. Field
+  initializers are preserved (null initializers become uninitialized
+  declarations so type checking does not pin them to `null`), static
+  fields/methods and dispatch through `_this` are restored, and
+  lowering-target class-type `uniCheckType` checks are dropped where
+  the dictionary representation cannot satisfy them. Handwritten-code
+  expansion includes Python comprehensions/dict comprehensions/
+  `sum(... for ...)`/`@staticmethod`/f-strings/`list(range(...))`,
+  JavaScript template literals/`map`/`filter` assignment expansion/
+  static methods/switch fallthrough/`Array.from({length: n})`,
+  PHP casts and `Class::method` / `Class::$field`, and Ruby
+  `instance_variable_*`/`send`/`attr_accessor`/implicit return/
+  `map { |x| ... }`. Imports, `require`, goroutine/channel, and
+  thread spawning remain explicit errors with reasons (UniLang has
+  no module or goroutine/channel mechanism and no equivalent
+  built-ins for the imported names).
+
 - `switch` / `match` / `when` statements, `try` / `finally`
   (with or without `catch`), lambdas as general values with closure
   semantics (`apply(lambda(x) x + 1, 41)`, captures shared by box,

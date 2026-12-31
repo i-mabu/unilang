@@ -99,7 +99,12 @@ source and every conversion result.
 ## Limitations
 
 - Reverse conversion covers subsets of all 13 languages; unsupported
-  constructs stop with an explicit error.
+  constructs stop with an explicit error. Imports/`require`,
+  goroutine/channel, and thread spawning are explicit errors because
+  UniLang has no module or goroutine/channel mechanism. Python
+  comprehensions, JavaScript template literals and `map`/`filter`
+  assignment forms, and similar handwritten constructs are expanded
+  to loops/concatenation where the meaning is preserved.
 - Async generation supports all 13 targets (`async fn init` is an
   explicit error on the nine lowering targets). Generics are checked
   statically and also at runtime against the supplied type arguments;
