@@ -10,7 +10,32 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+// 💡 正規表現パターンを一度だけコンパイルして使い回す
+var (
+	reCacheMu sync.RWMutex
+	reCache   = map[string]*regexp.Regexp{}
+)
+
+const reCacheMax = 1024
+
+func cachedRegexp(pat string) *regexp.Regexp {
+	reCacheMu.RLock()
+	re, ok := reCache[pat]
+	reCacheMu.RUnlock()
+	if ok {
+		return re
+	}
+	re = regexp.MustCompile(pat)
+	reCacheMu.Lock()
+	if len(reCache) < reCacheMax {
+		reCache[pat] = re
+	}
+	reCacheMu.Unlock()
+	return re
+}
 
 // 💡 fromLanguage は python/javascript/go の部分集合を UniLang ソースへ変換する
 func fromLanguage(lang, src string) (string, error) {
@@ -86,7 +111,7 @@ func replaceOutsideStrings(s string, re *regexp.Regexp, repl string) string {
 }
 
 func wordRe(word string) *regexp.Regexp {
-	return regexp.MustCompile(`\b` + regexp.QuoteMeta(word) + `\b`)
+	return cachedRegexp(`\b` + regexp.QuoteMeta(word) + `\b`)
 }
 
 // 💡 rewriteUniAdd は生成ヘルパー uni_add(a, b) / uniAdd(a, b) を (a + b) へ戻す
@@ -130,7 +155,10 @@ func rewriteUniAdd(s, name string) string {
 // 💡 renameUniCalls は生成ヘルパー呼び出し名を UniLang 組み込み名へ戻す
 func renameUniCalls(s string, pairs [][2]string) string {
 	for _, pair := range pairs {
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\b`+pair[0]+`\(`), pair[1]+"(")
+		if !strings.Contains(s, pair[0]) {
+			continue
+		}
+		s = replaceOutsideStrings(s, cachedRegexp(`\b`+pair[0]+`\(`), pair[1]+"(")
 	}
 	return s
 }
@@ -145,7 +173,7 @@ func stripPythonUniHelpers(src string) string {
 	skipping := false
 	for _, line := range strings.Split(src, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if regexp.MustCompile(`^def uni_(?:str|print|len|add)\(`).MatchString(trimmed) {
+		if cachedRegexp(`^def uni_(?:str|print|len|add)\(`).MatchString(trimmed) {
 			skipping = true
 			continue
 		}
@@ -155,8 +183,10 @@ func stripPythonUniHelpers(src string) string {
 			}
 			skipping = false
 		}
-		line = rewriteUniAdd(line, "uni_add")
-		line = renameUniCalls(line, [][2]string{{"uni_print", "print"}, {"uni_str", "str"}, {"uni_len", "len"}})
+		if strings.Contains(line, "uni_") {
+			line = rewriteUniAdd(line, "uni_add")
+			line = renameUniCalls(line, [][2]string{{"uni_print", "print"}, {"uni_str", "str"}, {"uni_len", "len"}})
+		}
 		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
@@ -179,15 +209,17 @@ func stripJsUniHelpers(src string) string {
 			}
 			continue
 		}
-		if regexp.MustCompile(`^function uni(?:Str|Print|Len|Add)\(`).MatchString(trimmed) {
+		if cachedRegexp(`^function uni(?:Str|Print|Len|Add)\(`).MatchString(trimmed) {
 			skipDepth = braceDelta(line)
 			if skipDepth <= 0 {
 				skipDepth = -1
 			}
 			continue
 		}
-		line = rewriteUniAdd(line, "uniAdd")
-		line = renameUniCalls(line, [][2]string{{"uniPrint", "print"}, {"uniStr", "str"}, {"uniLen", "len"}})
+		if strings.Contains(line, "uni") {
+			line = rewriteUniAdd(line, "uniAdd")
+			line = renameUniCalls(line, [][2]string{{"uniPrint", "print"}, {"uniStr", "str"}, {"uniLen", "len"}})
+		}
 		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
@@ -290,7 +322,7 @@ func pythonToUni(src string) (string, error) {
 			continue
 		}
 		// 💡 f文字列の書式指定は明示エラー
-		if regexp.MustCompile(`(?:^|[\s(=,])f['"][^'"]*\{[^{}]*[:!][^{}]*\}`).MatchString(content) {
+		if cachedRegexp(`(?:^|[\s(=,])f['"][^'"]*\{[^{}]*[:!][^{}]*\}`).MatchString(content) {
 			return "", fmt.Errorf("python逆変換: %d行目: 書式指定付き f文字列は未対応です", lineNo)
 		}
 		indent := len(trimmedRight) - len(strings.TrimLeft(trimmedRight, " "))
@@ -338,7 +370,7 @@ func pythonToUni(src string) (string, error) {
 		if len(stack) > 0 && stack[len(stack)-1].kind == "class" && indent == stack[len(stack)-1].parent+4 &&
 			strings.HasPrefix(conv, "let ") {
 			conv = "static " + conv
-			if m := regexp.MustCompile(`^static let\s+(\w+)`).FindStringSubmatch(conv); m != nil {
+			if m := cachedRegexp(`^static let\s+(\w+)`).FindStringSubmatch(conv); m != nil {
 				cls := stack[len(stack)-1].name
 				if pyStaticFields[cls] == nil {
 					pyStaticFields[cls] = map[string]bool{}
@@ -348,7 +380,7 @@ func pythonToUni(src string) (string, error) {
 		}
 		// 💡 __init__ 内の this.x = null はクラス直下の let x へ寄せる
 		// （null 代入でフィールド型が null に固定されるのを防ぐ）
-		if m := regexp.MustCompile(`^this\.(\w+) = null$`).FindStringSubmatch(conv); m != nil {
+		if m := cachedRegexp(`^this\.(\w+) = null$`).FindStringSubmatch(conv); m != nil {
 			for fi := len(stack) - 1; fi >= 0; fi-- {
 				if stack[fi].kind == "def" && stack[fi].name != "init" {
 					break
@@ -377,10 +409,10 @@ func pythonToUni(src string) (string, error) {
 			className := ""
 			if strings.HasPrefix(conv, "class ") {
 				kind = "class"
-				if m := regexp.MustCompile(`^class\s+(\w+)`).FindStringSubmatch(conv); m != nil {
+				if m := cachedRegexp(`^class\s+(\w+)`).FindStringSubmatch(conv); m != nil {
 					className = m[1]
 				}
-			} else if m := regexp.MustCompile(`^(?:static\s+|async\s+)*fn\s+(\w+)`).FindStringSubmatch(conv); m != nil {
+			} else if m := cachedRegexp(`^(?:static\s+|async\s+)*fn\s+(\w+)`).FindStringSubmatch(conv); m != nil {
 				kind = "def"
 				className = m[1]
 			}
@@ -398,13 +430,13 @@ func pythonToUni(src string) (string, error) {
 	for cls, fields := range pyStaticFields {
 		for field := range fields {
 			for i, line := range out {
-				out[i] = replaceOutsideStrings(line, regexp.MustCompile(`\bthis\.`+field+`\b`), cls+"."+field)
+				out[i] = replaceOutsideStrings(line, cachedRegexp(`\bthis\.`+field+`\b`), cls+"."+field)
 			}
 		}
 	}
 	// 💡 クラス外の静的フィールド代入 Counter.make = v を
 	// グローバル変数 Counter_make へ寄せ、参照も置き換える
-	staticAssign := regexp.MustCompile(`^([A-Z]\w*)\.(\w+) = (.+)$`)
+	staticAssign := cachedRegexp(`^([A-Z]\w*)\.(\w+) = (.+)$`)
 	var statics [][2]string
 	for i, line := range out {
 		if m := staticAssign.FindStringSubmatch(line); m != nil {
@@ -414,7 +446,7 @@ func pythonToUni(src string) (string, error) {
 	}
 	for _, st := range statics {
 		for i, line := range out {
-			out[i] = replaceOutsideStrings(line, regexp.MustCompile(`\b`+st[0]+`\.`+st[1]+`\b`), st[0]+"_"+st[1])
+			out[i] = replaceOutsideStrings(line, cachedRegexp(`\b`+st[0]+`\.`+st[1]+`\b`), st[0]+"_"+st[1])
 		}
 	}
 	return strings.Join(out, "\n") + "\n", nil
@@ -434,12 +466,12 @@ func checkPythonImport(content, src string, lineNo int) error {
 func expandPythonComprehension(content string, declared map[string]bool, seq *int) ([]string, bool, error) {
 	// 💡 対象形: name = [.. for ..] / name = {.. for ..} / return [..] / print([..]) / name = sum(.. for ..)
 	var target, rhs, prefix string
-	if m := regexp.MustCompile(`^(\w+)\s*=\s*(.+)$`).FindStringSubmatch(content); m != nil {
+	if m := cachedRegexp(`^(\w+)\s*=\s*(.+)$`).FindStringSubmatch(content); m != nil {
 		target, rhs = m[1], strings.TrimSpace(m[2])
 	} else if strings.HasPrefix(content, "return ") {
 		rhs = strings.TrimSpace(strings.TrimPrefix(content, "return "))
 		prefix = "return "
-	} else if m := regexp.MustCompile(`^print\((.+)\)$`).FindStringSubmatch(content); m != nil {
+	} else if m := cachedRegexp(`^print\((.+)\)$`).FindStringSubmatch(content); m != nil {
 		rhs = strings.TrimSpace(m[1])
 		prefix = "print"
 	} else {
@@ -492,7 +524,7 @@ func expandPythonComprehension(content string, declared map[string]bool, seq *in
 	}
 	elemExpr := strings.TrimSpace(inner[:forIdx])
 	rest := strings.TrimSpace(inner[forIdx+5:])
-	m := regexp.MustCompile(`^(\w+)\s+in\s+(.+)$`).FindStringSubmatch(rest)
+	m := cachedRegexp(`^(\w+)\s+in\s+(.+)$`).FindStringSubmatch(rest)
 	if m == nil {
 		return nil, false, fmt.Errorf("内包表記の形式が未対応です: %s", content)
 	}
@@ -592,7 +624,7 @@ func pythonPushExpr(s string) string {
 	if strings.HasPrefix(t, "(") && strings.HasSuffix(t, ")") {
 		t = strings.TrimSpace(t[1 : len(t)-1])
 	}
-	if m := regexp.MustCompile(`^(.+?)\s*\+\s*\[(.*)\]$`).FindStringSubmatch(t); m != nil && strings.TrimSpace(m[2]) != "" {
+	if m := cachedRegexp(`^(.+?)\s*\+\s*\[(.*)\]$`).FindStringSubmatch(t); m != nil && strings.TrimSpace(m[2]) != "" {
 		elems := splitTop(m[2], ',')
 		res := strings.TrimSpace(m[1])
 		for _, e := range elems {
@@ -705,17 +737,17 @@ func pythonExpr(s string) string {
 		}
 		s = s[:idx] + s[open+1:end] + s[end+1:]
 	}
-	s = replaceOutsideStrings(s, regexp.MustCompile(`\basyncio\.run\(`), "await (")
+	s = replaceOutsideStrings(s, cachedRegexp(`\basyncio\.run\(`), "await (")
 	s = replaceOutsideStrings(s, wordRe("True"), "true")
 	s = replaceOutsideStrings(s, wordRe("False"), "false")
 	s = replaceOutsideStrings(s, wordRe("None"), "null")
 	s = replaceOutsideStrings(s, wordRe("and"), "&&")
 	s = replaceOutsideStrings(s, wordRe("or"), "||")
-	s = replaceOutsideStrings(s, regexp.MustCompile(`\bnot\s+`), "!")
-	s = replaceOutsideStrings(s, regexp.MustCompile(`\bself\b`), "this")
-	s = replaceOutsideStrings(s, regexp.MustCompile(`\bsuper\(\)\.__init__\(`), "super.init(")
-	s = replaceOutsideStrings(s, regexp.MustCompile(`\bsuper\(\)\.`), "super.")
-	s = replaceOutsideStrings(s, regexp.MustCompile(`\buni_str\(`), "str(")
+	s = replaceOutsideStrings(s, cachedRegexp(`\bnot\s+`), "!")
+	s = replaceOutsideStrings(s, cachedRegexp(`\bself\b`), "this")
+	s = replaceOutsideStrings(s, cachedRegexp(`\bsuper\(\)\.__init__\(`), "super.init(")
+	s = replaceOutsideStrings(s, cachedRegexp(`\bsuper\(\)\.`), "super.")
+	s = replaceOutsideStrings(s, cachedRegexp(`\buni_str\(`), "str(")
 	return s
 }
 
@@ -835,7 +867,7 @@ func pythonLine(content string, declared map[string]bool, lineNo int) (string, b
 		if op != "" {
 			return target + " = " + target + " " + op + " " + val, false, nil
 		}
-		if regexp.MustCompile(`^\w+$`).MatchString(target) && !declared[target] {
+		if cachedRegexp(`^\w+$`).MatchString(target) && !declared[target] {
 			declared[target] = true
 			return "let " + target + " = " + val, false, nil
 		}
@@ -1003,7 +1035,7 @@ func jsToUni(src string) (string, error) {
 			}
 			continue
 		}
-		if m := regexp.MustCompile(`^(?:async\s+)?function\s+(uni_str|uniCheckType|uniTypeParts|uniActualType|uniTypeNameCompatible)\s*\(`).FindStringSubmatch(content); m != nil {
+		if m := cachedRegexp(`^(?:async\s+)?function\s+(uni_str|uniCheckType|uniTypeParts|uniActualType|uniTypeNameCompatible)\s*\(`).FindStringSubmatch(content); m != nil {
 			skipDepth = depth
 			depth += strings.Count(content, "{") - strings.Count(content, "}")
 			if depth <= skipDepth {
@@ -1014,36 +1046,36 @@ func jsToUni(src string) (string, error) {
 		depth += strings.Count(content, "{") - strings.Count(content, "}")
 		s := content
 		// 💡 spread push を戻す
-		if m := regexp.MustCompile(`^(.+?)\s*=\s*\(\[\.\.\.\(([^()]+)\),\s*(.+)\]\);?$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^(.+?)\s*=\s*\(\[\.\.\.\(([^()]+)\),\s*(.+)\]\);?$`).FindStringSubmatch(s); m != nil {
 			s = m[1] + " = push(" + m[2] + ", " + m[3] + ")"
 		}
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\bconsole\.log\(`), "print(")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\buni_str\(`), "str(")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\bString\(`), "str(")
+		s = replaceOutsideStrings(s, cachedRegexp(`\bconsole\.log\(`), "print(")
+		s = replaceOutsideStrings(s, cachedRegexp(`\buni_str\(`), "str(")
+		s = replaceOutsideStrings(s, cachedRegexp(`\bString\(`), "str(")
 		s = convertJSMathTrunc(s)
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\((\w+)\)\.length\b`), "len($1)")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`(\w+)\.length\b`), "len($1)")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`===`), "==")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`!==`), "!=")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\bnew\s+(\w+)\(`), "$1(")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\bsuper\(`), "super.init(")
+		s = replaceOutsideStrings(s, cachedRegexp(`\((\w+)\)\.length\b`), "len($1)")
+		s = replaceOutsideStrings(s, cachedRegexp(`(\w+)\.length\b`), "len($1)")
+		s = replaceOutsideStrings(s, cachedRegexp(`===`), "==")
+		s = replaceOutsideStrings(s, cachedRegexp(`!==`), "!=")
+		s = replaceOutsideStrings(s, cachedRegexp(`\bnew\s+(\w+)\(`), "$1(")
+		s = replaceOutsideStrings(s, cachedRegexp(`\bsuper\(`), "super.init(")
 		// 💡 宣言・関数
-		s = regexp.MustCompile(`^(?:let|const|var)\s+`).ReplaceAllString(s, "let ")
-		s = regexp.MustCompile(`^async\s+function\s+`).ReplaceAllString(s, "async fn ")
-		s = regexp.MustCompile(`^function\s+`).ReplaceAllString(s, "fn ")
+		s = cachedRegexp(`^(?:let|const|var)\s+`).ReplaceAllString(s, "let ")
+		s = cachedRegexp(`^async\s+function\s+`).ReplaceAllString(s, "async fn ")
+		s = cachedRegexp(`^function\s+`).ReplaceAllString(s, "fn ")
 		// 💡 for-of
-		if m := regexp.MustCompile(`^for\s*\(\s*(?:let|const|var)\s+(\w+)\s+of\s+(.+)\)\s*\{(.*)$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^for\s*\(\s*(?:let|const|var)\s+(\w+)\s+of\s+(.+)\)\s*\{(.*)$`).FindStringSubmatch(s); m != nil {
 			iter := strings.TrimSpace(m[2])
-			if am := regexp.MustCompile(`^Array\.from\(\{length:\s*(.+)\},\s*\(_.*,\s*\w+\)\s*=>\s*\w+\)$`).FindStringSubmatch(iter); am != nil {
+			if am := cachedRegexp(`^Array\.from\(\{length:\s*(.+)\},\s*\(_.*,\s*\w+\)\s*=>\s*\w+\)$`).FindStringSubmatch(iter); am != nil {
 				iter = "range(" + strings.TrimSpace(am[1]) + ")"
 			}
 			s = "for " + m[1] + " in " + iter + " {" + m[3]
 		}
 		// 💡 catch (e) → catch e
-		s = regexp.MustCompile(`catch\s*\(\s*(\w+)\s*\)`).ReplaceAllString(s, "catch $1")
+		s = cachedRegexp(`catch\s*\(\s*(\w+)\s*\)`).ReplaceAllString(s, "catch $1")
 		// 💡 クラス内フィールド宣言 name = value;
 		if inClass > 0 && classDepth == 1 {
-			if m := regexp.MustCompile(`^(static\s+)?(#?\w+)\s*=\s*(.+);$`).FindStringSubmatch(content); m != nil {
+			if m := cachedRegexp(`^(static\s+)?(#?\w+)\s*=\s*(.+);$`).FindStringSubmatch(content); m != nil {
 				prefix := "let "
 				if m[1] != "" {
 					prefix = "static let "
@@ -1065,7 +1097,7 @@ func jsToUni(src string) (string, error) {
 				}
 				continue
 			}
-			if m := regexp.MustCompile(`^(static\s+)?(#?\w+);$`).FindStringSubmatch(content); m != nil {
+			if m := cachedRegexp(`^(static\s+)?(#?\w+);$`).FindStringSubmatch(content); m != nil {
 				prefix := "let "
 				if m[1] != "" {
 					prefix = "static let "
@@ -1085,7 +1117,7 @@ func jsToUni(src string) (string, error) {
 		}
 		// 💡 クラス内メソッド
 		if inClass > 0 {
-			if m := regexp.MustCompile(`^(static\s+)?(async\s+)?(?:get\s+|set\s+)?(#?\w+)\s*\(([^)]*)\)\s*\{(.*)\}$`).FindStringSubmatch(s); m != nil && strings.TrimSpace(m[5]) != "" {
+			if m := cachedRegexp(`^(static\s+)?(async\s+)?(?:get\s+|set\s+)?(#?\w+)\s*\(([^)]*)\)\s*\{(.*)\}$`).FindStringSubmatch(s); m != nil && strings.TrimSpace(m[5]) != "" {
 				name := m[3]
 				if name == "constructor" {
 					name = "init"
@@ -1103,7 +1135,7 @@ func jsToUni(src string) (string, error) {
 				}
 				body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[5]), ";"))
 				s = prefix + name + "(" + m[4] + ") { " + body + " }"
-			} else if m := regexp.MustCompile(`^(static\s+)?(async\s+)?(?:get\s+|set\s+)?(#?\w+)\s*\(([^)]*)\)\s*\{$`).FindStringSubmatch(s); m != nil {
+			} else if m := cachedRegexp(`^(static\s+)?(async\s+)?(?:get\s+|set\s+)?(#?\w+)\s*\(([^)]*)\)\s*\{$`).FindStringSubmatch(s); m != nil {
 				name := m[3]
 				if name == "constructor" {
 					name = "init"
@@ -1123,9 +1155,9 @@ func jsToUni(src string) (string, error) {
 			}
 		}
 		// 💡 this.#field → this.field
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\bthis\.#(\w+)`), "this.$1")
+		s = replaceOutsideStrings(s, cachedRegexp(`\bthis\.#(\w+)`), "this.$1")
 		// 💡 map/filter 代入をループへ展開する
-		if m := regexp.MustCompile(`^(?:let|const|var)\s+(\w+)\s*=\s*(.+?)\.(map|filter)\s*\(\s*(?:\((\w+)\)|(\w+))\s*=>\s*(.+)\)\s*;?$`).FindStringSubmatch(content); m != nil {
+		if m := cachedRegexp(`^(?:let|const|var)\s+(\w+)\s*=\s*(.+?)\.(map|filter)\s*\(\s*(?:\((\w+)\)|(\w+))\s*=>\s*(.+)\)\s*;?$`).FindStringSubmatch(content); m != nil {
 			param := m[4]
 			if param == "" {
 				param = m[5]
@@ -1133,7 +1165,7 @@ func jsToUni(src string) (string, error) {
 			body := strings.TrimSuffix(strings.TrimSpace(m[6]), ";")
 			recv := strings.TrimSpace(m[2])
 			// 💡 レシーバ側の簡易変換
-			recv = replaceOutsideStrings(recv, regexp.MustCompile(`\bString\(`), "str(")
+			recv = replaceOutsideStrings(recv, cachedRegexp(`\bString\(`), "str(")
 			out = append(out, indent+"let "+m[1]+" = []")
 			out = append(out, indent+"for "+param+" in "+recv+" {")
 			if m[3] == "map" {
@@ -1147,7 +1179,7 @@ func jsToUni(src string) (string, error) {
 			continue
 		}
 		// 💡 アロー関数代入 → 名前付き関数
-		if m := regexp.MustCompile(`^(?:let|const|var)\s+(\w+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>\s*(.+)$`).FindStringSubmatch(content); m != nil {
+		if m := cachedRegexp(`^(?:let|const|var)\s+(\w+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>\s*(.+)$`).FindStringSubmatch(content); m != nil {
 			body := strings.TrimSuffix(strings.TrimSpace(m[3]), ";")
 			if strings.HasPrefix(body, "{") {
 				s = "fn " + m[1] + "(" + m[2] + ") " + body
@@ -1158,13 +1190,13 @@ func jsToUni(src string) (string, error) {
 			continue
 		}
 		// 💡 switch/case/default（fallthrough は複数値 case へ寄せる）
-		if m := regexp.MustCompile(`^switch\s*\((.+)\)\s*\{$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^switch\s*\((.+)\)\s*\{$`).FindStringSubmatch(s); m != nil {
 			switchDepth = 0
 			armOpen = false
 			armHasBody = false
 			s = "switch " + m[1] + " {"
 		} else if switchDepth >= 0 {
-			if m := regexp.MustCompile(`^case\s+(.+):$`).FindStringSubmatch(s); m != nil {
+			if m := cachedRegexp(`^case\s+(.+):$`).FindStringSubmatch(s); m != nil {
 				if armOpen && !armHasBody && armVals != "" {
 					// 💡 空の fallthrough arm を統合する
 					armVals = armVals + ", " + strings.TrimSpace(m[1])
@@ -1217,7 +1249,7 @@ func jsToUni(src string) (string, error) {
 		}
 	}
 	// 💡 クラス外の静的フィールド代入をグローバル変数へ寄せる
-	staticAssign := regexp.MustCompile(`^([A-Z]\w*)\.(\w+) = (.+)$`)
+	staticAssign := cachedRegexp(`^([A-Z]\w*)\.(\w+) = (.+)$`)
 	var statics [][2]string
 	for i, line := range out {
 		if m := staticAssign.FindStringSubmatch(line); m != nil {
@@ -1227,7 +1259,7 @@ func jsToUni(src string) (string, error) {
 	}
 	for _, st := range statics {
 		for i, line := range out {
-			out[i] = replaceOutsideStrings(line, regexp.MustCompile(`\b`+st[0]+`\.`+st[1]+`\b`), st[0]+"_"+st[1])
+			out[i] = replaceOutsideStrings(line, cachedRegexp(`\b`+st[0]+`\.`+st[1]+`\b`), st[0]+"_"+st[1])
 		}
 	}
 	return strings.Join(out, "\n") + "\n", nil
@@ -1336,13 +1368,13 @@ func goToUni(src string) (string, error) {
 		}
 		if strings.HasPrefix(content, "import ") {
 			// 💡 fmt 以外の import は、使用されていれば明示エラー
-			if m := regexp.MustCompile(`^import\s+(?:(\w+)\s+)?"([\w./]+)"`).FindStringSubmatch(content); m != nil {
+			if m := cachedRegexp(`^import\s+(?:(\w+)\s+)?"([\w./]+)"`).FindStringSubmatch(content); m != nil {
 				pkg := m[1]
 				if pkg == "" {
 					parts := strings.Split(m[2], "/")
 					pkg = parts[len(parts)-1]
 				}
-				if pkg != "fmt" && regexp.MustCompile(`\b`+regexp.QuoteMeta(pkg)+`\.`).MatchString(src) {
+				if pkg != "fmt" && cachedRegexp(`\b`+regexp.QuoteMeta(pkg)+`\.`).MatchString(src) {
 					return "", fmt.Errorf("go逆変換: %d行目: import %q は未対応です（UniLangにモジュール機構がなく、%s に対応する組み込みもありません）", lineNo, m[2], pkg)
 				}
 			}
@@ -1358,7 +1390,7 @@ func goToUni(src string) (string, error) {
 		}
 		opens := strings.Count(content, "{") - strings.Count(content, "}")
 		// 💡 func main の外枠を外す
-		if regexp.MustCompile(`^func\s+main\s*\(\s*\)\s*\{$`).MatchString(content) {
+		if cachedRegexp(`^func\s+main\s*\(\s*\)\s*\{$`).MatchString(content) {
 			mainDepth = depth
 			depth++
 			continue
@@ -1372,7 +1404,7 @@ func goToUni(src string) (string, error) {
 		indent := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
 		s := content
 		// 💡 type X struct { ... } → class X { let field }
-		if m := regexp.MustCompile(`^type\s+(\w+)\s+struct\s*\{$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^type\s+(\w+)\s+struct\s*\{$`).FindStringSubmatch(s); m != nil {
 			inStruct = true
 			out = append(out, indent+"class "+m[1]+" {")
 			continue
@@ -1390,7 +1422,7 @@ func goToUni(src string) (string, error) {
 			continue
 		}
 		// 💡 メソッド func (p Point) M(...) → class Point { fn M(...) }
-		if m := regexp.MustCompile(`^func\s*\(\s*\w+\s+\*?(\w+)\)\s+(\w+)\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^func\s*\(\s*\w+\s+\*?(\w+)\)\s+(\w+)\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$`).FindStringSubmatch(s); m != nil {
 			var params []string
 			if strings.TrimSpace(m[3]) != "" {
 				for _, pp := range strings.Split(m[3], ",") {
@@ -1407,13 +1439,13 @@ func goToUni(src string) (string, error) {
 			continue
 		}
 		// 💡 switch/case/default
-		if m := regexp.MustCompile(`^switch\s+(.+)\s*\{$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^switch\s+(.+)\s*\{$`).FindStringSubmatch(s); m != nil {
 			switchDepth = 0
 			out = append(out, indent+"switch "+m[1]+" {")
 			continue
 		}
 		if switchDepth >= 0 {
-			if m := regexp.MustCompile(`^case\s+(.+):$`).FindStringSubmatch(s); m != nil {
+			if m := cachedRegexp(`^case\s+(.+):$`).FindStringSubmatch(s); m != nil {
 				if armOpen {
 					out = append(out, indent+"}")
 				}
@@ -1441,7 +1473,7 @@ func goToUni(src string) (string, error) {
 			switchDepth += strings.Count(s, "{") - strings.Count(s, "}")
 		}
 		// 💡 関数リテラル代入 f := func(x int) int { → fn f(x) {
-		if m := regexp.MustCompile(`^(\w+)\s*:=\s*func\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^(\w+)\s*:=\s*func\s*\(([^)]*)\)\s*(?:[\w\[\]]+\s*)?\{$`).FindStringSubmatch(s); m != nil {
 			var params []string
 			if strings.TrimSpace(m[2]) != "" {
 				for _, pp := range strings.Split(m[2], ",") {
@@ -1455,16 +1487,16 @@ func goToUni(src string) (string, error) {
 			out = append(out, indent+"fn "+m[1]+"("+strings.Join(params, ", ")+") {")
 			continue
 		}
-		s = regexp.MustCompile(`(?m)^(\s*)panic\((.*)\)$`).ReplaceAllString(s, "${1}throw $2")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\bfmt\.Println\(`), "print(")
+		s = cachedRegexp(`(?m)^(\s*)panic\((.*)\)$`).ReplaceAllString(s, "${1}throw $2")
+		s = replaceOutsideStrings(s, cachedRegexp(`\bfmt\.Println\(`), "print(")
 		s = replaceOutsideStrings(s, wordRe("nil"), "null")
 		s = convertGoCompositeLiterals(s)
 		// 💡 型付き nil 変換と型アサーションは UniLang に対応物がないため外す
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\bmap\[string\]any\(null\)`), "null")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\[\]any\(null\)`), "null")
-		s = replaceOutsideStrings(s, regexp.MustCompile(`\.\((?:map\[string\]any|\[\]any|float64|string|bool|int|any)\)`), "")
+		s = replaceOutsideStrings(s, cachedRegexp(`\bmap\[string\]any\(null\)`), "null")
+		s = replaceOutsideStrings(s, cachedRegexp(`\[\]any\(null\)`), "null")
+		s = replaceOutsideStrings(s, cachedRegexp(`\.\((?:map\[string\]any|\[\]any|float64|string|bool|int|any)\)`), "")
 		// 💡 関数宣言（型を落とす）
-		if m := regexp.MustCompile(`^(async\s+)?func\s+(\w+)(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*(?:[\w\[\]<>., ]+?\s*)?\{$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^(async\s+)?func\s+(\w+)(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*(?:[\w\[\]<>., ]+?\s*)?\{$`).FindStringSubmatch(s); m != nil {
 			var params []string
 			if strings.TrimSpace(m[3]) != "" {
 				for _, p := range strings.Split(m[3], ",") {
@@ -1484,7 +1516,7 @@ func goToUni(src string) (string, error) {
 			continue
 		}
 		// 💡 for range
-		if m := regexp.MustCompile(`^for\s+(?:_\s*,\s*)?(\w+)\s*:=\s*range\s+([^{]+)\{(.*)$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^for\s+(?:_\s*,\s*)?(\w+)\s*:=\s*range\s+([^{]+)\{(.*)$`).FindStringSubmatch(s); m != nil {
 			declared[m[1]] = true
 			s = "for " + m[1] + " in " + strings.TrimSpace(m[2]) + " {" + m[3]
 			out = append(out, indent+s)
@@ -1495,26 +1527,26 @@ func goToUni(src string) (string, error) {
 			out = append(out, indent+s)
 			continue
 		}
-		if m := regexp.MustCompile(`^for\s+(.+)\s*\{$`).FindStringSubmatch(s); m != nil && !strings.Contains(m[1], ";") {
+		if m := cachedRegexp(`^for\s+(.+)\s*\{$`).FindStringSubmatch(s); m != nil && !strings.Contains(m[1], ";") {
 			s = "while " + m[1] + " {"
 			out = append(out, indent+s)
 			continue
 		}
 		// 💡 var 宣言（初期化子なし）
-		if m := regexp.MustCompile(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+)?$`).FindStringSubmatch(s); m != nil && !strings.Contains(s, "=") {
+		if m := cachedRegexp(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+)?$`).FindStringSubmatch(s); m != nil && !strings.Contains(s, "=") {
 			declared[m[1]] = true
 			out = append(out, indent+"let "+m[1]+" = null")
 			continue
 		}
 		// 💡 var 宣言
-		if m := regexp.MustCompile(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+?)?\s*=\s*(.+)$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+?)?\s*=\s*(.+)$`).FindStringSubmatch(s); m != nil {
 			declared[m[1]] = true
 			s = "let " + m[1] + " = " + m[2]
 			out = append(out, indent+s)
 			continue
 		}
 		// 💡 := 宣言
-		if m := regexp.MustCompile(`^(\w+)\s*:=\s*(.+)$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^(\w+)\s*:=\s*(.+)$`).FindStringSubmatch(s); m != nil {
 			if declared[m[1]] {
 				s = m[1] + " = " + m[2]
 			} else {
@@ -1525,7 +1557,7 @@ func goToUni(src string) (string, error) {
 			continue
 		}
 		// 💡 複合代入
-		if m := regexp.MustCompile(`^([\w.\[\]]+)\s*(\+|-|\*|/)=\s*(.+)$`).FindStringSubmatch(s); m != nil {
+		if m := cachedRegexp(`^([\w.\[\]]+)\s*(\+|-|\*|/)=\s*(.+)$`).FindStringSubmatch(s); m != nil {
 			s = m[1] + " = " + m[1] + " " + m[2] + " " + m[3]
 		}
 		out = append(out, indent+s)
@@ -1667,7 +1699,7 @@ func rewriteGoHelperCallsCtx(s string, ctx *goRevCtx) string {
 					}
 				}
 				fnName := ""
-				if m := regexp.MustCompile(`^([A-Z]\w*)\s*\(`).FindStringSubmatch(obj); m != nil {
+				if m := cachedRegexp(`^([A-Z]\w*)\s*\(`).FindStringSubmatch(obj); m != nil {
 					fnName = ctx.dispatch[m[1]+"."+method]
 				}
 				if fnName == "" {
@@ -1776,7 +1808,7 @@ func goPrescanGeneratedOnce(src string) string {
 	}
 	dispatch := map[string]string{}
 	for _, t := range trimmed {
-		if m := regexp.MustCompile(`^case\s+"(\w+)\.(\w+)":`).FindStringSubmatch(t); m != nil {
+		if m := cachedRegexp(`^case\s+"(\w+)\.(\w+)":`).FindStringSubmatch(t); m != nil {
 			dispatch[m[1]+"."+m[2]] = m[1] + "_" + m[2]
 		}
 	}
@@ -1784,10 +1816,10 @@ func goPrescanGeneratedOnce(src string) string {
 	varClass := map[string]string{}
 	declNullLine := map[string]int{}
 	for i, t := range trimmed {
-		if m := regexp.MustCompile(`^(?:var\s+)?(\w+)(?:\s+[\w\[\]<>., ]+?)?\s*(?::=|=)\s*(?:uniCheckType\()?([A-Z]\w*)\s*\(`).FindStringSubmatch(t); m != nil {
+		if m := cachedRegexp(`^(?:var\s+)?(\w+)(?:\s+[\w\[\]<>., ]+?)?\s*(?::=|=)\s*(?:uniCheckType\()?([A-Z]\w*)\s*\(`).FindStringSubmatch(t); m != nil {
 			varClass[m[1]] = m[2]
 		}
-		if m := regexp.MustCompile(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+)?$`).FindStringSubmatch(t); m != nil && !strings.Contains(t, "=") {
+		if m := cachedRegexp(`^var\s+(\w+)(?:\s+[\w\[\]<>., ]+)?$`).FindStringSubmatch(t); m != nil && !strings.Contains(t, "=") {
 			declNullLine[m[1]] = i
 		}
 	}
@@ -1796,14 +1828,14 @@ func goPrescanGeneratedOnce(src string) string {
 		depth := 0
 		inMain := false
 		mainDepth := -1
-		literal := regexp.MustCompile(`^(-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|true|false|nil)$`)
+		literal := cachedRegexp(`^(-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|true|false|nil)$`)
 		for i, t := range trimmed {
-			if regexp.MustCompile(`^func\s+main\s*\(\s*\)\s*\{$`).MatchString(t) {
+			if cachedRegexp(`^func\s+main\s*\(\s*\)\s*\{$`).MatchString(t) {
 				inMain = true
 				mainDepth = depth
 			}
 			if inMain && depth == mainDepth+1 {
-				if m := regexp.MustCompile(`^(\w+)\s*=\s*(.+)$`).FindStringSubmatch(t); m != nil {
+				if m := cachedRegexp(`^(\w+)\s*=\s*(.+)$`).FindStringSubmatch(t); m != nil {
 					if declIdx, ok := declNullLine[m[1]]; ok && literal.MatchString(strings.TrimSpace(m[2])) {
 						rewrite[declIdx] = strings.TrimSpace(lines[declIdx]) + " = " + strings.TrimSpace(m[2])
 						skip[i] = true
@@ -1821,7 +1853,7 @@ func goPrescanGeneratedOnce(src string) string {
 		if skip[i] {
 			continue
 		}
-		if m := regexp.MustCompile(`^func\s+(\w+)(\[[^\]]*\])?\s*\((.*)\)\s+chan any\s*\{$`).FindStringSubmatch(t); m != nil {
+		if m := cachedRegexp(`^func\s+(\w+)(\[[^\]]*\])?\s*\((.*)\)\s+chan any\s*\{$`).FindStringSubmatch(t); m != nil {
 			end := blockEnd(i)
 			if end > i+4 && strings.Contains(trimmed[i+1], "make(chan any") && strings.HasPrefix(trimmed[i+2], "go func()") {
 				rewrite[i] = "async func " + m[1] + m[2] + "(" + m[3] + ") {"
@@ -1832,7 +1864,7 @@ func goPrescanGeneratedOnce(src string) string {
 				continue
 			}
 		}
-		if m := regexp.MustCompile(`^func\s+(uni\w+)\s*\(`).FindStringSubmatch(t); m != nil {
+		if m := cachedRegexp(`^func\s+(uni\w+)\s*\(`).FindStringSubmatch(t); m != nil {
 			switch m[1] {
 			case "uniCallValue", "uniCallMember", "uniDisplayValue", "uniLenValue", "uniCallValueTyped", "uniSubstType":
 				continue
@@ -1856,7 +1888,7 @@ func goPrescanGeneratedOnce(src string) string {
 					droppedRecover := false
 					for idx, l := range seg {
 						lt := strings.TrimSpace(l)
-						if m := regexp.MustCompile(`^var\s+(\w+)\s+any\s*=\s*_r`).FindStringSubmatch(lt); m != nil {
+						if m := cachedRegexp(`^var\s+(\w+)\s+any\s*=\s*_r`).FindStringSubmatch(lt); m != nil {
 							if catchVar == "_e" {
 								catchVar = m[1]
 								continue
@@ -1904,7 +1936,7 @@ func goPrescanGeneratedOnce(src string) string {
 		if skip[i] {
 			continue
 		}
-		if m := regexp.MustCompile(`^func\s+(\w+)\s*\(`).FindStringSubmatch(trimmed[i]); m != nil {
+		if m := cachedRegexp(`^func\s+(\w+)\s*\(`).FindStringSubmatch(trimmed[i]); m != nil {
 			curClass = ""
 			if j := strings.Index(m[1], "_"); j > 0 {
 				if _, ok := dispatch[m[1][:j]+"."+m[1][j+1:]]; ok {
@@ -1915,14 +1947,14 @@ func goPrescanGeneratedOnce(src string) string {
 		if r, ok := rewrite[i]; ok {
 			l = r
 		}
-		if !regexp.MustCompile(`^func\s+uni\w+\s*\(`).MatchString(trimmed[i]) {
+		if !cachedRegexp(`^func\s+uni\w+\s*\(`).MatchString(trimmed[i]) {
 			l = rewriteGoHelperCallsCtx(l, &goRevCtx{dispatch: dispatch, varClass: varClass, curClass: curClass})
 		}
 		// 💡 生成ヘルパー呼び出しの書き戻し（行単位・単純形）
 		for {
 			prev := l
-			l = regexp.MustCompile(`uniCallMethod\((\w+),\s*"(\w+)"\)`).ReplaceAllStringFunc(l, func(m string) string {
-				mm := regexp.MustCompile(`uniCallMethod\((\w+),\s*"(\w+)"\)`).FindStringSubmatch(m)
+			l = cachedRegexp(`uniCallMethod\((\w+),\s*"(\w+)"\)`).ReplaceAllStringFunc(l, func(m string) string {
+				mm := cachedRegexp(`uniCallMethod\((\w+),\s*"(\w+)"\)`).FindStringSubmatch(m)
 				if cls, ok := varClass[mm[1]]; ok {
 					if fn, ok := dispatch[cls+"."+mm[2]]; ok {
 						return fn + "(" + mm[1] + ")"
@@ -1930,14 +1962,14 @@ func goPrescanGeneratedOnce(src string) string {
 				}
 				return mm[1] + "." + mm[2] + "()"
 			})
-			l = regexp.MustCompile(`uniTruthy\(([^()]*(?:\([^()]*\))?[^()]*)\)`).ReplaceAllString(l, "$1")
-			l = regexp.MustCompile(`uniEq\(([^,()]+),\s*([^()]*)\)`).ReplaceAllString(l, "($1 == $2)")
+			l = cachedRegexp(`uniTruthy\(([^()]*(?:\([^()]*\))?[^()]*)\)`).ReplaceAllString(l, "$1")
+			l = cachedRegexp(`uniEq\(([^,()]+),\s*([^()]*)\)`).ReplaceAllString(l, "($1 == $2)")
 			l = strings.ReplaceAll(l, "uniPrint(", "print(")
-			l = regexp.MustCompile(`uniSetIndex\((\w+),\s*("[^"]*"),\s*([^()]*)\)`).ReplaceAllString(l, "$1[$2] = $3")
-			l = regexp.MustCompile(`uniIndex\((\w+),\s*("[^"]*")\)`).ReplaceAllString(l, "$1[$2]")
-			l = regexp.MustCompile(`\.\([A-Z]\)`).ReplaceAllString(l, "")
-			l = regexp.MustCompile(`\.\((?:map\[string\]any|float64|string|bool|\[\]any)\)`).ReplaceAllString(l, "")
-			l = regexp.MustCompile(`(?m)^(\s*)panic\((.*)\)$`).ReplaceAllString(l, "${1}throw $2")
+			l = cachedRegexp(`uniSetIndex\((\w+),\s*("[^"]*"),\s*([^()]*)\)`).ReplaceAllString(l, "$1[$2] = $3")
+			l = cachedRegexp(`uniIndex\((\w+),\s*("[^"]*")\)`).ReplaceAllString(l, "$1[$2]")
+			l = cachedRegexp(`\.\([A-Z]\)`).ReplaceAllString(l, "")
+			l = cachedRegexp(`\.\((?:map\[string\]any|float64|string|bool|\[\]any)\)`).ReplaceAllString(l, "")
+			l = cachedRegexp(`(?m)^(\s*)panic\((.*)\)$`).ReplaceAllString(l, "${1}throw $2")
 			if l == prev {
 				break
 			}
