@@ -24,7 +24,7 @@ mod update;
 
 use std::process::ExitCode;
 
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.2.1";
 
 const LANG_TARGETS: &[&str] = &[
     "python",
@@ -103,16 +103,25 @@ fn run(args: &[String]) -> Result<(), String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--to" => {
+                        if i + 1 >= rest.len() {
+                            return Err("--to には変換先を指定してください".to_string());
+                        }
                         i += 1;
-                        to = rest.get(i).cloned().unwrap_or_default();
+                        to = rest[i].clone();
                     }
                     "--from" => {
+                        if i + 1 >= rest.len() {
+                            return Err("--from には変換元を指定してください".to_string());
+                        }
                         i += 1;
-                        from = rest.get(i).cloned().unwrap_or_default();
+                        from = rest[i].clone();
                     }
                     "-o" => {
+                        if i + 1 >= rest.len() {
+                            return Err("-o には出力先ファイルを指定してください".to_string());
+                        }
                         i += 1;
-                        out = rest.get(i).cloned().unwrap_or_default();
+                        out = rest[i].clone();
                     }
                     _ => file = rest[i].clone(),
                 }

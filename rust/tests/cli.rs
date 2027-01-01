@@ -798,3 +798,21 @@ fn self_update_help_and_invalid_flags() {
     let bad_edition = run_cli(&["self-update", "--edition", "invalid"]);
     assert!(!bad_edition.status.success());
 }
+
+#[test]
+fn convert_requires_option_values() {
+    for (args, expected) in [
+        (&["convert", "--to"][..], "--to"),
+        (&["convert", "--from"][..], "--from"),
+        (&["convert", "-o"][..], "-o"),
+    ] {
+        let output = run_cli(args);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "expected {} in stderr: {}",
+            expected,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

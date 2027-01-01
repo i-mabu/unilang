@@ -217,7 +217,8 @@ cd rust && cargo test --release --locked
 | --- | --- |
 | Go (1.26 / 1.27) | `gofmt -l *.go`, `go vet .`, `go test . -count=1`, 4-platform cross-builds (1.27 only) |
 | Rust (stable) | `RUSTFLAGS="-D warnings" cargo test --release --locked` |
-| Installers & packaging | `sh -n install.sh`, `sh -n packaging/update-manifests.sh`, `jq empty packaging/scoop/*.json` |
+| Windows / macOS (Go 1.27 / Rust stable) | Go/Rust tests and self-update mocks; `install.ps1` parser and bad-checksum mock; `install.sh` install and bad-checksum mocks; Homebrew Ruby syntax; Scoop JSON |
+| Installers & packaging (Linux) | `sh -n install.sh`, `sh -n packaging/update-manifests.sh`, Scoop JSON syntax validation |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md)
 (Japanese, canonical).

@@ -100,7 +100,7 @@ func TestSelfUpdateFlow(t *testing.T) {
 	var stdout bytes.Buffer
 	cfg := updateConfig{
 		edition:        "go",
-		currentVersion: "0.2.0",
+		currentVersion: "0.2.1",
 		goos:           "linux",
 		goarch:         "amd64",
 		apiURL:         srv.URL + "/api/latest",
