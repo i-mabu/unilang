@@ -1,12 +1,12 @@
 {
-  "version": "0.2.0",
+  "version": "0.2.2",
   "description": "Unified language runnable directly and convertible to 13 languages and 7 formats (Go edition)",
   "homepage": "https://github.com/i-mabu/unilang",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/i-mabu/unilang/releases/download/v0.2.0/unilang-windows-amd64.exe#/unilang.exe",
-      "hash": "4c99b0f728da3a9af2df5f2606290b9d26288c849ddd38b8e2a12411dd99bec7"
+      "url": "https://github.com/i-mabu/unilang/releases/download/v0.2.2/unilang-windows-amd64.exe#/unilang.exe",
+      "hash": "3377dc570e7c4653b9e116d5459b0728f0b67b598be7dd0e5aba234edf2769d5"
     }
   },
   "bin": "unilang.exe",

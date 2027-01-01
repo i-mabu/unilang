@@ -17,7 +17,7 @@ usage() {
 
 オプション:
   --edition <go|rust>   取得するエディション（既定: go）
-  --version <tag>       バージョン指定（例: v0.2.0、既定: latest）
+  --version <tag>       バージョン指定（例: v0.2.2、既定: latest）
   --install-dir <dir>   配置先ディレクトリ（既定: $HOME/.local/bin）
   --no-path             シェル設定ファイルへの PATH 追記を行わない
   -h, --help            このヘルプを表示

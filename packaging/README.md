@@ -9,14 +9,14 @@ Homebrew Tap と Scoop Bucket 向けの Formula / Manifest 土台と、
 
 | パス | 役割 | 反映バージョン |
 | --- | --- | --- |
-| `homebrew/unilang.rb` | Go版 Homebrew Formula | `v0.2.0` |
-| `homebrew/unilang-rust.rb` | Rust版 Homebrew Formula | `v0.2.0` |
-| `scoop/unilang.json` | Go版 Scoop Manifest | `v0.2.0` |
-| `scoop/unilang-rust.json` | Rust版 Scoop Manifest | `v0.2.0` |
+| `homebrew/unilang.rb` | Go版 Homebrew Formula | `v0.2.2` |
+| `homebrew/unilang-rust.rb` | Rust版 Homebrew Formula | `v0.2.2` |
+| `scoop/unilang.json` | Go版 Scoop Manifest | `v0.2.2` |
+| `scoop/unilang-rust.json` | Rust版 Scoop Manifest | `v0.2.2` |
 | `update-manifests.sh` | `<version>` と `SHA256SUMS` から上記4ファイルを再生成 | — |
 
 ```sh
-sh packaging/update-manifests.sh 0.2.0 path/to/SHA256SUMS packaging
+sh packaging/update-manifests.sh 0.2.2 path/to/SHA256SUMS packaging
 ```
 
 ## リリース連携
