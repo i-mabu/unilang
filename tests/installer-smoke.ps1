@@ -9,8 +9,8 @@ if ($parseErrors.Count -gt 0) {
     throw (($parseErrors | ForEach-Object { $_.Message }) -join "; ")
 }
 
-$script:mockAsset = [Text.Encoding]::UTF8.GetBytes("mock executable")
-$script:mockSums = ("0" * 64) + "  unilang-windows-amd64.exe`n"
+$global:UniLangMockAsset = [Text.Encoding]::UTF8.GetBytes("mock executable")
+$global:UniLangMockSums = ("0" * 64) + "  unilang-windows-amd64.exe`n"
 function Invoke-WebRequest {
     param(
         [string]$Uri,
@@ -19,10 +19,10 @@ function Invoke-WebRequest {
         [switch]$UseBasicParsing
     )
     if ($Uri.EndsWith("/SHA256SUMS")) {
-        [IO.File]::WriteAllText($OutFile, $script:mockSums)
+        [IO.File]::WriteAllText($OutFile, $global:UniLangMockSums)
     }
     else {
-        [IO.File]::WriteAllBytes($OutFile, $script:mockAsset)
+        [IO.File]::WriteAllBytes($OutFile, $global:UniLangMockAsset)
     }
 }
 
