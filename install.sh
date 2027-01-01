@@ -2,7 +2,7 @@
 # 📌 UniLang 1行インストーラー（Linux / macOS向け）
 set -eu
 
-REPO="i-mabu/unilang"
+REPO="unilang-dev/unilang"
 EDITION="${UNILANG_EDITION:-go}"
 VERSION="${UNILANG_VERSION:-latest}"
 INSTALL_DIR="${UNILANG_INSTALL_DIR:-${HOME}/.local/bin}"

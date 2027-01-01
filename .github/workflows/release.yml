@@ -152,8 +152,8 @@ jobs:
             echo "- SHA256SUMS（照合用）"
             echo ""
             echo "## 導入・更新"
-            echo "- Linux / macOS: \`curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh\`"
-            echo "- Windows PowerShell: \`irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex\`"
+            echo "- Linux / macOS: \`curl -fsSL https://raw.githubusercontent.com/unilang-dev/unilang/main/install.sh | sh\`"
+            echo "- Windows PowerShell: \`irm https://raw.githubusercontent.com/unilang-dev/unilang/main/install.ps1 | iex\`"
             echo "- 更新確認・適用: \`unilang self-update --check\` / \`unilang self-update\`"
           } > /tmp/release-notes.md
           cat /tmp/release-notes.md

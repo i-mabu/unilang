@@ -10,9 +10,9 @@ param(
 
     [switch]$NoPath,
 
-    [string]$ApiUrl = $(if ($env:UNILANG_API_URL) { $env:UNILANG_API_URL } else { "https://api.github.com/repos/i-mabu/unilang/releases/latest" }),
+    [string]$ApiUrl = $(if ($env:UNILANG_API_URL) { $env:UNILANG_API_URL } else { "https://api.github.com/repos/unilang-dev/unilang/releases/latest" }),
 
-    [string]$DownloadBase = $(if ($env:UNILANG_DOWNLOAD_BASE) { $env:UNILANG_DOWNLOAD_BASE } else { "https://github.com/i-mabu/unilang/releases/download" })
+    [string]$DownloadBase = $(if ($env:UNILANG_DOWNLOAD_BASE) { $env:UNILANG_DOWNLOAD_BASE } else { "https://github.com/unilang-dev/unilang/releases/download" })
 )
 
 $ErrorActionPreference = "Stop"
