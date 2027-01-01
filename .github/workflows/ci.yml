@@ -98,11 +98,21 @@ jobs:
         run: |
           go vet .
           go test . -count=1
-      - name: Test Rust CLI and self-update mocks
+      - name: Test Rust CLI and self-update mocks (macOS)
+        if: runner.os == 'macOS'
         working-directory: rust
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --locked
+      - name: Test Rust updater and CLI argument validation (Windows)
+        if: runner.os == 'Windows'
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --locked --bin unilang update::tests
+          cargo test --locked --test cli convert_requires_option_values
+          cargo test --locked --test cli self_update_help_and_invalid_flags
       - name: Validate Homebrew formulas and Scoop manifests
         run: |
           ruby -c packaging/homebrew/unilang.rb
