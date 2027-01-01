@@ -8,6 +8,25 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2027-01-01
+
+### Fixed
+
+- `v0.2.1` タグの Release ワークフローが `CHANGELOG.md` の `## [0.2.1]` 節欠落により
+  `Create release notes` ステップで失敗していたため、`[0.2.1]`（既存タグ時点の内容、
+  GitHub Release は未公開）と `[0.2.2]` の節を追加し、`[Unreleased]` を整理した。
+- Go / Rust のバージョン定義（`main.go`、`rust/Cargo.toml`、`rust/Cargo.lock`、
+  `rust/src/main.rs`）を `0.2.2` に同期した。
+
+### Changed
+
+- 再発防止として、現行バージョンが Go / Rust の4箇所で一致し、`CHANGELOG.md` に
+  対応する `## [<version>]` 節（非空）が存在することを `go test` と
+  `.github/workflows/ci.yml`（`release.yml` と同一の `awk` 抽出ロジック）で
+  検証するようにした。
+
+## [0.2.1] - 2027-01-01
+
 ### Performance
 
 - PR #7 で Go / Rust 両版の逆変換用正規表現を上限付きキャッシュにし、
@@ -201,6 +220,8 @@
 - 全変換例を含むサンプルと、UniLang／Python／JavaScript／Go の
   実行結果が一致することを検証するテスト。
 
-[Unreleased]: https://github.com/i-mabu/unilang/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/i-mabu/unilang/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/i-mabu/unilang/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/i-mabu/unilang/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/i-mabu/unilang/releases/tag/v0.2.0
 [0.1.0]: https://github.com/i-mabu/unilang/releases/tag/v0.1.0
