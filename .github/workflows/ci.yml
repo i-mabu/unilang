@@ -62,6 +62,32 @@ jobs:
           sh -n packaging/update-manifests.sh
           jq empty packaging/scoop/unilang.json packaging/scoop/unilang-rust.json
           echo "インストーラーとパッケージマニフェストの構文確認が成功しました"
+      - name: Check version sync and CHANGELOG
+        if: matrix.go-version == '1.27'
+        run: |
+          version="$(sed -n 's/^const version = "\([^"]*\)"/\1/p' main.go)"
+          test -n "$version" || {
+            echo "main.go から version を取得できませんでした"
+            exit 1
+          }
+          grep -q "^version = \"$version\"" rust/Cargo.toml || {
+            echo "rust/Cargo.toml の version が $version と一致しません"
+            exit 1
+          }
+          grep -q "^const VERSION: &str = \"$version\";$" rust/src/main.rs || {
+            echo "rust/src/main.rs の VERSION が $version と一致しません"
+            exit 1
+          }
+          awk -v ver="$version" '
+            $0 ~ "^## \\[" ver "\\]" {flag=1; next}
+            /^## \[/ {flag=0}
+            flag {print}
+          ' CHANGELOG.md > /tmp/changelog-section.md
+          if ! grep -q '[^[:space:]]' /tmp/changelog-section.md; then
+            echo "CHANGELOG.md に v$version の節がありません"
+            exit 1
+          fi
+          echo "バージョン $version の定義一致と CHANGELOG.md の節を確認しました"
 
   rust:
     runs-on: ubuntu-latest

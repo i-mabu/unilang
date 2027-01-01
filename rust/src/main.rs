@@ -24,7 +24,7 @@ mod update;
 
 use std::process::ExitCode;
 
-const VERSION: &str = "0.2.1";
+const VERSION: &str = "0.2.2";
 
 const LANG_TARGETS: &[&str] = &[
     "python",
