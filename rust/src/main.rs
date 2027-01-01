@@ -20,6 +20,7 @@ mod runtimecheck;
 mod transform;
 mod typecheck;
 mod typed;
+mod update;
 
 use std::process::ExitCode;
 
@@ -45,7 +46,15 @@ const FORMAT_TARGETS: &[&str] = &["json", "yaml", "toml", "xml", "csv", "markdow
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            // 💡 通常の成功終了時のみキャッシュ付き更新通知を stderr へ出す
+            if let Some(cmd) = args.first() {
+                if cmd != "self-update" && cmd != "--version" && cmd != "version" {
+                    update::maybe_notify_update(VERSION);
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("エラー: {}", e);
             ExitCode::FAILURE
@@ -55,7 +64,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        println!("使い方: unilang run <file.uni> / unilang convert --to <target> <file.uni> / unilang convert --from <format> <file> / unilang targets / unilang --version");
+        println!("使い方: unilang run <file.uni> / unilang convert --to <target> <file.uni> / unilang convert --from <format> <file> / unilang targets / unilang self-update [--check] / unilang --version");
         return Ok(());
     }
     match args[0].as_str() {
@@ -63,6 +72,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("unilang {}", VERSION);
             Ok(())
         }
+        "self-update" => update::run_self_update(&args[1..], VERSION),
         "targets" => {
             println!("言語: {}", LANG_TARGETS.join(", "));
             println!("形式: {}", FORMAT_TARGETS.join(", "));
