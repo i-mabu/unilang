@@ -55,6 +55,13 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -o dist/unilang-windows-amd64.exe .
           GOOS=darwin GOARCH=arm64 go build -o dist/unilang-darwin-arm64 .
           ls -l dist/
+      - name: Check installers and packaging manifests
+        if: matrix.go-version == '1.27'
+        run: |
+          sh -n install.sh
+          sh -n packaging/update-manifests.sh
+          jq empty packaging/scoop/unilang.json packaging/scoop/unilang-rust.json
+          echo "インストーラーとパッケージマニフェストの構文確認が成功しました"
 
   rust:
     runs-on: ubuntu-latest

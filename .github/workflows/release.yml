@@ -111,6 +111,17 @@ jobs:
             }
           done
           cd dist && sha256sum unilang-* > SHA256SUMS && cat SHA256SUMS
+      - name: Generate Homebrew and Scoop manifests
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sh packaging/update-manifests.sh "$version" dist/SHA256SUMS dist/packaging
+          ls -la dist/packaging/homebrew dist/packaging/scoop
+      - name: Upload packaging manifests artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaging-manifests
+          path: dist/packaging
+          if-no-files-found: error
       - name: Create release notes
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -139,6 +150,11 @@ jobs:
             echo "- unilang-rust-windows-amd64.exe（Rust版）"
             echo "- unilang-rust-darwin-arm64（Rust版）"
             echo "- SHA256SUMS（照合用）"
+            echo ""
+            echo "## 導入・更新"
+            echo "- Linux / macOS: \`curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh\`"
+            echo "- Windows PowerShell: \`irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex\`"
+            echo "- 更新確認・適用: \`unilang self-update --check\` / \`unilang self-update\`"
           } > /tmp/release-notes.md
           cat /tmp/release-notes.md
       - name: Create GitHub Release
@@ -157,3 +173,49 @@ jobs:
             dist/unilang-rust-windows-amd64.exe \
             dist/unilang-rust-darwin-arm64 \
             dist/SHA256SUMS
+      - name: Update Homebrew tap (optional)
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN 未設定のため Homebrew tap 更新をスキップします"
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/i-mabu/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cp dist/packaging/homebrew/unilang.rb /tmp/homebrew-tap/Formula/unilang.rb
+          cp dist/packaging/homebrew/unilang-rust.rb /tmp/homebrew-tap/Formula/unilang-rust.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/unilang.rb Formula/unilang-rust.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew tap に差分はありません"
+            exit 0
+          fi
+          git commit -m "chore: update unilang to v${version}"
+          git push
+      - name: Update Scoop bucket (optional)
+        env:
+          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          if [ -z "$BUCKET_TOKEN" ]; then
+            echo "SCOOP_BUCKET_TOKEN 未設定のため Scoop bucket 更新をスキップします"
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          git clone "https://x-access-token:${BUCKET_TOKEN}@github.com/i-mabu/scoop-bucket.git" /tmp/scoop-bucket
+          mkdir -p /tmp/scoop-bucket/bucket
+          cp dist/packaging/scoop/unilang.json /tmp/scoop-bucket/bucket/unilang.json
+          cp dist/packaging/scoop/unilang-rust.json /tmp/scoop-bucket/bucket/unilang-rust.json
+          cd /tmp/scoop-bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/unilang.json bucket/unilang-rust.json
+          if git diff --cached --quiet; then
+            echo "Scoop bucket に差分はありません"
+            exit 0
+          fi
+          git commit -m "chore: update unilang to v${version}"
+          git push
