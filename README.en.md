@@ -21,60 +21,142 @@ The current published release is **v0.2.0**. See
 
 ## Features
 
-- **Language generation (13)**: Python, JavaScript, TypeScript, Go, Ruby,
-  PHP, Rust, Java, C#, Kotlin, Swift, C, C++
-- **Format conversion (7)**: JSON, YAML, TOML, XML, CSV, Markdown, HTML
-- **Reverse conversion**: JSON / CSV / YAML / TOML → UniLang, and subsets
-  of all 13 languages → UniLang (including generated code round-trips)
-- **Language core**: variables, arithmetic, string concatenation,
-  comparison and logic, `if`/`else`, `while`, `for-in`, functions
-  (recursion included), lists, dictionaries, and built-ins
-  (`print`, `len`, `range`, `str`, `int`, `push`), classes with
-  inheritance including multiple inheritance, static members,
-  `private` methods and fields (`private let x: int = 0`), exceptions
-  (`try` / `catch` / `finally` / `throw`), `switch` / `match` /
-  `when`, let-bound lambdas (`let f = lambda(x) x + 1`), `struct` as a
-  class alias, generics with static type checking and runtime checks
-  (`fn f<T>(x: T): T`), type annotations and inference, and async
-  (`async fn` / `await`, deterministic sequential semantics, all
-  13 targets)
-- **Single binary**: the Go binary is statically linked, standard library
-  only, and cross-built for Linux / Windows / macOS. A Rust standalone
-  binary (`rust/`) covering the same scope is also provided; its only
-  dependency is the `regex` crate (used for reverse conversion), and
-  everything else is the Rust standard library
+| Area | Details |
+| --- | --- |
+| Language generation (13) | Python, JavaScript, TypeScript, Go, Ruby, PHP, Rust, Java, C#, Kotlin, Swift, C, C++ |
+| Format conversion (7) | JSON, YAML, TOML, XML, CSV, Markdown, HTML |
+| Reverse conversion | JSON / CSV / YAML / TOML → UniLang, and subsets of all 13 languages → UniLang (including generated code round-trips) |
+| Language core | variables, arithmetic, string concatenation, comparison and logic, `if`/`else`, `while`, `for-in`, functions (recursion included), lists, dictionaries, built-ins (`print`, `len`, `range`, `str`, `int`, `push`) |
+| Advanced constructs | classes with inheritance (multiple inheritance, static members, `private` methods/fields), exceptions (`try`/`catch`/`finally`/`throw`), `switch`/`match`/`when`, let-bound lambdas (`let f = lambda(x) x + 1`), `struct` (class alias), generics (static + runtime checks), type annotations/inference, `async fn`/`await` (deterministic sequential semantics, all 13 targets) |
+| Single binary | Available in Go (stdlib only, static link) and Rust (`regex` crate only for reverse conversion) |
+
+### Go vs Rust editions
+
+| Item | Go edition (default) | Rust edition |
+| --- | --- | --- |
+| External dependencies | None (standard library only) | `regex` crate only (reverse conversion) |
+| Commands & output | `run` / `convert` / `targets` / `self-update` / `--version` | Identical to Go |
+| Release asset naming | `unilang-<os>-<arch>` | `unilang-rust-<os>-<arch>` |
+| Self-update transport | Go stdlib `net/http` + `crypto/sha256` | `curl` (PowerShell fallback on Windows) + built-in SHA-256 |
 
 ## Install
 
-Download the binary for your platform from the
-[Releases](https://github.com/i-mabu/unilang/releases) page and place it on
-your `PATH`. Go assets are named `unilang-<os>-<arch>` and Rust assets
-`unilang-rust-<os>-<arch>`. Verify the download against `SHA256SUMS`
-if you like.
+### Installation methods
 
-Or build the Go binary from source (Go 1.26+, latest stable 1.27.x
-recommended; no external dependencies):
+| Method | OS | Status | Notes |
+| --- | --- | --- | --- |
+| One-line installer (`install.sh`) | Linux / macOS | Available (`main`) | Downloads, verifies `SHA256SUMS`, installs, and updates `PATH`; supports Go/Rust |
+| One-line installer (`install.ps1`) | Windows | Available (`main`) | Downloads, verifies `SHA256SUMS`, installs, and updates user `PATH`; supports Go/Rust |
+| Homebrew Tap | macOS / Linux | Planned (not published yet) | Formula templates live under `packaging/homebrew/` |
+| Scoop Bucket | Windows | Planned (not published yet) | Manifest templates live under `packaging/scoop/` |
+| Manual download | All listed platforms | Available ([Releases](https://github.com/i-mabu/unilang/releases)) | Download binary directly, verify `SHA256SUMS`, place on `PATH` |
+| Build from source | Go / Rust toolchain | Available | Build locally for any OS/architecture |
 
-```sh
-CGO_ENABLED=0 go build -o unilang .
-```
+### One-line installers
 
-Or build the Rust standalone binary from source (stable Rust toolchain).
-Its only dependency is the `regex` crate; everything else is the Rust
-standard library:
+#### Linux / macOS (`install.sh`)
 
 ```sh
-cd rust
-cargo build --release
+# Install latest Go edition (default)
+curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh
+
+# Install Rust edition
+curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --edition rust
+
+# Pin version and install directory (add --no-path to skip shell rc edits)
+curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --version v0.2.0 --install-dir "$HOME/.local/bin"
 ```
 
-The resulting binary is `rust/target/release/unilang`
-(`unilang.exe` on Windows). It supports the same `run` / `convert` /
-`targets` / `--version` commands, the same 13 language targets and
-7 formats, and reverse conversion from all 13 languages, with the same
-limitations as the Go binary.
+#### Windows PowerShell (`install.ps1`)
+
+```powershell
+# Install latest Go edition (default)
+irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
+
+# Install Rust edition
+$env:UNILANG_EDITION = "rust"
+irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
+
+# Pass parameters explicitly
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1))) -Edition go -Version v0.2.0
+```
+
+### Prebuilt release assets
+
+| OS / Architecture | Go asset | Rust asset | Notes |
+| --- | --- | --- | --- |
+| Linux amd64 | `unilang-linux-amd64` | `unilang-rust-linux-amd64` | Supported by `install.sh` |
+| Linux arm64 | `unilang-linux-arm64` | `unilang-rust-linux-arm64` | Supported by `install.sh` |
+| macOS arm64 | `unilang-darwin-arm64` | `unilang-rust-darwin-arm64` | Supported by `install.sh` (build from source on Intel Mac) |
+| Windows amd64 | `unilang-windows-amd64.exe` | `unilang-rust-windows-amd64.exe` | Supported by `install.ps1` |
+
+For manual installation, download the matching binary and `SHA256SUMS` from
+[Releases](https://github.com/i-mabu/unilang/releases), verify the checksum,
+and place the binary on your `PATH`.
+
+### Package managers (templates ready, not published yet)
+
+The external repositories `i-mabu/homebrew-tap` and `i-mabu/scoop-bucket`
+are **not created or published yet**. Ready-to-use Formula/Manifest templates
+and a generator script live under [`packaging/`](packaging/README.md) (Japanese),
+and `.github/workflows/release.yml` regenerates them from `SHA256SUMS` on
+each tagged release.
+
+Planned commands once those repositories are published:
+
+| Package manager | Go edition | Rust edition |
+| --- | --- | --- |
+| Homebrew (macOS / Linux) | `brew install i-mabu/tap/unilang` | `brew install i-mabu/tap/unilang-rust` |
+| Scoop (Windows) | `scoop bucket add unilang https://github.com/i-mabu/scoop-bucket && scoop install unilang` | `scoop install unilang-rust` |
+
+### Build from source
+
+| Edition | Requirements | Command | Output |
+| --- | --- | --- | --- |
+| Go | Go 1.26+ (1.27.x recommended), no external deps | `CGO_ENABLED=0 go build -o unilang .` | `./unilang` |
+| Rust | stable Rust, `regex` crate only | `cd rust && cargo build --release` | `rust/target/release/unilang` (`.exe` on Windows) |
+
+## Updating
+
+Use `self-update` to check for and apply updates manually. Normal commands
+never overwrite the binary automatically.
+
+| Command | Behavior |
+| --- | --- |
+| `unilang self-update --check` | Check latest release and print status only (no download or replacement) |
+| `unilang self-update` | Download latest release, verify `SHA256SUMS`, and replace the binary atomically |
+| `unilang self-update --edition rust` | Update using the Rust edition asset (defaults to the running binary's edition) |
+
+Updates are staged in the same directory and verified before replacement.
+On Windows, the running `unilang.exe` is renamed aside to `.old` before
+moving the new binary into place.
+
+After a successful normal command (`run` / `convert` / `targets`), if `stderr`
+is an interactive terminal and neither `CI` nor `UNILANG_NO_UPDATE_CHECK` is
+set, UniLang checks for a newer release with a 24-hour local cache and prints
+a single-line notice to `stderr` only (never `stdout`).
+
+### Installer and updater environment variables
+
+| Variable | Applies to | Description |
+| --- | --- | --- |
+| `UNILANG_EDITION` | Installers | `go` (default) or `rust` |
+| `UNILANG_VERSION` | Installers | Version tag to install (e.g. `v0.2.0`, default: `latest`) |
+| `UNILANG_INSTALL_DIR` | Installers | Target directory (Linux/macOS default: `~/.local/bin`, Windows default: `%LOCALAPPDATA%\Programs\UniLang\bin`) |
+| `UNILANG_NO_PATH` | Installers | Set to `1` to skip modifying `PATH` |
+| `UNILANG_NO_UPDATE_CHECK` | CLI | Set to `1` or `true` to disable passive update notices |
 
 ## Usage
+
+| Command | Purpose |
+| --- | --- |
+| `unilang --version` | Print version |
+| `unilang run <file.uni>` | Run a UniLang source file |
+| `unilang convert --to <target> <file.uni>` | Convert to one of 13 languages or 7 formats |
+| `unilang convert --from <format> <file>` | Reverse-convert from json/csv/yaml/toml or any of the 13 languages |
+| `unilang convert ... -o <file>` | Write output to a file instead of stdout |
+| `unilang targets` | List supported languages, formats, and reverse conversions |
+| `unilang self-update [--check]` | Check for or apply updates manually |
 
 ```sh
 unilang --version
@@ -84,10 +166,8 @@ unilang convert --to json examples/data.uni
 unilang convert --from json examples/data.json
 unilang convert --from python examples/hello.py
 unilang targets
+unilang self-update --check
 ```
-
-Use `-o <file>` with `convert` to write the result to a file instead of
-standard output.
 
 ## Example
 
@@ -111,36 +191,14 @@ source and every conversion result.
 
 ## Limitations
 
-- Reverse conversion covers subsets of all 13 languages; unsupported
-  constructs stop with an explicit error. Imports/`require`,
-  goroutine/channel, and thread spawning are explicit errors because
-  UniLang has no module or goroutine/channel mechanism. Python
-  comprehensions, JavaScript template literals and `map`/`filter`
-  assignment forms, and similar handwritten constructs are expanded
-  to loops/concatenation where the meaning is preserved.
-- Async generation supports all 13 targets (`async fn init` is an
-  explicit error on the nine lowering targets). Generics are checked
-  statically and also at runtime against the supplied type arguments;
-  statically typed targets emit natural typed code with runtime checks.
-  Inline lambdas are general values with closure semantics on all
-  13 targets; `break` inside a switch arm exits an enclosing loop,
-  and `finally` runs across `return` / `break` / `continue` / throw.
-- Static/private/multiple-inheritance classes and declared instance
-  fields (`let` / `private let` in a class body) generate for all 13
-  targets. Native-class targets (Python/JavaScript/TypeScript/Ruby/PHP)
-  flatten inheritance to preserve linearization, static sharing, and
-  private visibility; Rust static fields use `thread_local!` and Swift
-  static fields use global variables. `async fn init` in such classes
-  is an explicit error.
-- Rust, Java, C#, Kotlin, Swift, C, and C++ output includes a small
-  generic value runtime. All 13 language outputs are verified by
-  execution for the hello/class/inheritance samples (Kotlin, Swift,
-  Rust, and C# verified with official toolchains on 2026-12-31,
-  including static/private/multiple-inheritance/declared-field
-  classes for Kotlin, Swift, and C#).
-- Identifiers that collide with a target language's reserved words
-  (for example `base` in C# or `object` in Kotlin) are renamed with a
-  `_uni` suffix in that target's output only.
+| Area | Constraint / behavior |
+| --- | --- |
+| Reverse conversion | Covers subsets of all 13 languages; unsupported constructs (imports/`require`, goroutine/channel, thread spawning) stop with an explicit error. Python comprehensions, JS template literals, and `map`/`filter` assignment forms are expanded to loops/concatenation where meaning is preserved. |
+| Async | Supported on all 13 targets (`async fn init` is an explicit error on the nine lowering targets and on static/private/multiple-inheritance classes). |
+| Generics, lambdas & control flow | Generics have both static and runtime type checks. Inline lambdas are general values with closure semantics on all 13 targets. `break` inside a switch arm exits an enclosing loop, and `finally` runs across `return`/`break`/`continue`/throw. |
+| Classes | Static/private/multiple-inheritance classes and declared fields (`let`/`private let`) generate for all 13 targets. Native-class targets (Python/JS/TS/Ruby/PHP) flatten inheritance; Rust static fields use `thread_local!` and Swift uses globals. |
+| Runtime & verification | Rust, Java, C#, Kotlin, Swift, C, and C++ output includes a small generic value runtime. All 13 language outputs are verified by execution for hello/class/inheritance samples (Kotlin, Swift, Rust, and C# verified with official toolchains on 2026-12-31, including static/private/multiple-inheritance/declared fields for Kotlin, Swift, and C#). |
+| Reserved words | Identifiers colliding with a target language's reserved words (e.g. `base` in C#, `object` in Kotlin) are renamed with a `_uni` suffix in that target's output only. |
 
 See [docs/design.md](docs/design.md) for the design and the staged plan
 (Japanese, canonical).
@@ -155,27 +213,29 @@ CGO_ENABLED=0 go build -o unilang .
 cd rust && cargo test --release --locked
 ```
 
-CI runs these checks on Go 1.26 and 1.27, plus cross-builds for Linux
-(amd64/arm64), Windows (amd64), and macOS (arm64), and runs the Rust
-tests with warnings denied. See [CONTRIBUTING.md](CONTRIBUTING.md) and
-[SECURITY.md](SECURITY.md) (Japanese, canonical).
+| Target | CI checks |
+| --- | --- |
+| Go (1.26 / 1.27) | `gofmt -l *.go`, `go vet .`, `go test . -count=1`, 4-platform cross-builds (1.27 only) |
+| Rust (stable) | `RUSTFLAGS="-D warnings" cargo test --release --locked` |
+| Installers & packaging | `sh -n install.sh`, `sh -n packaging/update-manifests.sh`, `jq empty packaging/scoop/*.json` |
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md)
+(Japanese, canonical).
 
 ## Repository layout
 
-- `*.go` (root): lexer, parser, interpreter, target generators, reverse
-  conversion, format conversion, and tests (`unilang_test.go`). The Go
-  code is a single package at the repository root.
-- `rust/`: the Rust standalone binary covering the same scope (only
-  dependency: the `regex` crate)
-- `examples/`: sample sources (`.uni`) and every conversion result
-- `docs/design.md`: design document and staged plan (Japanese, canonical)
-- `README.md`: Japanese README (canonical) / `README.en.md`: English README
-- `CHANGELOG.md`: changelog (Japanese, canonical; Keep a Changelog format)
-- `CONTRIBUTING.md` / `SECURITY.md`: contribution and vulnerability
-  reporting guides (Japanese, canonical)
-- `.github/workflows/`: CI (`ci.yml`) and tag-triggered releases
-  (`release.yml`, four Go assets, four Rust assets, and `SHA256SUMS`);
-  dependency updates are proposed weekly by `.github/dependabot.yml`
+| Path | Role |
+| --- | --- |
+| `*.go` (root) | Lexer, parser, interpreter, target generators, reverse/format conversion, self-update (`update.go`), and tests (`unilang_test.go`, `update_test.go`) |
+| `rust/` | Rust standalone binary covering the same scope (only dependency: `regex`) |
+| `install.sh` / `install.ps1` | One-line installers (Linux/macOS and Windows PowerShell) |
+| `packaging/` | Homebrew Formula / Scoop Manifest templates and generator script ([details](packaging/README.md)) |
+| `examples/` | Sample sources (`.uni`) and every conversion result |
+| `docs/design.md` | Design document and staged plan (Japanese, canonical) |
+| `README.md` / `README.en.md` | Japanese README (canonical) / English README |
+| `CHANGELOG.md` | Changelog (Japanese, canonical; Keep a Changelog format) |
+| `CONTRIBUTING.md` / `SECURITY.md` | Contribution and vulnerability reporting guides (Japanese, canonical) |
+| `.github/` | CI (`ci.yml`), tag-triggered releases (`release.yml`), and Dependabot (`dependabot.yml`) |
 
 ## License
 

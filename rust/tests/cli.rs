@@ -785,3 +785,16 @@ fn print_str_len_formatting() {
         );
     }
 }
+
+#[test]
+fn self_update_help_and_invalid_flags() {
+    let help = run_cli(&["self-update", "--help"]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("self-update"));
+
+    let bad_flag = run_cli(&["self-update", "--unknown"]);
+    assert!(!bad_flag.status.success());
+
+    let bad_edition = run_cli(&["self-update", "--edition", "invalid"]);
+    assert!(!bad_edition.status.success());
+}

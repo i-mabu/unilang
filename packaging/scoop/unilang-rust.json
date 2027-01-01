@@ -1,0 +1,27 @@
+{
+  "version": "0.2.0",
+  "description": "Unified language runnable directly and convertible to 13 languages and 7 formats (Rust edition)",
+  "homepage": "https://github.com/i-mabu/unilang",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/i-mabu/unilang/releases/download/v0.2.0/unilang-rust-windows-amd64.exe#/unilang.exe",
+      "hash": "5e5ca5c67ea78a4ce0f82d9e2ce95a62d427978815ec1b761a05e952103f6472"
+    }
+  },
+  "bin": "unilang.exe",
+  "checkver": {
+    "github": "https://github.com/i-mabu/unilang"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/i-mabu/unilang/releases/download/v$version/unilang-rust-windows-amd64.exe#/unilang.exe"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS",
+      "regex": "(?m)^($sha256)\\s+\\*?unilang-rust-windows-amd64\\.exe\\s*$"
+    }
+  }
+}

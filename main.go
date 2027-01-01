@@ -22,16 +22,24 @@ func contains(list []string, s string) bool {
 }
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	args := os.Args[1:]
+	if err := run(args); err != nil {
 		fmt.Fprintln(os.Stderr, "エラー:", err)
 		os.Exit(1)
+	}
+	// 💡 通常の成功終了時のみキャッシュ付き更新通知を stderr へ出す
+	if len(args) > 0 && args[0] != "self-update" && args[0] != "--version" && args[0] != "version" {
+		maybeNotifyUpdate()
 	}
 }
 
 func run(args []string) error {
 	if len(args) == 0 {
-		fmt.Println("使い方: unilang run <file.uni> / unilang convert --to <target> <file.uni> / unilang convert --from <format> <file> / unilang targets / unilang --version")
+		fmt.Println("使い方: unilang run <file.uni> / unilang convert --to <target> <file.uni> / unilang convert --from <format> <file> / unilang targets / unilang self-update [--check] / unilang --version")
 		return nil
+	}
+	if args[0] == "self-update" {
+		return runSelfUpdate(args[1:])
 	}
 	switch args[0] {
 	case "--version", "version":
