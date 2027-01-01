@@ -7,8 +7,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_EDITION: &str = "rust";
-const DEFAULT_API_URL: &str = "https://api.github.com/repos/i-mabu/unilang/releases/latest";
-const DEFAULT_DOWNLOAD_BASE: &str = "https://github.com/i-mabu/unilang/releases/download";
+const DEFAULT_API_URL: &str = "https://api.github.com/repos/unilang-dev/unilang/releases/latest";
+const DEFAULT_DOWNLOAD_BASE: &str = "https://github.com/unilang-dev/unilang/releases/download";
 const UPDATE_CHECK_TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_META_BYTES: u64 = 1 << 20;
 const MAX_BINARY_BYTES: u64 = 256 << 20;

@@ -10,6 +10,12 @@
 
 ### Changed
 
+- リポジトリを GitHub 組織 `unilang-dev` へ移管したため、README のバッジ・
+  Releases リンク・導入コマンド、導入スクリプトと自動更新の取得先、
+  Homebrew/Scoop テンプレート、Release ワークフローの案内文中の旧
+  `i-mabu/unilang` 参照を `unilang-dev/unilang` へ置き換えた
+  （外部 `i-mabu/homebrew-tap` / `i-mabu/scoop-bucket` は移管対象外のため
+  変更なし。本体版 `0.2.2` は変更なし）。
 - ドキュメント（`README.md`、`README.en.md`、`SECURITY.md`、`docs/design.md`、`packaging/README.md`）・`install.sh` ヘルプ例・`packaging/` の Homebrew/Scoop テンプレートを、公開済み `v0.2.2` と公式 `SHA256SUMS` に同期した（外部 `i-mabu/homebrew-tap` / `i-mabu/scoop-bucket` は未作成・未公開のまま。ドキュメント・テンプレート同期のみのため本体版 `0.2.2` は変更なし）。
 
 ## [0.2.2] - 2027-01-01
@@ -224,8 +230,8 @@
 - 全変換例を含むサンプルと、UniLang／Python／JavaScript／Go の
   実行結果が一致することを検証するテスト。
 
-[Unreleased]: https://github.com/i-mabu/unilang/compare/v0.2.2...HEAD
-[0.2.2]: https://github.com/i-mabu/unilang/compare/v0.2.1...v0.2.2
-[0.2.1]: https://github.com/i-mabu/unilang/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/i-mabu/unilang/releases/tag/v0.2.0
-[0.1.0]: https://github.com/i-mabu/unilang/releases/tag/v0.1.0
+[Unreleased]: https://github.com/unilang-dev/unilang/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/unilang-dev/unilang/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/unilang-dev/unilang/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/unilang-dev/unilang/releases/tag/v0.2.0
+[0.1.0]: https://github.com/unilang-dev/unilang/releases/tag/v0.1.0

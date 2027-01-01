@@ -11,8 +11,8 @@ Node.jsなどの実行系は要りません。同じ範囲をRust単体バイナ
 
 [English README](README.en.md)（日本語版が正本です）
 
-[![CI](https://github.com/i-mabu/unilang/actions/workflows/ci.yml/badge.svg)](https://github.com/i-mabu/unilang/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/i-mabu/unilang)](https://github.com/i-mabu/unilang/releases)
+[![CI](https://github.com/unilang-dev/unilang/actions/workflows/ci.yml/badge.svg)](https://github.com/unilang-dev/unilang/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/unilang-dev/unilang)](https://github.com/unilang-dev/unilang/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 現行の公開版は **v0.2.2** です。変更内容は
@@ -48,7 +48,7 @@ Node.jsなどの実行系は要りません。同じ範囲をRust単体バイナ
 | 1行インストーラー（`install.ps1`） | Windows | 利用可能（`main`） | `SHA256SUMS` 検証・配置・ユーザーPATH追記を自動実行。Go版/Rust版切替可 |
 | Homebrew Tap | macOS / Linux | 準備中（未公開） | `packaging/homebrew/` に Formula テンプレート配置済み |
 | Scoop Bucket | Windows | 準備中（未公開） | `packaging/scoop/` に Manifest テンプレート配置済み |
-| 手動ダウンロード | 全対象環境 | 利用可能（[Releases](https://github.com/i-mabu/unilang/releases)） | バイナリを直接取得し `SHA256SUMS` で照合して配置 |
+| 手動ダウンロード | 全対象環境 | 利用可能（[Releases](https://github.com/unilang-dev/unilang/releases)） | バイナリを直接取得し `SHA256SUMS` で照合して配置 |
 | ソースビルド | Go / Rust 環境 | 利用可能 | 任意のOS/アーキテクチャ向けにローカルビルド |
 
 ### 1行インストーラー
@@ -57,27 +57,27 @@ Node.jsなどの実行系は要りません。同じ範囲をRust単体バイナ
 
 ```sh
 # Go版（既定）を最新リリースから導入
-curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/unilang-dev/unilang/main/install.sh | sh
 
 # Rust版を導入
-curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --edition rust
+curl -fsSL https://raw.githubusercontent.com/unilang-dev/unilang/main/install.sh | sh -s -- --edition rust
 
 # バージョンと配置先を指定（PATH追記をスキップする場合は --no-path）
-curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --version v0.2.2 --install-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/unilang-dev/unilang/main/install.sh | sh -s -- --version v0.2.2 --install-dir "$HOME/.local/bin"
 ```
 
 #### Windows PowerShell（`install.ps1`）
 
 ```powershell
 # Go版（既定）を最新リリースから導入
-irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/unilang-dev/unilang/main/install.ps1 | iex
 
 # Rust版を導入
 $env:UNILANG_EDITION = "rust"
-irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/unilang-dev/unilang/main/install.ps1 | iex
 
 # バージョンや配置先をパラメータ指定
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1))) -Edition go -Version v0.2.2
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/unilang-dev/unilang/main/install.ps1))) -Edition go -Version v0.2.2
 ```
 
 ### 配布バイナリの対応環境
@@ -89,7 +89,7 @@ irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
 | macOS arm64 | `unilang-darwin-arm64` | `unilang-rust-darwin-arm64` | `install.sh` 対応（Intel Macはソースビルド） |
 | Windows amd64 | `unilang-windows-amd64.exe` | `unilang-rust-windows-amd64.exe` | `install.ps1` 対応 |
 
-手動導入する場合は [Releases](https://github.com/i-mabu/unilang/releases) から
+手動導入する場合は [Releases](https://github.com/unilang-dev/unilang/releases) から
 上記バイナリと `SHA256SUMS` を取得し、照合したうえで `PATH` の通った場所へ
 配置してください。
 

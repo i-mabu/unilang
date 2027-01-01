@@ -12,7 +12,7 @@ VERSION="${RAW_VERSION#v}"
 TAG="v${VERSION}"
 SUMS_FILE="$2"
 OUT_DIR="${3:-packaging}"
-REPO="i-mabu/unilang"
+REPO="unilang-dev/unilang"
 
 if [ ! -f "$SUMS_FILE" ]; then
   echo "エラー: SHA256SUMS が見つかりません: $SUMS_FILE" >&2

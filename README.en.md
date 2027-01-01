@@ -12,8 +12,8 @@ same commands and produce the same output.
 
 [日本語 README](README.md) (the Japanese README is canonical)
 
-[![CI](https://github.com/i-mabu/unilang/actions/workflows/ci.yml/badge.svg)](https://github.com/i-mabu/unilang/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/i-mabu/unilang)](https://github.com/i-mabu/unilang/releases)
+[![CI](https://github.com/unilang-dev/unilang/actions/workflows/ci.yml/badge.svg)](https://github.com/unilang-dev/unilang/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/unilang-dev/unilang)](https://github.com/unilang-dev/unilang/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 The current published release is **v0.2.2**. See
@@ -49,7 +49,7 @@ The current published release is **v0.2.2**. See
 | One-line installer (`install.ps1`) | Windows | Available (`main`) | Downloads, verifies `SHA256SUMS`, installs, and updates user `PATH`; supports Go/Rust |
 | Homebrew Tap | macOS / Linux | Planned (not published yet) | Formula templates live under `packaging/homebrew/` |
 | Scoop Bucket | Windows | Planned (not published yet) | Manifest templates live under `packaging/scoop/` |
-| Manual download | All listed platforms | Available ([Releases](https://github.com/i-mabu/unilang/releases)) | Download binary directly, verify `SHA256SUMS`, place on `PATH` |
+| Manual download | All listed platforms | Available ([Releases](https://github.com/unilang-dev/unilang/releases)) | Download binary directly, verify `SHA256SUMS`, place on `PATH` |
 | Build from source | Go / Rust toolchain | Available | Build locally for any OS/architecture |
 
 ### One-line installers
@@ -58,27 +58,27 @@ The current published release is **v0.2.2**. See
 
 ```sh
 # Install latest Go edition (default)
-curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/unilang-dev/unilang/main/install.sh | sh
 
 # Install Rust edition
-curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --edition rust
+curl -fsSL https://raw.githubusercontent.com/unilang-dev/unilang/main/install.sh | sh -s -- --edition rust
 
 # Pin version and install directory (add --no-path to skip shell rc edits)
-curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --version v0.2.2 --install-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/unilang-dev/unilang/main/install.sh | sh -s -- --version v0.2.2 --install-dir "$HOME/.local/bin"
 ```
 
 #### Windows PowerShell (`install.ps1`)
 
 ```powershell
 # Install latest Go edition (default)
-irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/unilang-dev/unilang/main/install.ps1 | iex
 
 # Install Rust edition
 $env:UNILANG_EDITION = "rust"
-irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/unilang-dev/unilang/main/install.ps1 | iex
 
 # Pass parameters explicitly
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1))) -Edition go -Version v0.2.2
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/unilang-dev/unilang/main/install.ps1))) -Edition go -Version v0.2.2
 ```
 
 ### Prebuilt release assets
@@ -91,7 +91,7 @@ irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
 | Windows amd64 | `unilang-windows-amd64.exe` | `unilang-rust-windows-amd64.exe` | Supported by `install.ps1` |
 
 For manual installation, download the matching binary and `SHA256SUMS` from
-[Releases](https://github.com/i-mabu/unilang/releases), verify the checksum,
+[Releases](https://github.com/unilang-dev/unilang/releases), verify the checksum,
 and place the binary on your `PATH`.
 
 ### Package managers (templates ready, not published yet)

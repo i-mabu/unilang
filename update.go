@@ -19,8 +19,8 @@ import (
 
 const (
 	defaultEdition      = "go"
-	defaultAPIURL       = "https://api.github.com/repos/i-mabu/unilang/releases/latest"
-	defaultDownloadBase = "https://github.com/i-mabu/unilang/releases/download"
+	defaultAPIURL       = "https://api.github.com/repos/unilang-dev/unilang/releases/latest"
+	defaultDownloadBase = "https://github.com/unilang-dev/unilang/releases/download"
 	updateCheckTTL      = 24 * time.Hour
 	maxMetaBytes        = 1 << 20
 	maxBinaryBytes      = 256 << 20
