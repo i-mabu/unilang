@@ -15,7 +15,7 @@ Node.jsなどの実行系は要りません。同じ範囲をRust単体バイナ
 [![Release](https://img.shields.io/github/v/release/i-mabu/unilang)](https://github.com/i-mabu/unilang/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-現行の公開版は **v0.2.0** です。変更内容は
+現行の公開版は **v0.2.2** です。変更内容は
 [CHANGELOG.md](CHANGELOG.md) を参照してください。
 
 ## 機能
@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --edition rust
 
 # バージョンと配置先を指定（PATH追記をスキップする場合は --no-path）
-curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --version v0.2.0 --install-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --version v0.2.2 --install-dir "$HOME/.local/bin"
 ```
 
 #### Windows PowerShell（`install.ps1`）
@@ -77,7 +77,7 @@ $env:UNILANG_EDITION = "rust"
 irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
 
 # バージョンや配置先をパラメータ指定
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1))) -Edition go -Version v0.2.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1))) -Edition go -Version v0.2.2
 ```
 
 ### 配布バイナリの対応環境
@@ -139,7 +139,7 @@ Windows では実行中バイナリのロックを回避するため、既存の
 | 環境変数 | 対象 | 説明 |
 | --- | --- | --- |
 | `UNILANG_EDITION` | インストーラー | `go`（既定）または `rust` |
-| `UNILANG_VERSION` | インストーラー | 取得バージョン（例: `v0.2.0`、既定: `latest`） |
+| `UNILANG_VERSION` | インストーラー | 取得バージョン（例: `v0.2.2`、既定: `latest`） |
 | `UNILANG_INSTALL_DIR` | インストーラー | 配置先ディレクトリ（Linux/macOS既定: `~/.local/bin`、Windows既定: `%LOCALAPPDATA%\Programs\UniLang\bin`） |
 | `UNILANG_NO_PATH` | インストーラー | `1` を指定すると PATH 追記をスキップ |
 | `UNILANG_NO_UPDATE_CHECK` | CLI | `1` または `true` で通常実行時の更新通知を無効化 |

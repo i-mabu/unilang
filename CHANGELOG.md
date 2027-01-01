@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- ドキュメント（`README.md`、`README.en.md`、`SECURITY.md`、`docs/design.md`、`packaging/README.md`）・`install.sh` ヘルプ例・`packaging/` の Homebrew/Scoop テンプレートを、公開済み `v0.2.2` と公式 `SHA256SUMS` に同期した（外部 `i-mabu/homebrew-tap` / `i-mabu/scoop-bucket` は未作成・未公開のまま。ドキュメント・テンプレート同期のみのため本体版 `0.2.2` は変更なし）。
+
 ## [0.2.2] - 2027-01-01
 
 ### Fixed

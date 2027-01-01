@@ -16,7 +16,7 @@ same commands and produce the same output.
 [![Release](https://img.shields.io/github/v/release/i-mabu/unilang)](https://github.com/i-mabu/unilang/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-The current published release is **v0.2.0**. See
+The current published release is **v0.2.2**. See
 [CHANGELOG.md](CHANGELOG.md) (Japanese, canonical) for changes.
 
 ## Features
@@ -64,7 +64,7 @@ curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --edition rust
 
 # Pin version and install directory (add --no-path to skip shell rc edits)
-curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --version v0.2.0 --install-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/i-mabu/unilang/main/install.sh | sh -s -- --version v0.2.2 --install-dir "$HOME/.local/bin"
 ```
 
 #### Windows PowerShell (`install.ps1`)
@@ -78,7 +78,7 @@ $env:UNILANG_EDITION = "rust"
 irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1 | iex
 
 # Pass parameters explicitly
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1))) -Edition go -Version v0.2.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/i-mabu/unilang/main/install.ps1))) -Edition go -Version v0.2.2
 ```
 
 ### Prebuilt release assets
@@ -141,7 +141,7 @@ a single-line notice to `stderr` only (never `stdout`).
 | Variable | Applies to | Description |
 | --- | --- | --- |
 | `UNILANG_EDITION` | Installers | `go` (default) or `rust` |
-| `UNILANG_VERSION` | Installers | Version tag to install (e.g. `v0.2.0`, default: `latest`) |
+| `UNILANG_VERSION` | Installers | Version tag to install (e.g. `v0.2.2`, default: `latest`) |
 | `UNILANG_INSTALL_DIR` | Installers | Target directory (Linux/macOS default: `~/.local/bin`, Windows default: `%LOCALAPPDATA%\Programs\UniLang\bin`) |
 | `UNILANG_NO_PATH` | Installers | Set to `1` to skip modifying `PATH` |
 | `UNILANG_NO_UPDATE_CHECK` | CLI | Set to `1` or `true` to disable passive update notices |

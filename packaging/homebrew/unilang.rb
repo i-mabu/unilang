@@ -2,23 +2,23 @@
 class Unilang < Formula
   desc "Unified language runnable directly and convertible to 13 languages and 7 formats (Go edition)"
   homepage "https://github.com/i-mabu/unilang"
-  version "0.2.0"
+  version "0.2.2"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/i-mabu/unilang/releases/download/v0.2.0/unilang-darwin-arm64"
-      sha256 "6ab5e7400a017ac8b844690a401a63a093eb0a6e8ff69c39e8e0b0804197882b"
+      url "https://github.com/i-mabu/unilang/releases/download/v0.2.2/unilang-darwin-arm64"
+      sha256 "75d7db17c4a2e937f72f3a5564ea12f4ef7eef469aacea833b1cac9815607275"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/i-mabu/unilang/releases/download/v0.2.0/unilang-linux-arm64"
-      sha256 "0fc4795ea75677fdcd213ef96e463bda5652c5cde885c03278b0978270971335"
+      url "https://github.com/i-mabu/unilang/releases/download/v0.2.2/unilang-linux-arm64"
+      sha256 "3fc3b7a1e59e476a866564a693a0c232f405e8432cb26bdd3e34e5cef35598a9"
     else
-      url "https://github.com/i-mabu/unilang/releases/download/v0.2.0/unilang-linux-amd64"
-      sha256 "bbeef2fad7ddd59ef4ecaa100815e8f51671ef9e983e42d34838a23c42a29cbf"
+      url "https://github.com/i-mabu/unilang/releases/download/v0.2.2/unilang-linux-amd64"
+      sha256 "356a513491a7999b61ac1ffdb52e670cb9dbe9a58bd16c322d17dac22485b848"
     end
   end
 
