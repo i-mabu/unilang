@@ -8,6 +8,31 @@
 
 ## [Unreleased]
 
+### Added
+
+- Linux / macOS 向け1行インストーラー `install.sh` と Windows PowerShell
+  向け1行インストーラー `install.ps1` を追加した。GitHub Releases から
+  取得し、`SHA256SUMS` を検証して配置・PATH追記を行う（`--edition` /
+  `UNILANG_EDITION` で Go版 / Rust版を切替可、バージョン・配置先指定対応）。
+- Go版・Rust版の両方に `self-update` / `self-update --check` コマンド
+  （`--edition go|rust` 対応）を追加した。最新リリースの確認、`SHA256SUMS`
+  検証、原子的バイナリ差し替え（Windowsは旧exeの `.old` リネーム退避）を
+  外部依存追加なしで行う。通常コマンド成功終了時は TTY かつ
+  `CI` / `UNILANG_NO_UPDATE_CHECK` 未設定の場合のみ、24時間キャッシュ付きで
+  `stderr` へ更新通知のみ行う（自動で書き換えない設計）。
+- Homebrew Tap / Scoop Bucket 向けテンプレートと自動生成スクリプト
+  `packaging/update-manifests.sh` を追加し、`release.yml` から
+  artifact 出力とシークレット設定時の任意自動更新を連携した
+  （外部 tap / bucket リポジトリ自体は未作成・未公開）。
+
+### Changed
+
+- `README.md` / `README.en.md` / `packaging/README.md` を表形式で整理し、
+  機能・Go/Rust比較・導入方法・対応環境・更新コマンド・環境変数・
+  CLIコマンド・未対応範囲・CI確認・リポジトリ構成を見やすく改善した。
+- `.github/workflows/ci.yml` に `install.sh` / `packaging/update-manifests.sh`
+  の構文確認と Scoop JSON 検証を追加した。
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
