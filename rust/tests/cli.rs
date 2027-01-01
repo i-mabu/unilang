@@ -1,6 +1,9 @@
 // 📌 UniLang Rust単体バイナリのCLIテスト（Go版テスト相当）
 use std::io::Write;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_unilang"))
@@ -40,16 +43,20 @@ impl Drop for TempFile {
     }
 }
 fn tempfile_path() -> TempFile {
-    let path = std::env::temp_dir().join(format!(
-        "unilang-test-{}-{}.uni",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let file = std::fs::File::create(&path).unwrap();
-    TempFile { path, file }
+    loop {
+        let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("unilang-test-{}-{}.uni", std::process::id(), id));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return TempFile { path, file },
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("一時ファイルを作成できません: {err}"),
+        }
+    }
 }
 
 fn stdout(out: &Output) -> String {
