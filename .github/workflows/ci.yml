@@ -75,10 +75,66 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --release --locked
 
+  platform-validation:
+    name: Platform validation (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Test Go CLI and self-update mocks
+        run: |
+          go vet .
+          go test . -count=1
+      - name: Test Rust CLI and self-update mocks (macOS)
+        if: runner.os == 'macOS'
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked
+      - name: Test Rust updater and CLI argument validation (Windows)
+        if: runner.os == 'Windows'
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --locked --bin unilang update::tests
+          cargo test --locked --test cli convert_requires_option_values
+          cargo test --locked --test cli self_update_help_and_invalid_flags
+      - name: Validate Homebrew formulas and Scoop manifests
+        run: |
+          ruby -c packaging/homebrew/unilang.rb
+          ruby -c packaging/homebrew/unilang-rust.rb
+          ruby -rjson -e 'ARGV.each { |path| JSON.parse(File.read(path)); puts "valid JSON: #{path}" }' packaging/scoop/unilang.json packaging/scoop/unilang-rust.json
+      - name: Validate PowerShell installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/installer-smoke.ps1
+      - name: Validate shell installers
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          sh -n install.sh
+          sh -n packaging/update-manifests.sh
+          sh -n tests/installer-smoke.sh
+          sh tests/installer-smoke.sh
+
   # 💡 ブランチ保護の必須チェック「check」は、マトリクスの各ジョブ名
   # （check (1.26) 等）とは一致しないため、集約ジョブで名前を合わせる
   check:
-    needs: [go, rust]
+    needs: [go, rust, platform-validation]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

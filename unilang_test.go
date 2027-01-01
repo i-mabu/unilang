@@ -31,6 +31,23 @@ func TestRun(t *testing.T) {
 	}
 }
 
+func TestConvertMissingOptionValues(t *testing.T) {
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"convert", "--to"}, "--to"},
+		{[]string{"convert", "--from"}, "--from"},
+		{[]string{"convert", "-o"}, "-o"},
+	}
+	for _, tc := range tests {
+		err := run(tc.args)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("run(%v): want error containing %q, got %v", tc.args, tc.want, err)
+		}
+	}
+}
+
 func TestGenerateAll(t *testing.T) {
 	prog, err := parse(sample)
 	if err != nil {

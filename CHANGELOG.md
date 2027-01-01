@@ -8,6 +8,25 @@
 
 ## [Unreleased]
 
+### Performance
+
+- PR #7 で Go / Rust 両版の逆変換用正規表現を上限付きキャッシュにし、
+  事前フィルターを追加した。Rust の字句解析・構文解析を省アロケーション化し、
+  両版インタプリタの代入・比較・関数呼び出しのホットパスを最適化した。
+
+### Maintenance
+
+- PR #8 で未使用コードと構造体フィールドを整理し、Rust の浮動小数点
+  フォーマッターを共通化した。Go / Rust のコメント規約とフォーマットを
+  統一し、Clippy の全警告を解消した。
+
+### Fixed
+
+- `convert --to` / `--from` / `-o` の値が欠けていると Go 版が panic していた。
+  Go / Rust 両版でフラグごとの明示エラーを返すようにし、回帰テストを追加した。
+- Rust CLI統合テストの一時ファイル名を排他的な連番採番にし、並列実行時に
+  テスト同士が入力ファイルを上書きする競合を防いだ。
+
 ### Added
 
 - Linux / macOS 向け1行インストーラー `install.sh` と Windows PowerShell
@@ -31,7 +50,9 @@
   機能・Go/Rust比較・導入方法・対応環境・更新コマンド・環境変数・
   CLIコマンド・未対応範囲・CI確認・リポジトリ構成を見やすく改善した。
 - `.github/workflows/ci.yml` に `install.sh` / `packaging/update-manifests.sh`
-  の構文確認と Scoop JSON 検証を追加した。
+  の構文確認と Scoop JSON 検証を追加した。Windows / macOS でも自己更新テスト、
+  インストーラーモック、PowerShell 構文、Homebrew Ruby Formula、Scoop JSON を
+  検証するようにした。
 
 ## [0.2.0] - 2026-12-31
 

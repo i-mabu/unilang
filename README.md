@@ -213,7 +213,8 @@ cd rust && cargo test --release --locked
 | --- | --- |
 | Go版（1.26 / 1.27） | `gofmt -l *.go`、`go vet .`、`go test . -count=1`、4環境クロスビルド（1.27のみ） |
 | Rust版（stable） | `RUSTFLAGS="-D warnings" cargo test --release --locked` |
-| インストーラー・配布設定 | `sh -n install.sh`、`sh -n packaging/update-manifests.sh`、`jq empty packaging/scoop/*.json` |
+| Windows / macOS（Go 1.27 / Rust stable） | Go/Rustテストと自己更新モック、`install.ps1` の構文・チェックサム拒否モック、`install.sh` の導入・チェックサム拒否モック、Homebrew Ruby構文、Scoop JSON |
+| インストーラー・配布設定（Linux） | `sh -n install.sh`、`sh -n packaging/update-manifests.sh`、Scoop JSON構文検証 |
 
 貢献方法は [CONTRIBUTING.md](CONTRIBUTING.md)、脆弱性の報告は
 [SECURITY.md](SECURITY.md) を参照してください。ドキュメントは

@@ -848,7 +848,7 @@ mod tests {
 
         let mut cfg = UpdateConfig {
             edition: "rust".to_string(),
-            current_version: "0.2.0".to_string(),
+            current_version: "0.2.1".to_string(),
             os: "linux".to_string(),
             arch: "amd64".to_string(),
             api_url: format!("http://{}/api/latest", addr),

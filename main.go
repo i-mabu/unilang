@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const version = "0.2.0"
+const version = "0.2.1"
 
 var langTargets = []string{"python", "javascript", "typescript", "go", "ruby", "php", "rust", "java", "csharp", "kotlin", "swift", "c", "cpp"}
 var formatTargets = []string{"json", "yaml", "toml", "xml", "csv", "markdown", "html"}
@@ -74,12 +74,21 @@ func run(args []string) error {
 		for i := 0; i < len(rest); i++ {
 			switch rest[i] {
 			case "--to":
+				if i+1 >= len(rest) {
+					return fmt.Errorf("--to には変換先を指定してください")
+				}
 				i++
 				to = rest[i]
 			case "--from":
+				if i+1 >= len(rest) {
+					return fmt.Errorf("--from には変換元を指定してください")
+				}
 				i++
 				from = rest[i]
 			case "-o":
+				if i+1 >= len(rest) {
+					return fmt.Errorf("-o には出力先ファイルを指定してください")
+				}
 				i++
 				out = rest[i]
 			default:
